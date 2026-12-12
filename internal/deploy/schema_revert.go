@@ -69,6 +69,7 @@ func PublicMessage(s string) bool {
 	case compensationIntents, compensationChanged, compensationUpdate, compensationHealth, compensationRemove, compensationFailed, "invalid project or network", errNoMigration, errSourceMissing, errNoRevertCommand, errSourceImage, errSourceNotPinned, errTargetMissing, errNoEarlierRelease, errRevertCompose, errReleaseRetired, errNewerRelease, errBadRevertCommand, errAdminRequired, errNotRecovering, errResolveAdmin,
 		errReplaceAdmin, errCloudflareSecret, errCloudflareToken, errCloudflareUnavailable, errTunnelNotRemote, errTunnelForeign, errIngressConflict, errIngressPublish, errIngressNotConfigured, errTunnelToken, errTunnelTokenRemoval, errConnectorRemoval, errIngressState,
 		errIngressNotApplied, errIngressChanged, errConnectorReplace, errConnectorReplaceRecovery,
+		errRoleModeSwitch, errBoundService, errAdoptRoleMode,
 		"service identity changed during rollout", "service changed after verification",
 		errRunCommand, errRunTimeout, errRunCompose, errRunRoles, errRunRoleUnknown, errRunNonzero, errRuntimePreviousUpdateUnsettled, errScaleUpdatePaused, errScaleRollbackPaused,
 		errAllowRecreateAdmin, errComposeFile, errComposeNotCompose, errComposeUnavailable, errComposeFiles, errComposeConfig, errComposeNetwork, errComposeOverlay, errComposePlan, errComposeJournal, errComposeUp, errComposeReadyHold, errComposeRestart, errComposeFailed,
@@ -121,6 +122,13 @@ func (c *Controller) runSchemaRevert(ctx context.Context, op state.Operation, ac
 			var r Refusal
 			if errors.As(err, &r) && placementRefusal(r) {
 				return state.Outcome{State: "failed", Err: string(r)}
+			}
+			return state.Outcome{State: "failed", Err: "deployment preflight failed"}
+		}
+		if err = c.checkRoleModes(ctx, resolved); err != nil {
+			c.recordPreflight(ctx, op.ID, "role mode", err)
+			if text := modeRefusal(err); text != "" {
+				return state.Outcome{State: "failed", Err: text}
 			}
 			return state.Outcome{State: "failed", Err: "deployment preflight failed"}
 		}

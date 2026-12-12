@@ -145,6 +145,10 @@ func (c *Controller) prepare(ctx context.Context, req Request, image string) (re
 	} else if replace {
 		p.Notes = append(p.Notes, connectorReplaceNote)
 	}
+	check = "role mode"
+	if err := c.checkRoleModes(ctx, req); err != nil {
+		return Plan{}, err
+	}
 	check = "deployment image reference"
 	named, err := reference.ParseNormalizedNamed(image)
 	if err != nil {
@@ -376,6 +380,9 @@ func (c *Controller) planAdoption(ctx context.Context, req Request) (plan Plan, 
 		desiredCount, e := snapshotDesiredTasks(live)
 		if e != nil || desiredCount < 1 {
 			return Plan{}, nil, errors.New("incompatible adoption service")
+		}
+		if _, global := req.Manifest.RoleWhere(req.App, role).(manifest.EveryServer); global {
+			return Plan{}, nil, errAdoptRoleMode
 		}
 		check = "adoption running image"
 		img, e := reference.ParseNormalizedNamed(spec.TaskTemplate.ContainerSpec.Image)
