@@ -137,9 +137,10 @@
 - In a scenario, prove absence from a successful listing (captured, exit
   checked, exact match), prove a refusal by its diagnostic text, and record the
   "before" value as exactly one ID before comparing it with "after".
-- Scenarios do not run under `set -e`, and `die` inside `$(...)` exits only
-  the subshell. Write `x=$(...) || die ...` and refuse an empty value before
-  comparing it: two failed captures compare equal as empty strings.
+- Do not rely on `set -e` in a scenario: many scenarios run without it, and
+  `die` inside `$(...)` exits only the subshell. Write `x=$(...) || die ...`.
+  When the comparison needs a value, such as a service ID, also refuse an
+  empty one: two failed captures compare equal as empty strings.
 - A TUI scenario waits for every text it will assert, then takes one snapshot
   of that screen and counts exactly on it. Several snapshots, or a toggle used
   as a frame barrier, can still combine two frames. `test/tuidriver` applies
