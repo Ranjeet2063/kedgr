@@ -158,8 +158,8 @@ func (c *Controller) withView(ctx context.Context, f func(pc placementView) erro
 }
 
 // roleHost is a Host that may run a one-off of the role: OnServer's server; for OnLabels the first, by name, eligible
-// node that matches and whose Host answers; for Anywhere the agent's server. A role with no such Host is refused with the
-// 4b texts.
+// node that matches and whose Host answers; for EveryServer the agent's server when it is eligible and matches, else the
+// first matching server by name; for Anywhere the agent's server. A role with no such Host is refused with the 4b texts.
 func (c *Controller) roleHost(ctx context.Context, m manifest.Manifest, app, role string) (Host, string, error) {
 	return c.placedHost(ctx, func(pc placementView) (Host, string, error) {
 		return pc.roleHost(ctx, app, role, m.RoleWhere(app, role))
@@ -269,10 +269,12 @@ func (c *Controller) EveryServerHost(ctx context.Context) (hosts []ServerHost, u
 }
 
 // placedHost is the Host find picks from the operation's view, or the agent's server's, which needs no view, when where
-// does not pin or select a server.
+// is Anywhere. Callers pass find callbacks only for the placement types they can receive: roleHost handles OnServer,
+// OnLabels and EveryServer; appHost receives only OnServer (Compose validation excludes labels and every_server);
+// volumeHost passes only OnServer or Anywhere.
 func (c *Controller) placedHost(ctx context.Context, find func(placementView) (Host, string, error), where manifest.Where) (h Host, server string, err error) {
 	switch where.(type) {
-	case manifest.OnServer, manifest.OnLabels:
+	case manifest.OnServer, manifest.OnLabels, manifest.EveryServer:
 	default:
 		h, err = c.agentHost()
 		if err != nil {
@@ -608,28 +610,48 @@ func (pc placementView) roleHost(ctx context.Context, app, role string, where ma
 		}
 		return pc.serverHost(ctx, w.Server)
 	case manifest.OnLabels:
-		var fault error
-		for _, s := range pc.servers() {
-			if n := pc.node[s]; !eligibleNode(n) || !hasLabels(n, w.Labels) {
-				continue
-			}
-			h, err := pc.host(ctx, s)
-			if err == nil {
-				return h, s, nil
-			}
-			if fault == nil {
-				fault = serverRefusal(err)
-			}
-		}
-		if fault != nil {
-			return nil, "", fault
-		}
-		if role == "" {
-			return nil, "", Refusal("app " + app + ": no ready, active server matches its placement")
-		}
-		return nil, "", Refusal("app " + app + " role " + role + ": no ready, active server matches its placement")
+		return pc.labelledHost(ctx, app, role, w.Labels, "")
+	case manifest.EveryServer:
+		return pc.labelledHost(ctx, app, role, w.Labels, pc.agent)
 	}
 	return pc.serverHost(ctx, pc.agent)
+}
+
+// labelledHost is the Host of the first eligible server that has every label: first, when it qualifies, then the
+// others in name order. first is "" when no server is preferred.
+func (pc placementView) labelledHost(ctx context.Context, app, role string, labels manifest.Labels, first string) (Host, string, error) {
+	candidates := pc.servers()
+	if first != "" {
+		ordered := make([]string, 0, len(candidates)+1)
+		ordered = append(ordered, first)
+		for _, s := range candidates {
+			if s != first {
+				ordered = append(ordered, s)
+			}
+		}
+		candidates = ordered
+	}
+	var fault error
+	for _, s := range candidates {
+		n, ok := pc.node[s]
+		if !ok || !eligibleNode(n) || !hasLabels(n, labels) {
+			continue
+		}
+		h, err := pc.host(ctx, s)
+		if err == nil {
+			return h, s, nil
+		}
+		if fault == nil {
+			fault = serverRefusal(err)
+		}
+	}
+	if fault != nil {
+		return nil, "", fault
+	}
+	if role == "" {
+		return nil, "", Refusal("app " + app + ": no ready, active server matches its placement")
+	}
+	return nil, "", Refusal("app " + app + " role " + role + ": no ready, active server matches its placement")
 }
 
 // serverHost is the server's Host, or its fault's refusal.
