@@ -1,6 +1,7 @@
 package manifest
 
 import (
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -143,6 +144,41 @@ func TestPlacementNullsInARequestBody(t *testing.T) {
 	}
 	if ps := PlacementNulls([]byte(`{"apps":{"api":{"placement":null,"roles":{"web":{}}}}}`)); len(ps) != 0 {
 		t.Errorf("a null placement block is an absent one: %v", ps)
+	}
+}
+
+func TestPlacementNullsFindsEveryServer(t *testing.T) {
+	const wantSuffix = ": a placement selector is null; write it with a value or leave it out"
+	for _, tc := range []struct {
+		name string
+		body string
+		want []string
+	}{
+		{
+			name: "app level",
+			body: `{"apps":{"api":{"placement":{"every_server":null,"labels":{"tier":"api"}},"roles":{"web":{}}}}}`,
+			want: []string{"apps.api.placement.every_server" + wantSuffix},
+		},
+		{
+			name: "role level",
+			body: `{"apps":{"api":{"roles":{"web":{"placement":{"every_server":null,"labels":{"tier":"api"}}}}}}}`,
+			want: []string{"apps.api.roles.web.placement.every_server" + wantSuffix},
+		},
+		{
+			name: "connector unchanged",
+			body: `{"ingress":{"cloudflare":{"placement":{"every_server":null,"labels":{"tier":"edge"}}}}}`,
+			want: nil,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got []string
+			for _, p := range PlacementNulls([]byte(tc.body)) {
+				got = append(got, p.Message)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("problems %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -503,5 +539,142 @@ func TestUserIngressAppKeepsPlacementWithoutIngressBlock(t *testing.T) {
 	}
 	if got, want := m.RoleWhere(ConnectorAppName, "web"), (OnServer{Server: "edge"}); !SameWhere(got, want) {
 		t.Fatalf("RoleWhere(user ingress app) = %#v, want %#v", got, want)
+	}
+}
+
+func TestRoleEveryServerResolves(t *testing.T) {
+	m := mustPlacement(t, `apps:
+  api:
+    kind: image
+    image: ghcr.io/acme/api
+    placement:
+      every_server: true
+      labels:
+        zone: eu
+        tier: api
+    roles:
+      web: {}
+      pinned:
+        placement:
+          server: b
+  all:
+    kind: image
+    image: ghcr.io/acme/all
+    placement:
+      every_server: true
+    roles:
+      agent: {}
+  mixed:
+    kind: image
+    image: ghcr.io/acme/mixed
+    roles:
+      labelled:
+        placement:
+          every_server: true
+          labels:
+            tier: worker
+      every:
+        placement:
+          every_server: true
+`)
+	for _, c := range []struct {
+		app, role string
+		want      Where
+	}{
+		{"api", "web", EveryServer{Labels: labelsOf(map[string]string{"tier": "api", "zone": "eu"})}},
+		{"api", "pinned", OnServer{Server: "b"}},
+		{"all", "agent", EveryServer{}},
+		{"mixed", "labelled", EveryServer{Labels: labelsOf(map[string]string{"tier": "worker"})}},
+		{"mixed", "every", EveryServer{}},
+	} {
+		if got := m.RoleWhere(c.app, c.role); !SameWhere(got, c.want) {
+			t.Errorf("RoleWhere(%s, %s) = %#v, want %#v", c.app, c.role, got, c.want)
+		}
+	}
+}
+
+func TestRoleEveryServerRefusals(t *testing.T) {
+	const (
+		replacesReplicas = "every_server replaces replicas"
+		takesLabels      = "every_server takes labels, not server"
+		noVolumes        = "every_server is for a role without volumes"
+		composeOne       = "a Compose app runs on one server; use placement.server"
+		exactlyOne       = "set exactly one of server and labels"
+	)
+	checkShapes(t, []placementShape{
+		{"replicas with role every_server", imageApp("", "replicas: 2\nplacement:\n  every_server: true"), "apps.api.roles.web.replicas", replacesReplicas},
+		{"replicas with app every_server", imageApp("placement:\n  every_server: true", "replicas: 2"), "apps.api.roles.web.replicas", replacesReplicas},
+		{"app every_server with server", imageApp("placement:\n  every_server: true\n  server: a", ""), "apps.api.placement", takesLabels},
+		{"role every_server with server", imageApp("", "placement:\n  every_server: true\n  server: a"), "apps.api.roles.web.placement", takesLabels},
+		{"role every_server with rw volume on two servers", imageApp("", "volumes: [\"data:/data:rw\"]\nplacement:\n  every_server: true"), "apps.api.roles.web.volumes", noVolumes},
+		{"role every_server with ro volume on two servers", imageApp("", "volumes: [\"data:/data:ro\"]\nplacement:\n  every_server: true"), "apps.api.roles.web.volumes", noVolumes},
+		{"app every_server with volume on two servers", imageApp("placement:\n  every_server: true", "volumes: [\"data:/data\"]"), "apps.api.roles.web.volumes", noVolumes},
+		{"compose app every_server", composeApp("placement:\n  every_server: true"), "apps.db.placement.every_server", composeOne},
+		{"app every_server false alone", imageApp("placement:\n  every_server: false", ""), "apps.api.placement", exactlyOne},
+		{"role every_server false alone", imageApp("", "placement:\n  every_server: false"), "apps.api.roles.web.placement", exactlyOne},
+	})
+	// Volumes are also refused on a single-server cluster.
+	one := "project: demo\nnetwork: demo\nservers:\n  a:\n    ssh: ops@10.0.0.5\n"
+	_, err := decodeDoc(yamlDoc(t, one+imageApp("", "volumes: [\"data:/data:ro\"]\nplacement:\n  every_server: true")))
+	var ps Problems
+	want := Problem{Path: "apps.api.roles.web.volumes", Message: "apps.api.roles.web.volumes: " + noVolumes}
+	if !errors.As(err, &ps) || len(ps) != 1 || ps[0] != want {
+		t.Errorf("single-server volume with every_server: %v, want only %#v", err, want)
+	}
+}
+
+func TestEveryServerIsRefusedForAnAppNamedIngress(t *testing.T) {
+	const nameRefusal = "every_server is not available for an app named ingress; rename the app"
+	userIngress := func(app, role string) string {
+		return "apps:\n  ingress:\n    kind: image\n    image: ghcr.io/acme/ingress\n" + indent(app, "    ") +
+			"    roles:\n      web:\n" + indent(role, "        ") + "        command: [\"serve\"]\n"
+	}
+	checkShapes(t, []placementShape{
+		{name: "user ingress app without every_server", body: userIngress("placement:\n  labels:\n    tier: edge", "")},
+		{"user ingress app level", userIngress("placement:\n  every_server: true", ""), "apps.ingress.placement.every_server", nameRefusal},
+		{"user ingress role level", userIngress("", "placement:\n  every_server: true"), "apps.ingress.roles.web.placement.every_server", nameRefusal},
+	})
+	m := mustPlacement(t, connector("placement:\n  every_server: true\n  labels:\n    tier: edge"))
+	if got, want := m.ConnectorWhere(), (EveryServer{Labels: labelsOf(map[string]string{"tier": "edge"})}); !SameWhere(got, want) {
+		t.Errorf("ConnectorWhere() = %#v, want %#v", got, want)
+	}
+}
+
+func TestEveryServerRoleKeepsNoDefaultReplicas(t *testing.T) {
+	raw := `{
+		"project": "demo",
+		"network": "demo",
+		"servers": {
+			"a": {"ssh": "ops@10.0.0.5", "address": "10.0.0.5", "agent": true},
+			"b": {"ssh": "ops@10.0.0.6", "address": "10.0.0.6"}
+		},
+		"apps": {
+			"api": {
+				"kind": "image",
+				"image": "ghcr.io/acme/api",
+				"placement": {"every_server": true, "labels": {"tier": "api"}},
+				"roles": {
+					"web": {"command": ["serve"]},
+					"pinned": {"command": ["work"], "placement": {"server": "b"}}
+				}
+			}
+		}
+	}`
+	m, err := DecodeJSON([]byte(raw))
+	if err != nil {
+		t.Fatalf("first DecodeJSON: %v", err)
+	}
+	if m.Apps["api"].Roles["web"].Replicas != nil {
+		t.Fatalf("every_server role Replicas = %v, want nil", *m.Apps["api"].Roles["web"].Replicas)
+	}
+	if pinned := m.Apps["api"].Roles["pinned"].Replicas; pinned == nil || *pinned != 1 {
+		t.Fatalf("pinned sibling Replicas = %v, want 1", pinned)
+	}
+	encoded, err := json.Marshal(m)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if _, err := DecodeJSON(encoded); err != nil {
+		t.Fatalf("second DecodeJSON (agent re-check): %v", err)
 	}
 }
