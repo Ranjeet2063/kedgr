@@ -35,9 +35,10 @@ type roleModeEngine struct {
 	deletes     int
 	pulls       int
 	oneOffs     int
-	missingImgs map[string]bool
-	inspectErrs map[string]error
-	nameAliasID map[string]string // optional override: lookup name returns service with this ID instead
+	missingImgs  map[string]bool
+	inspectErrs  map[string]error
+	nameAliasID  map[string]string // optional override: lookup name returns service with this ID instead
+	specOverride map[string]json.RawMessage
 }
 
 func (e *roleModeEngine) CreateService(ctx context.Context, spec json.RawMessage, auth *engine.RegistryAuth) (string, error) {
@@ -96,6 +97,7 @@ func (e *roleModeEngine) InspectService(ctx context.Context, name string) (engin
 	e.inspects++
 	errOverride, hasErr := e.inspectErrs[name]
 	overrideID, hasOverride := e.nameAliasID[name]
+	overrideSpec, hasSpec := e.specOverride[name]
 	e.mu2.Unlock()
 	if hasErr {
 		return engine.ServiceSnapshot{}, errOverride
@@ -103,6 +105,9 @@ func (e *roleModeEngine) InspectService(ctx context.Context, name string) (engin
 	snap, err := e.everyServerRoleEngine.InspectService(ctx, name)
 	if err == nil && hasOverride {
 		snap.ID = overrideID
+	}
+	if err == nil && hasSpec {
+		snap.Spec = append(json.RawMessage(nil), overrideSpec...)
 	}
 	return snap, err
 }
@@ -147,6 +152,7 @@ func newRoleModeFixture(t *testing.T) *roleModeFixture {
 		missingImgs:           map[string]bool{},
 		inspectErrs:           map[string]error{},
 		nameAliasID:           map[string]string{},
+		specOverride:          map[string]json.RawMessage{},
 	}
 	rf := &roleModeFixture{
 		dir:   dir,
@@ -573,6 +579,62 @@ func TestBoundServiceFailureIsPublic(t *testing.T) {
 			t.Fatalf("recreated web service is not global: %s", live.Spec)
 		}
 	})
+}
+
+func TestBoundServiceRejectsUnknownMode(t *testing.T) {
+	ctx := context.Background()
+	admin := Actor{ID: "admin", Admin: true}
+	img1 := "ghcr.io/acme/api@sha256:" + strings.Repeat("1", 64)
+	img2 := "ghcr.io/acme/api@sha256:" + strings.Repeat("2", 64)
+
+	for _, tc := range []struct {
+		name        string
+		everyServer bool
+	}{
+		{"replicated request", false},
+		{"every_server request", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRoleModeFixture(t)
+			m1 := roleModeManifest(t, false, false, false)
+			if op := f.deploy("dep-1", "api", img1, m1); op.State != "succeeded" {
+				t.Fatalf("initial deploy state=%s err=%q", op.State, op.Err)
+			}
+			bindings, err := f.store.Bindings(ctx, "api")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var webBinding state.Binding
+			for _, b := range bindings {
+				if b.Role == "web" {
+					webBinding = b
+				}
+			}
+			if webBinding.Name == "" {
+				t.Fatal("missing web binding")
+			}
+
+			// Live inspect succeeds with the matching ID, but Mode is empty (neither Global nor Replicated).
+			f.eng.mu2.Lock()
+			f.eng.specOverride[webBinding.Name] = json.RawMessage(`{"Name":"` + webBinding.Name + `","Mode":{}}`)
+			f.eng.missingImgs[img2] = true
+			f.eng.mu2.Unlock()
+
+			m2 := roleModeManifest(t, tc.everyServer, false, false)
+			before := f.snapshot(t, "api")
+
+			if _, err := f.ctrl.Plan(ctx, admin, Request{DeployRequest: api.DeployRequest{Kind: "deploy", App: "api", Version: img2, Manifest: m2, DryRun: true}}); err == nil || err.Error() != wantBoundService {
+				t.Fatalf("Plan err = %v, want %q", err, wantBoundService)
+			}
+			f.assertUnchanged(t, "api", "", before)
+
+			op := f.deploy("dep-unknown-mode", "api", img2, m2)
+			if op.State != "failed" || op.Err != wantBoundService {
+				t.Fatalf("deploy state=%s err=%q, want failed %q", op.State, op.Err, wantBoundService)
+			}
+			f.assertUnchanged(t, "api", op.ID, before)
+		})
+	}
 }
 
 func TestAdoptionModeRefusals(t *testing.T) {

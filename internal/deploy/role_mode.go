@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 
 	"kedgr/internal/manifest"
@@ -50,12 +51,33 @@ func (c *Controller) checkRoleModes(ctx context.Context, req Request) error {
 		if live.ID != b.ServiceID {
 			return errBoundService
 		}
-		_, global := req.Manifest.RoleWhere(req.App, b.Role).(manifest.EveryServer)
-		if global != isGlobalSpec(live.Spec) {
+		liveGlobal, ok := specGlobalMode(live.Spec)
+		if !ok {
+			return errBoundService
+		}
+		_, wantGlobal := req.Manifest.RoleWhere(req.App, b.Role).(manifest.EveryServer)
+		if wantGlobal != liveGlobal {
 			return errRoleModeSwitch
 		}
 	}
 	return nil
+}
+
+// specGlobalMode classifies a Swarm service spec by positive evidence: global when Global is set without Replicated,
+// replicated when Replicated is set without Global, and unknown (ok=false) otherwise.
+func specGlobalMode(spec json.RawMessage) (global, ok bool) {
+	var s serviceModeSpec
+	if json.Unmarshal(spec, &s) != nil {
+		return false, false
+	}
+	switch {
+	case s.Mode.Global != nil && s.Mode.Replicated == nil:
+		return true, true
+	case s.Mode.Replicated != nil && s.Mode.Global == nil:
+		return false, true
+	default:
+		return false, false
+	}
 }
 
 // modeRefusal is the public text of a checkRoleModes or adoption-mode error, or "" for any other error.
