@@ -28,13 +28,13 @@ const (
 // and custom inspect/name-error injection for Slice 3 invariant tests.
 type roleModeEngine struct {
 	*everyServerRoleEngine
-	mu2         sync.Mutex
-	inspects    int
-	creates     int
-	updates     int
-	deletes     int
-	pulls       int
-	oneOffs     int
+	mu2          sync.Mutex
+	inspects     int
+	creates      int
+	updates      int
+	deletes      int
+	pulls        int
+	oneOffs      int
 	missingImgs  map[string]bool
 	inspectErrs  map[string]error
 	nameAliasID  map[string]string // optional override: lookup name returns service with this ID instead
