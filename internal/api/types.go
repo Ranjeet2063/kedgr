@@ -79,6 +79,9 @@ type Role struct {
 	Desired    *uint64   `json:"desired,omitempty"`
 	Running    int       `json:"running"`
 	Replicas   []Replica `json:"replicas"`
+	// EveryServer says the service runs in Swarm global mode: one task on each matching server, so Desired is the
+	// number of tasks Swarm currently wants and not a replica count.
+	EveryServer bool `json:"every_server,omitempty"`
 }
 type Replica struct {
 	ContainerID  string `json:"container_id,omitempty"`

@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"kedgr/internal/api"
 )
 
 // InspectService fetches ServiceStatus via GET /services?status=true for global services (even with constraints Kedgr
@@ -109,6 +111,50 @@ func TestSwarmAppsReadsGlobalDesiredFromServiceStatus(t *testing.T) {
 	role := apps[0].Roles[0]
 	if role.Running != 2 || role.Desired == nil || *role.Desired != 2 {
 		t.Fatalf("global role = Running:%d Desired:%v, want 2/2", role.Running, role.Desired)
+	}
+}
+
+func TestSwarmAppsMarksGlobalServices(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1.44/services":
+			_, _ = w.Write([]byte(`[
+				{"ID":"glob-1","Spec":{"Name":"demo-prod-api-web","Mode":{"Global":{}}},"ServiceStatus":{"RunningTasks":2,"DesiredTasks":2,"CompletedTasks":0}},
+				{"ID":"repl-1","Spec":{"Name":"demo-prod-api-worker","Mode":{"Replicated":{"Replicas":2}}}}
+			]`))
+		case "/v1.44/tasks":
+			_, _ = w.Write([]byte(`[
+				{"ID":"t1","ServiceID":"glob-1","NodeID":"n1","DesiredState":"running","Spec":{"ContainerSpec":{"Image":"ghcr.io/acme/api:1"}},"Status":{"State":"running","ContainerStatus":{"ContainerID":"c1"}}},
+				{"ID":"t2","ServiceID":"glob-1","NodeID":"n2","DesiredState":"running","Spec":{"ContainerSpec":{"Image":"ghcr.io/acme/api:1"}},"Status":{"State":"running","ContainerStatus":{"ContainerID":"c2"}}},
+				{"ID":"t3","ServiceID":"repl-1","NodeID":"n1","DesiredState":"running","Spec":{"ContainerSpec":{"Image":"ghcr.io/acme/api:1"}},"Status":{"State":"running","ContainerStatus":{"ContainerID":"c3"}}},
+				{"ID":"t4","ServiceID":"repl-1","NodeID":"n2","DesiredState":"running","Spec":{"ContainerSpec":{"Image":"ghcr.io/acme/api:1"}},"Status":{"State":"running","ContainerStatus":{"ContainerID":"c4"}}}
+			]`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	e := testEngine(&http.Client{Transport: rewriteTransport{base: srv.URL}})
+	apps, _, err := e.Cluster().SwarmApps(ctx)
+	if err != nil {
+		t.Fatalf("SwarmApps: %v", err)
+	}
+	if len(apps) != 2 {
+		t.Fatalf("apps = %+v, want 2", apps)
+	}
+	byName := map[string]api.Role{}
+	for _, a := range apps {
+		byName[a.Ref.Name] = a.Roles[0]
+	}
+	glob := byName["demo-prod-api-web"]
+	if !glob.EveryServer || glob.Desired == nil || *glob.Desired != 2 || glob.Running != 2 {
+		t.Errorf("global role = %+v, want EveryServer=true Desired=2 Running=2", glob)
+	}
+	repl := byName["demo-prod-api-worker"]
+	if repl.EveryServer || repl.Desired == nil || *repl.Desired != 2 || repl.Running != 2 {
+		t.Errorf("replicated role = %+v, want EveryServer=false Desired=2 Running=2", repl)
 	}
 }
 

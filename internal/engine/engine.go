@@ -432,7 +432,10 @@ type service struct {
 	ID   string
 	Spec struct {
 		Name string
-		Mode struct{ Replicated *struct{ Replicas uint64 } }
+		Mode struct {
+			Replicated *struct{ Replicas uint64 }
+			Global     *struct{}
+		}
 	}
 	ServiceStatus *ServiceStatus
 }
@@ -727,6 +730,7 @@ func (e *manager) SwarmApps(ctx context.Context) ([]api.App, map[string]string, 
 			desired := s.ServiceStatus.DesiredTasks
 			a.Roles[0].Desired = &desired
 		}
+		a.Roles[0].EveryServer = s.Spec.Mode.Global != nil && s.Spec.Mode.Replicated == nil
 		for _, t := range tasks {
 			if t.ServiceID != s.ID || !activeTask(t) {
 				continue

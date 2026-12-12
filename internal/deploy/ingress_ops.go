@@ -172,7 +172,7 @@ func connectorRequest(m manifest.Manifest, from Request, environment string, wit
 		// Carry only placement, the fields checkIngress requires, and a bare server entry when placement.server names
 		// one: a placement change rolls the connector while dns, tunnel and server-address changes do not. Leaving
 		// Ingress nil when unplaced keeps the synthesized manifest byte-identical to earlier releases.
-		pl := manifest.ConnectorPlacement{EveryServer: c.Placement.EveryServer}
+		pl := manifest.Placement{EveryServer: c.Placement.EveryServer}
 		if c.Placement.Server != nil {
 			server := *c.Placement.Server
 			pl.Server = &server

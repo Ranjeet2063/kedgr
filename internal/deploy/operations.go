@@ -195,12 +195,37 @@ func (c *Controller) inspectOperation(ctx context.Context, req Request, operatio
 // errScaleEveryServer refuses scaling a managed connector that runs in Swarm global mode on every matching server.
 const errScaleEveryServer Refusal = "the connector runs on every matching server; change its placement instead"
 
-func isEveryServerConnector(app string, m manifest.Manifest) bool {
-	if app != manifest.ConnectorAppName {
-		return false
+// errScaleEveryServerRole refuses scaling an image role that runs on every matching server.
+const errScaleEveryServerRole Refusal = "the role runs on every matching server; change its placement in the manifest instead"
+
+// scaleEveryServer is the refusal of a scale of role of app in applied manifest m, or "" when this check does not
+// refuse it: errScaleEveryServer for the managed connector, errScaleEveryServerRole for an image role. It refuses an
+// image role only when role names a role of the app, or is empty and the app has exactly one role.
+func scaleEveryServer(m manifest.Manifest, app, role string) Refusal {
+	if app == manifest.ConnectorAppName {
+		if _, ok := m.ConnectorWhere().(manifest.EveryServer); ok {
+			return errScaleEveryServer
+		}
+		return ""
 	}
-	_, ok := m.ConnectorWhere().(manifest.EveryServer)
-	return ok
+	a, ok := m.Apps[app]
+	if !ok || a.Kind != "image" {
+		return ""
+	}
+	if role == "" {
+		if len(a.Roles) != 1 {
+			return ""
+		}
+		for name := range a.Roles {
+			role = name
+		}
+	} else if _, exists := a.Roles[role]; !exists {
+		return ""
+	}
+	if _, ok := m.RoleWhere(app, role).(manifest.EveryServer); ok {
+		return errScaleEveryServerRole
+	}
+	return ""
 }
 
 func (c *Controller) planOperation(ctx context.Context, actor Actor, req Request) (Plan, error) {
@@ -212,8 +237,10 @@ func (c *Controller) planOperation(ctx context.Context, actor Actor, req Request
 		if compose {
 			return c.planComposeOperation(ctx, req, m)
 		}
-		if req.Kind == "scale" && isEveryServerConnector(req.App, m) {
-			return Plan{}, errScaleEveryServer
+		if req.Kind == "scale" {
+			if refusal := scaleEveryServer(m, req.App, req.Role); refusal != "" {
+				return Plan{}, refusal
+			}
 		}
 	}
 	switch req.Kind {
@@ -347,8 +374,10 @@ func (c *Controller) runOperation(ctx context.Context, op state.Operation, actor
 		}
 		return c.runComposeRestart(ctx, m, req)
 	}
-	if req.Kind == "scale" && isEveryServerConnector(req.App, m) {
-		return state.Outcome{State: "failed", Err: string(errScaleEveryServer)}
+	if req.Kind == "scale" {
+		if refusal := scaleEveryServer(m, req.App, req.Role); refusal != "" {
+			return state.Outcome{State: "failed", Err: string(refusal)}
+		}
 	}
 	b, live, desired, n, err := c.inspectOperation(ctx, req, op.ID)
 	if err != nil {

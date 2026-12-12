@@ -278,6 +278,17 @@ func TestConnectorEveryServerIsGlobal(t *testing.T) {
 	}
 }
 
+func TestConnectorRequestEveryServerValidates(t *testing.T) {
+	m := placedIngressManifest(t, "", `,"placement":{"every_server":true,"labels":{"tier":"edge"}}`)
+	creq, err := connectorRequest(m, Request{}, ingressEnv, true)
+	if err != nil {
+		t.Fatalf("connectorRequest: %v", err)
+	}
+	if err := creq.Manifest.Validate(); err != nil {
+		t.Fatalf("synthesized connector manifest Validate: %v", err)
+	}
+}
+
 type globalRolloutFake struct {
 	*eventedHealth
 	mu     sync.Mutex

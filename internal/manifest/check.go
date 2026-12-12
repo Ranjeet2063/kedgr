@@ -199,7 +199,7 @@ func (m *Manifest) checkApp(p *Problems, name string, a App, hostnames map[strin
 	} else if a.Kind == "compose" && !composeFileOK(a.File) {
 		p.add(path+".file", "app %s: invalid compose file", name)
 	}
-	m.checkAppPlacement(p, path+".placement", a)
+	m.checkAppPlacement(p, name, path+".placement", a)
 	dependsOK := m.checkDependsOn(p, name, a)
 	m.checkEnv(p, name, a)
 	if !duration(a.Deploy.DeployTimeout, false) {
@@ -333,6 +333,16 @@ func (m *Manifest) checkRole(p *Problems, name string, a App, rn string, r Role,
 	path := join("apps", name) + ".roles." + rn
 	where := fmt.Sprintf("app %s role %s", name, rn)
 	m.checkRolePlacement(p, path+".placement", a, r)
+	if r.Placement != nil && r.Placement.EveryServer && a.Kind == "image" && m.connectorNamed(name) {
+		p.add(path+".placement.every_server", "%s.placement.every_server: %s", path, everyServerOnConnectorName)
+	} else if a.everyServer(r) && !m.connectorNamed(name) {
+		if r.Replicas != nil {
+			p.add(path+".replicas", "%s.replicas: every_server replaces replicas", path)
+		}
+		if len(r.Volumes) > 0 {
+			p.add(path+".volumes", "%s.volumes: every_server is for a role without volumes", path)
+		}
+	}
 	if known {
 		for i, host := range r.Hostnames {
 			if a.Kind != "image" || m.Ingress == nil || r.Port == 0 || len(host) > 253 || !hostnamePattern.MatchString(host) || hostnames[host] {

@@ -347,10 +347,32 @@ aliases:
   weblogs: logs web
 `
 
-// everyServerManifest is fullManifest with the keys that conflict with another key of fullManifest (connector
-// every_server with replicas or placement.server, and server manager with agent). Between them, the two set every key.
-var everyServerManifest = strings.Replace(
-	strings.Replace(fullManifest, "    agent: true\n", "    manager: true\n", 1),
+// everyServerManifest is fullManifest with the keys that conflict with another key of fullManifest (connector, app and
+// role every_server with replicas or placement.server, and server manager with agent). Between them, the two set every key.
+var everyServerManifest = strings.NewReplacer(
+	"    agent: true\n", "    manager: true\n",
+	`  queue:
+    kind: image
+    image: ghcr.io/acme/worker
+    placement:
+      labels:
+        tier: worker
+    roles:
+      worker:
+        placement:
+          server: pg
+`, `  queue:
+    kind: image
+    image: ghcr.io/acme/worker
+    placement:
+      labels:
+        tier: worker
+      every_server: true
+    roles:
+      worker:
+        placement:
+          every_server: true
+`,
 	`    replicas: 1
     placement:
       server: pg
@@ -358,7 +380,8 @@ var everyServerManifest = strings.Replace(
       labels:
         tier: edge
       every_server: true
-`, 1)
+`,
+).Replace(fullManifest)
 
 // bareManifest sets only what the manifest requires, and one of each thing that has defaults.
 const bareManifest = `

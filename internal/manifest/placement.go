@@ -8,30 +8,59 @@ import (
 	"strings"
 )
 
-// Placement is the manifest's placement block as written. Validate refuses any shape but exactly one of Server and Labels.
-// A key that is written is set whatever its value: Server is not nil, and Labels is not nil, even when empty.
+// Placement is a manifest placement block as written. Validate refuses any shape but exactly one of Server and Labels, or
+// EveryServer with optional Labels. A key that is written is set whatever its value: Server is not nil, and Labels is not
+// nil, even when empty.
 type Placement struct {
-	Server *string           `json:"server,omitempty" yaml:"server,omitempty"`
-	Labels map[string]string `json:"labels,omitempty" yaml:"labels,omitempty"`
-}
-
-// ConnectorPlacement is the managed connector's placement block: a Placement, or every_server with optional labels. It
-// spells out Placement's fields rather than embedding it, because the shape walk, the JSON Schema and the key registry read
-// only named fields.
-type ConnectorPlacement struct {
 	Server      *string           `json:"server,omitempty" yaml:"server,omitempty"`
 	Labels      map[string]string `json:"labels,omitempty" yaml:"labels,omitempty"`
 	EveryServer bool              `json:"every_server,omitempty" yaml:"every_server,omitempty"`
 }
 
-// composeOnOneServer is the refusal of a Compose app's labels or role placement: Compose runs the app on one server.
+// composeOnOneServer is the refusal of a Compose app's labels, every_server or role placement: Compose runs the app on one server.
 const composeOnOneServer = "a Compose app runs on one server; use placement.server"
 
 // dataOnSeveralServers is the refusal of data that a cluster of several servers does not pin to one of them.
 const dataOnSeveralServers = "an app with data must name its server in a cluster of several servers"
 
+// everyServerOnConnectorName is the refusal of every_server in a user app that has the managed connector's name.
+const everyServerOnConnectorName = "every_server is not available for an app named " + ConnectorAppName + "; rename the app"
+
+// ownPlacement is the block that places role r of image app a: the role's own, else the app's.
+func (a App) ownPlacement(r Role) *Placement {
+	if r.Placement != nil {
+		return r.Placement
+	}
+	return a.Placement
+}
+
+// everyServer reports whether role r of app a is an image role placed with every_server.
+func (a App) everyServer(r Role) bool {
+	if a.Kind != "image" {
+		return false
+	}
+	pl := a.ownPlacement(r)
+	return pl != nil && pl.EveryServer
+}
+
+// connectorNamed reports whether name is the managed connector's app name in a user manifest with no managed
+// ingress. With an ingress block the name itself is already refused.
+func (m *Manifest) connectorNamed(name string) bool {
+	return !m.Connector && m.Ingress == nil && name == ConnectorAppName
+}
+
 // checkAppPlacement checks the placement of app a at path, which a Compose app gives only as a server.
-func (m *Manifest) checkAppPlacement(p *Problems, path string, a App) {
+func (m *Manifest) checkAppPlacement(p *Problems, name, path string, a App) {
+	if a.Placement != nil && a.Placement.EveryServer {
+		switch {
+		case a.Kind == "compose":
+			p.add(path+".every_server", "%s.every_server: %s", path, composeOnOneServer)
+			return
+		case m.connectorNamed(name):
+			p.add(path+".every_server", "%s.every_server: %s", path, everyServerOnConnectorName)
+			return
+		}
+	}
 	if a.Kind == "compose" && a.Placement != nil && a.Placement.Labels != nil {
 		p.add(path+".labels", "%s.labels: %s", path, composeOnOneServer)
 		return
@@ -67,10 +96,10 @@ func (m *Manifest) checkDataServers(p *Problems) {
 		case "image":
 			for _, role := range sortedKeys(a.Roles) {
 				r := a.Roles[role]
-				placement := a.Placement
-				if r.Placement != nil {
-					placement = r.Placement
+				if a.everyServer(r) {
+					continue
 				}
+				placement := a.ownPlacement(r)
 				if _, one := placement.resolve().(OnServer); len(mountedVolumes(r)) > 0 && m.placementOK(placement) && !one {
 					at := path + ".roles." + role + ".placement"
 					p.add(at, "%s: %s", at, dataOnSeveralServers)
@@ -101,10 +130,10 @@ func (m *Manifest) checkVolumeServers(p *Problems) {
 		}
 		for _, role := range sortedKeys(a.Roles) {
 			r := a.Roles[role]
-			placement := a.Placement
-			if r.Placement != nil {
-				placement = r.Placement
+			if a.everyServer(r) {
+				continue
 			}
+			placement := a.ownPlacement(r)
 			if !m.placementOK(placement) {
 				continue
 			}
@@ -135,10 +164,18 @@ func (m *Manifest) placementOK(pl *Placement) bool {
 	return len(ps) == 0
 }
 
-// checkPlacement checks the placement block at path: exactly one of server and labels written, labels that select by at
-// least one label, and a server that servers lists.
+// checkPlacement checks the placement block at path: either every_server with optional labels, or exactly one of server
+// and labels written, labels that select by at least one label, and a server that servers lists.
 func (m *Manifest) checkPlacement(p *Problems, path string, pl *Placement) {
 	if pl == nil {
+		return
+	}
+	if pl.EveryServer {
+		if pl.Server != nil {
+			p.add(path, "%s: every_server takes labels, not server", path)
+			return
+		}
+		checkLabels(p, path+".labels", pl.Labels)
 		return
 	}
 	if (pl.Server != nil) == (pl.Labels != nil) || (pl.Labels != nil && len(pl.Labels) == 0) {
@@ -190,33 +227,26 @@ func PlacementLabelOK(key, value string) bool {
 // labelValueOK reports whether v is a placement label value Swarm accepts.
 func labelValueOK(v string) bool { return labelValue.MatchString(v) }
 
-// checkConnectorPlacement checks the managed connector's placement: every_server takes labels or nothing, and otherwise
-// it is a placement like an app's.
+// checkConnectorPlacement checks the managed connector's placement: every_server replaces replicas, and otherwise
+// it follows checkPlacement.
 func (m *Manifest) checkConnectorPlacement(p *Problems) {
 	if m.Ingress == nil || m.Ingress.Cloudflare == nil || m.Ingress.Cloudflare.Placement == nil {
 		return
 	}
 	const path = "ingress.cloudflare.placement"
 	c := m.Ingress.Cloudflare.Placement
-	if !c.EveryServer {
-		m.checkPlacement(p, path, &Placement{Server: c.Server, Labels: c.Labels})
-		return
-	}
-	if m.Ingress.Cloudflare.Replicas != nil {
+	if c.EveryServer && m.Ingress.Cloudflare.Replicas != nil {
 		p.add("ingress.cloudflare.replicas", "ingress.cloudflare.replicas: every_server replaces replicas")
 	}
-	if c.Server != nil {
-		p.add(path, "%s: every_server takes labels, not server", path)
-		return
-	}
-	checkLabels(p, path+".labels", c.Labels)
+	m.checkPlacement(p, path, c)
 }
 
-// PlacementNulls returns a problem for each server or labels that a placement of the JSON manifest data writes as null,
-// app placements first, then roles, then the connector. Decoding reads such a null as an absent key, so {"server": "a",
-// "labels": null} would pass as one selector. Load and DecodeJSON refuse every explicit null already; the agent's request
-// decoder, which reads a manifest inside a request body, calls this while the null is still visible. Data that is not a
-// manifest's shape gives none: the strict decoding reports it.
+// PlacementNulls returns a problem for each placement selector that the JSON manifest data writes as null (server, labels
+// and every_server on apps and roles; server and labels on the connector), app placements first, then roles, then the
+// connector. Decoding reads such a null as an absent key, so {"server": "a", "labels": null} would pass as one selector and
+// {"every_server": null, "labels": {...}} would pass as replicated. Load and DecodeJSON refuse every explicit null already;
+// the agent's request decoder, which reads a manifest inside a request body, calls this while the null is still visible.
+// Data that is not a manifest's shape gives none: the strict decoding reports it.
 func PlacementNulls(data []byte) Problems {
 	type selectors map[string]json.RawMessage
 	type role struct {
@@ -235,22 +265,24 @@ func PlacementNulls(data []byte) Problems {
 		return nil
 	}
 	var p Problems
-	check := func(path string, s selectors) {
-		for _, key := range []string{"server", "labels"} {
+	check := func(path string, s selectors, keys []string) {
+		for _, key := range keys {
 			if raw, ok := s[key]; ok && string(bytes.TrimSpace(raw)) == "null" {
 				p.add(path+"."+key, "%s.%s: a placement selector is null; write it with a value or leave it out", path, key)
 			}
 		}
 	}
+	appKeys := []string{"server", "labels", "every_server"}
+	connectorKeys := []string{"server", "labels"}
 	for _, app := range sortedKeys(doc.Apps) {
 		a := doc.Apps[app]
-		check(join("apps", app)+".placement", a.Placement)
+		check(join("apps", app)+".placement", a.Placement, appKeys)
 		for _, r := range sortedKeys(a.Roles) {
-			check(join("apps", app)+".roles."+r+".placement", a.Roles[r].Placement)
+			check(join("apps", app)+".roles."+r+".placement", a.Roles[r].Placement, appKeys)
 		}
 	}
 	if doc.Ingress != nil && doc.Ingress.Cloudflare != nil {
-		check("ingress.cloudflare.placement", doc.Ingress.Cloudflare.Placement)
+		check("ingress.cloudflare.placement", doc.Ingress.Cloudflare.Placement, connectorKeys)
 	}
 	return p
 }
@@ -270,8 +302,8 @@ type OnServer struct{ Server string }
 // OnLabels is placement.labels: any server that has every label.
 type OnLabels struct{ Labels Labels }
 
-// EveryServer is the connector's every_server: one task on each server that has every label. Labels may be empty, which
-// is every server.
+// EveryServer is placement.every_server: one task on each server that has every label. Labels may be empty, which is every
+// server.
 type EveryServer struct{ Labels Labels }
 
 func (Anywhere) where()    {}
@@ -310,11 +342,14 @@ func SameWhere(a, b Where) bool {
 	return a == b
 }
 
-// resolve is the placement p names. A manifest has passed Validate, so p sets exactly one of Server and Labels.
+// resolve is the placement p names. A manifest has passed Validate, so p sets either EveryServer (with optional Labels)
+// or exactly one of Server and Labels.
 func (p *Placement) resolve() Where {
 	switch {
 	case p == nil:
 		return Anywhere{}
+	case p.EveryServer: // before Server: Validate has refused both together
+		return EveryServer{Labels: labelsOf(p.Labels)}
 	case p.Server != nil:
 		return OnServer{Server: *p.Server}
 	case len(p.Labels) > 0:
@@ -331,22 +366,18 @@ func (m *Manifest) RoleWhere(app, role string) Where {
 		return m.ConnectorWhere()
 	}
 	a := m.Apps[app]
-	if r, ok := a.Roles[role]; ok && a.Kind == "image" && r.Placement != nil {
-		return r.Placement.resolve()
+	if r, ok := a.Roles[role]; ok && a.Kind == "image" {
+		return a.ownPlacement(r).resolve()
 	}
 	return a.Placement.resolve()
 }
 
 // ConnectorWhere resolves the placement of the managed connector.
 func (m *Manifest) ConnectorWhere() Where {
-	if m.Ingress == nil || m.Ingress.Cloudflare == nil || m.Ingress.Cloudflare.Placement == nil {
+	if m.Ingress == nil || m.Ingress.Cloudflare == nil {
 		return Anywhere{}
 	}
-	c := m.Ingress.Cloudflare.Placement
-	if c.EveryServer {
-		return EveryServer{Labels: labelsOf(c.Labels)}
-	}
-	return (&Placement{Server: c.Server, Labels: c.Labels}).resolve()
+	return m.Ingress.Cloudflare.Placement.resolve()
 }
 
 // VolumeWhere is the resolved placement of the first role, in sorted order, of any image app, that mounts the named volume.

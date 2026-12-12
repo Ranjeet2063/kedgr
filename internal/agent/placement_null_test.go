@@ -1,6 +1,12 @@
 package agent
 
-import "testing"
+import (
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"kedgr/internal/api"
+)
 
 // A placement writes server or labels with a value. A request body that writes either as null is refused while it is
 // decoded: the decoder reads the null as an absent key, so {"server":"a","labels":null} would pass as one selector.
@@ -27,6 +33,28 @@ func TestAdmissionRefusesANullPlacementSelector(t *testing.T) {
 	f := newApprovalFixture(t, false, nil)
 	if w := f.call("POST", "/deploys", apDeployToken, body(`{"server":"test"}`, true)); w.Code != 200 {
 		t.Fatalf("valid placement: %d %q", w.Code, w.Body.String())
+	}
+	f.noOperation()
+}
+
+func TestDeployRequestRefusesANullEveryServer(t *testing.T) {
+	const (
+		invalid  = `{"code":"bad_request","message":"invalid request"}` + "\n"
+		wantText = "apps.api.placement.every_server: a placement selector is null; write it with a value or leave it out"
+	)
+	raw := `{"request_id":"req-1","app":"api","version":"` + apDigest + `","dry_run":false,` +
+		`"manifest":{"project":"demo","network":"overlay","servers":{"test":{"ssh":"ops@10.0.0.5","address":"10.0.0.5","agent":true},"b":{"ssh":"ops@10.0.0.6","address":"10.0.0.6"}},` +
+		`"apps":{"api":{"kind":"image","image":"ghcr.io/acme/api","placement":{"every_server":null,"labels":{"tier":"api"}},"roles":{"web":{}}}}}}`
+
+	var req api.DeployRequest
+	err := decodeBody(httptest.NewRecorder(), httptest.NewRequest("POST", "/deploys", strings.NewReader(raw)), &req)
+	if err == nil || err.Error() != wantText {
+		t.Fatalf("decodeBody err = %v, want %q", err, wantText)
+	}
+
+	f := newApprovalFixture(t, false, nil)
+	if w := f.call("POST", "/deploys", apDeployToken, raw); w.Code != 400 || w.Body.String() != invalid {
+		t.Fatalf("POST /deploys = %d %q, want 400 invalid request", w.Code, w.Body.String())
 	}
 	f.noOperation()
 }
