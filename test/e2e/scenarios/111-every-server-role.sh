@@ -45,7 +45,8 @@ wait_for "s3 as a ready Swarm node" node_ready "$node3" || die "s3 did not becom
 host2=$(inside "$s1" docker node inspect --format '{{.Description.Hostname}}' "$node2" </dev/null) || die "cannot read s2's hostname"
 host3=$(inside "$s1" docker node inspect --format '{{.Description.Hostname}}' "$node3" </dev/null) || die "cannot read s3's hostname"
 [ -n "$host2" ] && [ -n "$host3" ] || die "empty node hostname(s): host2='$host2' host3='$host3'"
-expected_worker_hosts=$(printf '%s\n%s\n' "$host2" "$host3" | sort)
+expected_worker_hosts=$(printf '%s\n%s\n' "$host2" "$host3" | sort) || die "cannot sort worker hostnames"
+[ -n "$expected_worker_hosts" ] || die "sorted worker hostnames are empty"
 
 # Label s2 (a2) and s3 (a3) with tier=api; leave s1 unlabelled so LabelOwnNode sets kedgr.server=s1 (no tier).
 inside "$s1" docker node update --label-add kedgr.server=a2 --label-add tier=api "$node2" >/dev/null </dev/null || die "cannot label s2"
@@ -73,7 +74,9 @@ check_start_first() {
   local server old_id ev_code events start_count new_id healthy_line die_line after_id tag
 
   old_s2=$(one_container_id "$s2" "$target_svc") || { fail "$label: record old container on s2" "expected 1 running container on s2"; return; }
+  [ -n "$old_s2" ] || { fail "$label: record old container on s2" "empty container ID on s2"; return; }
   old_s3=$(one_container_id "$s3" "$target_svc") || { fail "$label: record old container on s3" "expected 1 running container on s3"; return; }
+  [ -n "$old_s3" ] || { fail "$label: record old container on s3" "empty container ID on s3"; return; }
 
   since=$(date -u +'%Y-%m-%dT%H:%M:%S.%NZ')
   out=$("$@" </dev/null 2>&1); code=$?
@@ -117,7 +120,8 @@ check_start_first() {
       continue
     fi
 
-    after_id=$(one_container_id "$server" "$target_svc") || after_id="<invalid>"
+    after_id=$(one_container_id "$server" "$target_svc") || { fail "$label ($server): record running container after" "expected 1 running container"; continue; }
+    [ -n "$after_id" ] || { fail "$label ($server): record running container after" "empty container ID"; continue; }
     expect_eq "$label ($server): running container after equals new ID" "$new_id" "$after_id"
   done
 }
@@ -270,29 +274,40 @@ cd "$mdir" || die "cannot enter the manifest directory"
 svc="$PROJECT-$ENVN-web-web"
 switch_text='a role cannot switch between every_server and replicas in place; remove the app with kedgr remove, then deploy it again'
 
-# service_id SVC: exactly one non-empty Swarm service ID line on s1.
+# service_id SVC: prints one non-empty Swarm service ID line on s1, or returns 1.
 service_id() {
   local target=$1 out
-  out=$(complete_listing inside "$s1" docker service inspect --format '{{.ID}}' "$target") || die "cannot inspect service ID for $target"
-  [ -n "$out" ] && [ "$(printf '%s\n' "$out" | wc -l)" -eq 1 ] || die "expected one service ID for $target, got: $out"
+  out=$(complete_listing inside "$s1" docker service inspect --format '{{.ID}}' "$target") || { echo "cannot inspect service ID for $target" >&2; return 1; }
+  if [ -z "$out" ] || [ "$(printf '%s\n' "$out" | wc -l)" -ne 1 ]; then
+    echo "expected one service ID for $target, got: $out" >&2
+    return 1
+  fi
   printf '%s' "$out"
 }
 
-# service_version SVC: single Swarm service spec version index on s1 (exact integer line).
+# service_version SVC: prints one numeric Swarm service spec version index on s1, or returns 1.
 service_version() {
   local target=$1 out
-  out=$(complete_listing inside "$s1" docker service inspect --format '{{.Version.Index}}' "$target") || die "cannot inspect service version for $target"
-  [[ $out =~ ^[0-9]+$ ]] || die "expected one numeric version for $target, got: $out"
+  out=$(complete_listing inside "$s1" docker service inspect --format '{{.Version.Index}}' "$target") || { echo "cannot inspect service version for $target" >&2; return 1; }
+  if ! [[ $out =~ ^[0-9]+$ ]]; then
+    echo "expected one numeric version for $target, got: $out" >&2
+    return 1
+  fi
   printf '%s' "$out"
 }
 
 ps_snapshot() {
-  cli ps --json </dev/null | jq -cS '[.[] | {app: .app_key, roles: [.roles[]? | {role: .name, desired: .desired, running: .running, every_server: (.every_server // false), replicas: [.replicas[] | {id: .container_id, server: .server, state: .state}]}]}]'
+  local raw snap
+  raw=$(cli ps --json </dev/null) || return 1
+  [ -n "$raw" ] || return 1
+  snap=$(jq -cS '[.[] | {app: .app_key, roles: [.roles[]? | {role: .name, desired: .desired, running: .running, every_server: (.every_server // false), replicas: [.replicas[] | {id: .container_id, server: .server, state: .state}]}]}]' <<<"$raw") || return 1
+  [ -n "$snap" ] || return 1
+  printf '%s' "$snap"
 }
 
 # check_every_server_state LABEL: all step 2 predicates on ps --json, Docker view, absence on s1, ps text, describe.
 check_every_server_state() {
-  local label=$1 ps_json nodes s1_cids ps_text desc_text tag code
+  local label=$1 ps_json nodes sorted_nodes s1_cids ps_text desc_text tag code
   tag=$(printf '%s' "$label" | tr ' /:' '---')
 
   ps_json=$(cli ps --json </dev/null) || { fail "$label: ps --json" "command failed"; return; }
@@ -304,7 +319,9 @@ check_every_server_state() {
 
   nodes=$(complete_listing inside "$s1" docker service ps --filter desired-state=running --format '{{.Node}}' "$svc") ||
     { fail "$label: docker service ps nodes" "listing failed"; return; }
-  expect_eq "$label: docker service ps nodes match s2 and s3 hostnames" "$expected_worker_hosts" "$(printf '%s\n' "$nodes" | sort)"
+  [ -n "$nodes" ] || { fail "$label: docker service ps nodes" "listing was empty"; return; }
+  sorted_nodes=$(printf '%s\n' "$nodes" | sort) || { fail "$label: sort docker service ps nodes" "sort failed"; return; }
+  expect_eq "$label: docker service ps nodes match s2 and s3 hostnames" "$expected_worker_hosts" "$sorted_nodes"
 
   s1_cids=$(complete_listing inside "$s1" docker ps -q --filter "label=com.docker.swarm.service.name=$svc") ||
     { fail "$label: list web containers on s1" "listing failed"; return; }
@@ -328,9 +345,12 @@ printf '%s\n' "$out" >"$LOG/every-server-s1-deploy-replicated.out"
 expect_code "step 1: deploy replicated v1" 0 "$code" "$out"
 [ "$code" -eq 0 ] || finish
 
-id_repl=$(service_id "$svc")
-ver_repl=$(service_version "$svc")
+id_repl=$(service_id "$svc") || die "cannot read service ID after step 1 replicated deploy"
+[ -n "$id_repl" ] || die "empty service ID after step 1 replicated deploy"
+ver_repl=$(service_version "$svc") || die "cannot read service version after step 1 replicated deploy"
+[ -n "$ver_repl" ] || die "empty service version after step 1 replicated deploy"
 ps_repl=$(ps_snapshot) || die "cannot snapshot ps after step 1 replicated deploy"
+[ -n "$ps_repl" ] || die "empty ps snapshot after step 1 replicated deploy"
 
 write_web_manifest every_server
 out=$(cli deploy web --dry-run --version "$WEB_V1_DIGEST" --manifest-dir "$mdir" </dev/null 2>&1); code=$?
@@ -343,9 +363,14 @@ printf '%s\n' "$out" >"$LOG/every-server-s1-deploy-refuse.out"
 expect_code "step 1: deploy replicated->every_server is refused" 1 "$code" "$out"
 expect_contains "step 1: deploy refusal carries switch text" "$out" "$switch_text"
 
+id_after=$(service_id "$svc") || die "cannot read service ID after step 1 refused switch"
+[ -n "$id_after" ] || die "empty service ID after step 1 refused switch"
+ver_after=$(service_version "$svc") || die "cannot read service version after step 1 refused switch"
+[ -n "$ver_after" ] || die "empty service version after step 1 refused switch"
 ps_after=$(ps_snapshot) || die "cannot snapshot ps after step 1 refused switch"
-expect_eq "step 1: service ID unchanged after refused switch" "$id_repl" "$(service_id "$svc")"
-expect_eq "step 1: service version unchanged after refused switch" "$ver_repl" "$(service_version "$svc")"
+[ -n "$ps_after" ] || die "empty ps snapshot after step 1 refused switch"
+expect_eq "step 1: service ID unchanged after refused switch" "$id_repl" "$id_after"
+expect_eq "step 1: service version unchanged after refused switch" "$ver_repl" "$ver_after"
 expect_eq "step 1: ps snapshot unchanged after refused switch" "$ps_repl" "$ps_after"
 
 out=$(cli remove web </dev/null 2>&1); code=$?
@@ -357,7 +382,8 @@ printf '%s\n' "$out" >"$LOG/every-server-s1-deploy-global.out"
 expect_code "step 1: deploy every_server v1 after remove succeeds" 0 "$code" "$out"
 [ "$code" -eq 0 ] || finish
 
-id_global=$(service_id "$svc")
+id_global=$(service_id "$svc") || die "cannot read global service ID after step 1 deploy"
+[ -n "$id_global" ] || die "empty global service ID after step 1 deploy"
 if [ "$id_global" != "$id_repl" ]; then
   pass "step 1: new global service ID differs from replicated ID ($id_repl -> $id_global)"
 else
@@ -382,23 +408,30 @@ check_start_first "step 4 restart 2" "$svc" cli restart web
 check_every_server_state "step 4"
 
 # Step 5: five updates replaced no service.
-id_after_five=$(service_id "$svc")
+id_after_five=$(service_id "$svc") || die "cannot read service ID in step 5"
+[ -n "$id_after_five" ] || die "empty service ID in step 5"
 expect_eq "step 5: service ID unchanged across five updates" "$id_global" "$id_after_five"
 
 # Step 6: kedgr scale web --replicas 3 is refused and leaves service version unchanged.
-ver_before_scale=$(service_version "$svc")
+ver_before_scale=$(service_version "$svc") || die "cannot read service version before step 6 scale"
+[ -n "$ver_before_scale" ] || die "empty service version before step 6 scale"
 out=$(cli scale web --replicas 3 </dev/null 2>&1); code=$?
 printf '%s\n' "$out" >"$LOG/every-server-s6-scale.out"
 expect_code "step 6: scale on every_server role is refused" 1 "$code" "$out"
 expect_contains "step 6: scale refusal carries exact text" "$out" \
   "the role runs on every matching server; change its placement in the manifest instead"
-expect_eq "step 6: service version unchanged after refused scale" "$ver_before_scale" "$(service_version "$svc")"
+ver_after_scale=$(service_version "$svc") || die "cannot read service version after step 6 scale"
+[ -n "$ver_after_scale" ] || die "empty service version after step 6 scale"
+expect_eq "step 6: service version unchanged after refused scale" "$ver_before_scale" "$ver_after_scale"
 
 # Step 7: switch back to replicated (refused, then remove+deploy), then switch back to every_server (refused, remove+deploy).
 write_web_manifest replicated
-id_before_s7a=$(service_id "$svc")
-ver_before_s7a=$(service_version "$svc")
+id_before_s7a=$(service_id "$svc") || die "cannot read service ID before step 7a"
+[ -n "$id_before_s7a" ] || die "empty service ID before step 7a"
+ver_before_s7a=$(service_version "$svc") || die "cannot read service version before step 7a"
+[ -n "$ver_before_s7a" ] || die "empty service version before step 7a"
 ps_before_s7a=$(ps_snapshot) || die "cannot snapshot ps before step 7a"
+[ -n "$ps_before_s7a" ] || die "empty ps snapshot before step 7a"
 
 out=$(cli deploy web --dry-run --version "$WEB_V2_DIGEST" --manifest-dir "$mdir" </dev/null 2>&1); code=$?
 printf '%s\n' "$out" >"$LOG/every-server-s7a-dryrun-refuse.out"
@@ -410,9 +443,14 @@ printf '%s\n' "$out" >"$LOG/every-server-s7a-deploy-refuse.out"
 expect_code "step 7: deploy every_server->replicated is refused" 1 "$code" "$out"
 expect_contains "step 7: deploy refusal carries switch text" "$out" "$switch_text"
 
+id_after=$(service_id "$svc") || die "cannot read service ID after step 7a refused switch"
+[ -n "$id_after" ] || die "empty service ID after step 7a refused switch"
+ver_after=$(service_version "$svc") || die "cannot read service version after step 7a refused switch"
+[ -n "$ver_after" ] || die "empty service version after step 7a refused switch"
 ps_after=$(ps_snapshot) || die "cannot snapshot ps after step 7a refused switch"
-expect_eq "step 7: service ID unchanged after refused switch to replicated" "$id_before_s7a" "$(service_id "$svc")"
-expect_eq "step 7: service version unchanged after refused switch to replicated" "$ver_before_s7a" "$(service_version "$svc")"
+[ -n "$ps_after" ] || die "empty ps snapshot after step 7a refused switch"
+expect_eq "step 7: service ID unchanged after refused switch to replicated" "$id_before_s7a" "$id_after"
+expect_eq "step 7: service version unchanged after refused switch to replicated" "$ver_before_s7a" "$ver_after"
 expect_eq "step 7: ps snapshot unchanged after refused switch to replicated" "$ps_before_s7a" "$ps_after"
 
 out=$(cli remove web </dev/null 2>&1); code=$?
@@ -431,9 +469,12 @@ expect_eq "step 7: ps --json shows 2/2 without every_server" "2/2/false" \
   "$(jq -r '.[] | select(.app_key == "web") | .roles[0] | "\(.running)/\(.desired)/\(has("every_server"))"' <<<"$ps_s7a")"
 
 write_web_manifest every_server
-id_before_s7b=$(service_id "$svc")
-ver_before_s7b=$(service_version "$svc")
+id_before_s7b=$(service_id "$svc") || die "cannot read service ID before step 7b"
+[ -n "$id_before_s7b" ] || die "empty service ID before step 7b"
+ver_before_s7b=$(service_version "$svc") || die "cannot read service version before step 7b"
+[ -n "$ver_before_s7b" ] || die "empty service version before step 7b"
 ps_before_s7b=$(ps_snapshot) || die "cannot snapshot ps before step 7b"
+[ -n "$ps_before_s7b" ] || die "empty ps snapshot before step 7b"
 
 out=$(cli deploy web --dry-run --version "$WEB_V2_DIGEST" --manifest-dir "$mdir" </dev/null 2>&1); code=$?
 printf '%s\n' "$out" >"$LOG/every-server-s7b-dryrun-refuse.out"
@@ -445,9 +486,14 @@ printf '%s\n' "$out" >"$LOG/every-server-s7b-deploy-refuse.out"
 expect_code "step 7: deploy replicated->every_server again is refused" 1 "$code" "$out"
 expect_contains "step 7: deploy refusal carries switch text again" "$out" "$switch_text"
 
+id_after=$(service_id "$svc") || die "cannot read service ID after step 7b refused switch"
+[ -n "$id_after" ] || die "empty service ID after step 7b refused switch"
+ver_after=$(service_version "$svc") || die "cannot read service version after step 7b refused switch"
+[ -n "$ver_after" ] || die "empty service version after step 7b refused switch"
 ps_after=$(ps_snapshot) || die "cannot snapshot ps after step 7b refused switch"
-expect_eq "step 7: service ID unchanged after second refused switch" "$id_before_s7b" "$(service_id "$svc")"
-expect_eq "step 7: service version unchanged after second refused switch" "$ver_before_s7b" "$(service_version "$svc")"
+[ -n "$ps_after" ] || die "empty ps snapshot after step 7b refused switch"
+expect_eq "step 7: service ID unchanged after second refused switch" "$id_before_s7b" "$id_after"
+expect_eq "step 7: service version unchanged after second refused switch" "$ver_before_s7b" "$ver_after"
 expect_eq "step 7: ps snapshot unchanged after second refused switch" "$ps_before_s7b" "$ps_after"
 
 out=$(cli remove web </dev/null 2>&1); code=$?
