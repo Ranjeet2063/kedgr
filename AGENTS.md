@@ -54,6 +54,10 @@
   goroutine that outlives a request belongs to the controller, which drains it
   on shutdown.
 - Write the failing test first, and check that it fails without the change.
+- A dry-run test proves that no operation was recorded: no operation exists
+  for its request ID, or the history is unchanged. Checking only that no
+  operation is active misses a dry run that records a failed operation and
+  releases the lock.
 - A test never races the real clock or a tight deadline: no schedule that
   fires every minute, no deadline of a few seconds for work a loaded CI runner
   does, no sleep. Wait for the event itself. A sleep rewritten as an event wait
@@ -133,6 +137,18 @@
 - In a scenario, prove absence from a successful listing (captured, exit
   checked, exact match), prove a refusal by its diagnostic text, and record the
   "before" value as exactly one ID before comparing it with "after".
+- Do not rely on `set -e` in a scenario: many scenarios run without it, and
+  `die` inside `$(...)` exits only the subshell. Write `x=$(...) || die ...`.
+  When the comparison needs a value, such as a service ID, also refuse an
+  empty one: two failed captures compare equal as empty strings.
+- A TUI scenario waits for every text it will assert, then takes one snapshot
+  of that screen and counts exactly on it. Several snapshots, or a toggle used
+  as a frame barrier, can still combine two frames. `test/tuidriver` applies
+  each synchronized-output frame whole; the program's first view is not
+  bracketed yet (#553).
+- Size a TUI scenario's terminal from what it lists, with a floor and a cap.
+  Other runs on a shared daemon add their containers to the Server tab, and a
+  fixed height can push the scenario's own rows out of view.
 - When one environment cannot open its state, assert HTTP 503 with
   `environment_failed` for that environment while the agent keeps serving.
   Setup fixtures use Docker supplied by the fakeserver image or installed
@@ -219,6 +235,10 @@
   absent. A Docker volume list with warnings cannot establish absence. The
   secret guide needs one decision per declared secret and a valid inventory
   before it prompts.
+- Read a mode or state from Docker only with positive evidence: each answer
+  needs the field that proves it. A successful inspect that proves neither,
+  such as `"Mode":{}`, is refused with a fixed reason before any reservation
+  or pull, not taken as the default.
 - `third_party/` holds vendored packages with patches (for example, `xid`
   reads the machine id lazily so startup never searches PATH). Don't replace
   them with upstream copies.
