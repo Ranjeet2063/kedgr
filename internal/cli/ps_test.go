@@ -78,6 +78,97 @@ func TestPSScopesTextAndJSON(t *testing.T) {
 	}
 }
 
+func TestPSMarksEveryServerRoles(t *testing.T) {
+	managed := true
+	two := uint64(2)
+	apps := []api.App{
+		{
+			Managed:    &managed,
+			AppKey:     "api",
+			DockerName: "demo-prod-api-web",
+			Ref:        api.AppRef{Kind: "image", Name: "api"},
+			Roles: []api.Role{{
+				Name:        "web",
+				DockerName:  "demo-prod-api-web",
+				Desired:     &two,
+				Running:     2,
+				EveryServer: true,
+				Replicas: []api.Replica{
+					{State: "running", Health: "healthy", Image: "ghcr.io/acme/api:v1", Server: "a2"},
+					{State: "running", Health: "healthy", Image: "ghcr.io/acme/api:v1", Server: "a3"},
+				},
+			}},
+		},
+		{
+			Managed:    &managed,
+			AppKey:     "worker",
+			DockerName: "demo-prod-worker-main",
+			Ref:        api.AppRef{Kind: "image", Name: "worker"},
+			Roles: []api.Role{{
+				Name:       "main",
+				DockerName: "demo-prod-worker-main",
+				Desired:    &two,
+				Running:    2,
+				Replicas: []api.Replica{
+					{State: "running", Health: "healthy", Image: "ghcr.io/acme/worker:v1", Server: "a2"},
+					{State: "running", Health: "healthy", Image: "ghcr.io/acme/worker:v1", Server: "a3"},
+				},
+			}},
+		},
+	}
+	payload, err := json.Marshal(apps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(payload) }))
+	defer srv.Close()
+	cfg := ingressCLIConfig(t, srv.URL)
+
+	var textOut, errs bytes.Buffer
+	if code := Run([]string{"ps", "-e", "dev", "--config", cfg}, &textOut, &errs); code != 0 {
+		t.Fatalf("ps text exit %d: %s", code, &errs)
+	}
+	var apiLine, workerLine string
+	for _, line := range strings.Split(textOut.String(), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		switch fields[0] {
+		case "api":
+			apiLine = line
+		case "worker":
+			workerLine = line
+		}
+	}
+	if !strings.Contains(apiLine, "2/2 (one per server)") {
+		t.Errorf("global role line = %q, want 2/2 (one per server)", apiLine)
+	}
+	if fields := strings.Fields(apiLine); len(fields) < 5 || fields[4] != "2/2" {
+		t.Errorf("global role 5th whitespace field = %q, want 2/2 (line: %q)", fields, apiLine)
+	}
+	if !strings.Contains(workerLine, "2/2") || strings.Contains(workerLine, "one per server") {
+		t.Errorf("replicated role line = %q, want plain 2/2 without one per server", workerLine)
+	}
+
+	var jsonOut bytes.Buffer
+	errs.Reset()
+	if code := Run([]string{"ps", "-e", "dev", "--config", cfg, "--json"}, &jsonOut, &errs); code != 0 {
+		t.Fatalf("ps --json exit %d: %s", code, &errs)
+	}
+	var decoded []api.App
+	if err := json.Unmarshal(jsonOut.Bytes(), &decoded); err != nil {
+		t.Fatalf("unmarshal ps --json: %v\n%s", err, &jsonOut)
+	}
+	if len(decoded) != 2 || !decoded[0].Roles[0].EveryServer || decoded[1].Roles[0].EveryServer {
+		t.Errorf("ps --json decoded every_server = (%v, %v), want (true, false)\n%s",
+			decoded[0].Roles[0].EveryServer, decoded[1].Roles[0].EveryServer, &jsonOut)
+	}
+	if !strings.Contains(jsonOut.String(), `"every_server": true`) {
+		t.Errorf("ps --json missing \"every_server\": true:\n%s", &jsonOut)
+	}
+}
+
 func TestPSWithV080Inventory(t *testing.T) {
 	body := `[{"ref":{"kind":"image","name":"old"},"roles":[{"name":"web"},{"name":"worker"}]},{"ref":{"kind":"swarm","name":"old-service"},"roles":[]},{"ref":{"kind":"compose","name":"old-project"},"roles":[]}]`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, body) }))

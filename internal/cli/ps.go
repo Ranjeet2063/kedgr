@@ -66,7 +66,11 @@ func printPS(out, errout io.Writer, body []byte, asJSON, all bool) int {
 			if role.Desired != nil {
 				desired = fmt.Sprint(*role.Desired)
 			}
-			counts = append(counts, fmt.Sprintf("%d/%s", role.Running, desired))
+			count := fmt.Sprintf("%d/%s", role.Running, desired)
+			if role.EveryServer {
+				count += " (one per server)"
+			}
+			counts = append(counts, count)
 			for _, replica := range role.Replicas {
 				if replica.Server != "" && !slices.Contains(servers, replica.Server) {
 					servers = append(servers, replica.Server)

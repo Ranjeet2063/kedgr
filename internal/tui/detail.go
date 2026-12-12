@@ -82,7 +82,11 @@ func (d *detailModel) content(st styles, now time.Time, w int) string {
 		if role.Running < desired {
 			rs = st.err
 		}
-		label := st.bold.Render(sanitize(role.Name)) + "  " + rs.Render(fmt.Sprintf("%d/%d running", role.Running, desired))
+		summary := fmt.Sprintf("%d/%d running", role.Running, desired)
+		if role.EveryServer {
+			summary += ", one per server"
+		}
+		label := st.bold.Render(sanitize(role.Name)) + "  " + rs.Render(summary)
 		t := tree.Root(label).Enumerator(tree.RoundedEnumerator).EnumeratorStyle(st.faint).IndenterStyle(st.faint).RootStyle(lipgloss.NewStyle())
 		for _, r := range role.Replicas {
 			t.Child(" " + replicaLine(st, r, now, max(w-6, 20)))
