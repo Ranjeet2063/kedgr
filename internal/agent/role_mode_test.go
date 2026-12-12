@@ -2,7 +2,9 @@ package agent
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -100,12 +102,27 @@ func TestDryRunShowsModeRefusalsOverHTTP(t *testing.T) {
 			f.ctrl.Hosts = hostOf(eng)
 			seedBinding(t, f, tc.boundID)
 
+			historyBefore, err := f.s.DeployHistory(context.Background(), "api")
+			if err != nil {
+				t.Fatalf("DeployHistory before dry run: %v", err)
+			}
+
 			// 1. Synchronous dry run (per R3-P26: "dry_run": true in the JSON body).
 			w := f.call("POST", "/deploys", apDeployToken, deployBody("dry-1", true, tc.everyServer))
 			if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), tc.wantText) || strings.Contains(w.Body.String(), hiddenText) {
 				t.Fatalf("dry run = %d %s, want 400 containing %q (not %q)", w.Code, w.Body.String(), tc.wantText, hiddenText)
 			}
 			f.noOperation()
+			if op, err := f.s.OperationForRequest(context.Background(), "dry-1"); !errors.Is(err, sql.ErrNoRows) {
+				t.Fatalf("OperationForRequest(dry-1) = (%+v, %v), want sql.ErrNoRows", op, err)
+			}
+			historyAfter, err := f.s.DeployHistory(context.Background(), "api")
+			if err != nil {
+				t.Fatalf("DeployHistory after dry run: %v", err)
+			}
+			if len(historyAfter) != len(historyBefore) {
+				t.Fatalf("DeployHistory changed on dry run: before=%d after=%d", len(historyBefore), len(historyAfter))
+			}
 
 			// 2. Real deploy request with its own request ID records the same public error.
 			w2 := f.call("POST", "/deploys", apDeployToken, deployBody("real-1", false, tc.everyServer))
