@@ -731,3 +731,102 @@ func TestPlanOfAnEveryServerRoleIgnoresNodeCount(t *testing.T) {
 		t.Fatalf("restart plan changed with node count:\n2 nodes: %s\n3 nodes: %s", restart2, restart3)
 	}
 }
+
+func TestScaleRefusesAnEveryServerRole(t *testing.T) {
+	const want = "the role runs on every matching server; change its placement in the manifest instead"
+	ctx := context.Background()
+	admin := Actor{ID: "admin", Admin: true}
+	img := "ghcr.io/acme/api@sha256:" + strings.Repeat("1", 64)
+	three := 3
+
+	if !PublicMessage(want) {
+		t.Errorf("PublicMessage(%q) = false, want true", want)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		appExtra  string
+		roleExtra string
+		scaleRole string
+	}{
+		{
+			name:      "role-level every_server",
+			roleExtra: `,"placement":{"every_server":true,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`,
+			scaleRole: "web",
+		},
+		{
+			name:      "app-level every_server",
+			appExtra:  `,"placement":{"every_server":true,"labels":{"tier":"api"}}`,
+			roleExtra: `,"health":{"test":["CMD","true"]}`,
+			scaleRole: "web",
+		},
+		{
+			name:      "single-role app with empty role",
+			appExtra:  `,"placement":{"every_server":true,"labels":{"tier":"api"}}`,
+			roleExtra: `,"health":{"test":["CMD","true"]}`,
+			scaleRole: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRoleModeFixture(t)
+			m := everyServerManifest(t, tc.appExtra, tc.roleExtra)
+			if op := f.deploy("dep-1", "api", img, m); op.State != "succeeded" {
+				t.Fatalf("initial deploy state=%s err=%q", op.State, op.Err)
+			}
+			before := f.snapshot(t, "api")
+			beforeInspects := f.eng.inspectCount()
+
+			if _, err := f.ctrl.Plan(ctx, admin, Request{DeployRequest: api.DeployRequest{Kind: "scale", App: "api", Role: tc.scaleRole, Replicas: &three, DryRun: true}}); err == nil || err.Error() != want {
+				t.Fatalf("Plan scale = %v, want %q", err, want)
+			}
+			if _, _, err := f.ctrl.Admit(ctx, admin, Request{DeployRequest: api.DeployRequest{RequestID: "scale-1", Kind: "scale", App: "api", Role: tc.scaleRole, Replicas: &three}}); err == nil || err.Error() != want {
+				t.Fatalf("Admit scale = %v, want %q", err, want)
+			}
+			f.assertUnchanged(t, "api", "", before)
+			if got := f.eng.inspectCount(); got != beforeInspects {
+				t.Fatalf("refused scale inspected Docker %d times, want 0", got-beforeInspects)
+			}
+		})
+	}
+}
+
+func TestScaleKeepsRoleDiagnostics(t *testing.T) {
+	const want = "the role runs on every matching server; change its placement in the manifest instead"
+	ctx := context.Background()
+	admin := Actor{ID: "admin", Admin: true}
+	img := "ghcr.io/acme/api@sha256:" + strings.Repeat("1", 64)
+	three := 3
+
+	raw := `{"project":"demo","network":"overlay",` +
+		`"servers":{"a":{"ssh":"ops@10.0.0.1","address":"10.0.0.1","agent":true},"b":{"ssh":"ops@10.0.0.2","address":"10.0.0.2"}},` +
+		`"apps":{"api":{"kind":"image","image":"ghcr.io/acme/api","placement":{"every_server":true,"labels":{"tier":"api"}},` +
+		`"roles":{"web":{"command":["serve"],"health":{"test":["CMD","true"]}},` +
+		`"worker":{"command":["work"],"replicas":1,"placement":{"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}}}}}}`
+	m, err := manifest.DecodeJSON([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f := newRoleModeFixture(t)
+	if op := f.deploy("dep-1", "api", img, *m); op.State != "succeeded" {
+		t.Fatalf("initial deploy state=%s err=%q", op.State, op.Err)
+	}
+	before := f.snapshot(t, "api")
+
+	if _, err := f.ctrl.Plan(ctx, admin, Request{DeployRequest: api.DeployRequest{Kind: "scale", App: "api", Role: "", Replicas: &three, DryRun: true}}); err == nil || err.Error() != "role required" {
+		t.Fatalf("Plan scale no role = %v, want %q", err, "role required")
+	}
+	if _, err := f.ctrl.Plan(ctx, admin, Request{DeployRequest: api.DeployRequest{Kind: "scale", App: "api", Role: "typo", Replicas: &three, DryRun: true}}); err == nil || err.Error() != "role not found" {
+		t.Fatalf("Plan scale misspelled role = %v, want %q", err, "role not found")
+	}
+	if _, err := f.ctrl.Plan(ctx, admin, Request{DeployRequest: api.DeployRequest{Kind: "scale", App: "api", Role: "worker", Replicas: &three, DryRun: true}}); err != nil {
+		t.Fatalf("Plan scale replicated sibling = %v, want nil", err)
+	}
+	if _, err := f.ctrl.Plan(ctx, admin, Request{DeployRequest: api.DeployRequest{Kind: "scale", App: "api", Role: "web", Replicas: &three, DryRun: true}}); err == nil || err.Error() != want {
+		t.Fatalf("Plan scale global role = %v, want %q", err, want)
+	}
+	if _, _, err := f.ctrl.Admit(ctx, admin, Request{DeployRequest: api.DeployRequest{RequestID: "scale-web", Kind: "scale", App: "api", Role: "web", Replicas: &three}}); err == nil || err.Error() != want {
+		t.Fatalf("Admit scale global role = %v, want %q", err, want)
+	}
+	f.assertUnchanged(t, "api", "", before)
+}

@@ -683,8 +683,8 @@ func (c *Controller) Admit(ctx context.Context, actor Actor, req Request) (state
 		if compose {
 			return state.Operation{}, false, errScaleCompose
 		}
-		if isEveryServerConnector(req.App, m) {
-			return state.Operation{}, false, errScaleEveryServer
+		if refusal := scaleEveryServer(m, req.App, req.Role); refusal != "" {
+			return state.Operation{}, false, refusal
 		}
 	}
 	if req.Kind == "exec" {

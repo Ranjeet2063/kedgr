@@ -29,6 +29,7 @@ const (
 type roleModeEngine struct {
 	*everyServerRoleEngine
 	mu2         sync.Mutex
+	inspects    int
 	creates     int
 	updates     int
 	deletes     int
@@ -84,8 +85,15 @@ func (e *roleModeEngine) CreateContainer(ctx context.Context, name string, spec 
 	return e.everyServerRoleEngine.CreateContainer(ctx, name, spec)
 }
 
+func (e *roleModeEngine) inspectCount() int {
+	e.mu2.Lock()
+	defer e.mu2.Unlock()
+	return e.inspects
+}
+
 func (e *roleModeEngine) InspectService(ctx context.Context, name string) (engine.ServiceSnapshot, error) {
 	e.mu2.Lock()
+	e.inspects++
 	errOverride, hasErr := e.inspectErrs[name]
 	overrideID, hasOverride := e.nameAliasID[name]
 	e.mu2.Unlock()
