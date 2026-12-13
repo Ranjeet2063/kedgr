@@ -63,6 +63,52 @@ func TestRuntimeChangePreservesSpecAndSetsGeneration(t *testing.T) {
 		t.Fatalf("scale from zero: %d %v", n, err)
 	}
 }
+
+func TestRestartSpecNeverPausesOnFailure(t *testing.T) {
+	binding := state.Binding{App: "app", Role: "web", Name: "app-web", ServiceID: "id"}
+	pausing := json.RawMessage(`{"Name":"app-web","Labels":{"kedgr.app":"app"},"TaskTemplate":{"ForceUpdate":1,"ContainerSpec":{"Image":"image@sha256:aa","Labels":{"kedgr.app":"app"}}},"Mode":{"Replicated":{"Replicas":2}},"UpdateConfig":{"Parallelism":1,"FailureAction":"pause","Order":"start-first","Monitor":5000000000}}`)
+	t.Run("restart forces continue and keeps other update config fields", func(t *testing.T) {
+		got, _, err := runtimeSpec(pausing, binding, "shop", "stage", "op", "restart", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var v struct{ UpdateConfig map[string]any }
+		if err := json.Unmarshal(got, &v); err != nil {
+			t.Fatal(err)
+		}
+		if v.UpdateConfig["FailureAction"] != "continue" || v.UpdateConfig["Parallelism"] != float64(1) || v.UpdateConfig["Order"] != "start-first" || v.UpdateConfig["Monitor"] != float64(5000000000) {
+			t.Fatalf("restart UpdateConfig = %v", v.UpdateConfig)
+		}
+	})
+	t.Run("scale leaves pause unchanged", func(t *testing.T) {
+		three := 3
+		got, _, err := runtimeSpec(pausing, binding, "shop", "stage", "op", "scale", &three)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var v struct{ UpdateConfig map[string]any }
+		if err := json.Unmarshal(got, &v); err != nil {
+			t.Fatal(err)
+		}
+		if v.UpdateConfig["FailureAction"] != "pause" {
+			t.Fatalf("scale UpdateConfig = %v, want FailureAction pause", v.UpdateConfig)
+		}
+	})
+	t.Run("restart adds no UpdateConfig when absent", func(t *testing.T) {
+		without := json.RawMessage(`{"Name":"app-web","Labels":{"kedgr.app":"app"},"TaskTemplate":{"ForceUpdate":1,"ContainerSpec":{"Image":"image@sha256:aa","Labels":{"kedgr.app":"app"}}},"Mode":{"Replicated":{"Replicas":2}}}`)
+		got, _, err := runtimeSpec(without, binding, "shop", "stage", "op", "restart", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var v map[string]any
+		if err := json.Unmarshal(got, &v); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := v["UpdateConfig"]; ok {
+			t.Fatalf("restart added UpdateConfig: %s", got)
+		}
+	})
+}
 func TestRuntimeRejectsForeignIdentityAndBadCount(t *testing.T) {
 	b := state.Binding{App: "app", Role: "web", Name: "name"}
 	own := json.RawMessage(`{"Name":"name","TaskTemplate":{"ContainerSpec":{}},"Mode":{"Replicated":{"Replicas":1}}}`)

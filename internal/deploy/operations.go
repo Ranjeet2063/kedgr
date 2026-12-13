@@ -109,6 +109,10 @@ func runtimeSpec(raw json.RawMessage, b state.Binding, project, environment, ope
 			}
 		}
 		task["ForceUpdate"] = current + 1
+		// A restart has no failed-start limit; "pause" would stall waiting for a drain a paused update never does.
+		if uc, ok := spec["UpdateConfig"].(map[string]any); ok {
+			uc["FailureAction"] = "continue"
+		}
 	case "scale":
 		if !hasReplicated {
 			return nil, 0, errors.New("service is not replicated")

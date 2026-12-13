@@ -975,7 +975,7 @@ func TestUpdateRoleStopsAtTheStartAttemptLimit(t *testing.T) {
 	}
 }
 
-func TestServiceSpecLetsKedgrDecideWhenAnUpdateFails(t *testing.T) {
+func TestServiceSpecPausesAStartFirstUpdateOnFailure(t *testing.T) {
 	one := 1
 	b, err := serviceSpec("env", "proj", "app", "web", (&manifest.Manifest{Project: "proj"}).ServiceName("env", "app", "web"), "op", "network", "image", func(v string) string { return (&manifest.Manifest{Project: "proj"}).VolumeName("env", v) }, nil, manifest.Role{Replicas: &one, Health: &manifest.Health{Test: []string{"CMD", "true"}}}, manifest.Anywhere{}, "start-first", "10s", nil, "")
 	if err != nil {
@@ -988,8 +988,8 @@ func TestServiceSpecLetsKedgrDecideWhenAnUpdateFails(t *testing.T) {
 	if err = json.Unmarshal(b, &v); err != nil {
 		t.Fatal(err)
 	}
-	// Swarm keeps replacing a failing new task; Kedgr counts them and compensates when its attempts are used up.
-	if v.UpdateConfig["FailureAction"] != "continue" || v.UpdateConfig["Order"] != "start-first" {
+	// Swarm pauses a start-first Docker-health update at the first failed candidate so the old tasks keep running.
+	if v.UpdateConfig["FailureAction"] != "pause" || v.UpdateConfig["Order"] != "start-first" {
 		t.Fatalf("update config %v", v.UpdateConfig)
 	}
 	if v.RollbackConfig["FailureAction"] != "rollback" || v.RollbackConfig["Order"] != "start-first" {
@@ -1001,6 +1001,22 @@ func TestServiceSpecLetsKedgrDecideWhenAnUpdateFails(t *testing.T) {
 	rp := v.TaskTemplate.RestartPolicy
 	if rp["Condition"] != "any" || rp["Delay"] != float64(5*time.Second) || rp["MaxAttempts"] != float64(0) {
 		t.Fatalf("restart policy %v", rp)
+	}
+}
+
+func TestServiceSpecKeepsContinueForAnUptimeRole(t *testing.T) {
+	one := 1
+	s := "5s"
+	b, err := serviceSpec("env", "proj", "app", "web", (&manifest.Manifest{Project: "proj"}).ServiceName("env", "app", "web"), "op", "network", "image", func(v string) string { return (&manifest.Manifest{Project: "proj"}).VolumeName("env", v) }, nil, manifest.Role{Replicas: &one, Health: &manifest.Health{Uptime: &s}}, manifest.Anywhere{}, "start-first", "10s", nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct{ UpdateConfig map[string]any }
+	if err = json.Unmarshal(b, &v); err != nil {
+		t.Fatal(err)
+	}
+	if v.UpdateConfig["FailureAction"] != "continue" {
+		t.Fatalf("update config %v, want FailureAction continue", v.UpdateConfig)
 	}
 }
 
