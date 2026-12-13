@@ -105,6 +105,7 @@ const (
 	carryNoteN3         = "; the test store holds a different token for each of the agent's addresses and both were kept"
 	carryNoteN4         = "; the token stored for the old address could not be removed"
 	carryNoteOtherAgent = "; a token saved on this machine for the old address is not this agent's, so it was left there"
+	carryNoteNewToken   = "; a new token was made, so the token saved on this machine for the old address was left there"
 	carryErrE1          = "the admin token could not be moved to the agent's new address in the test store, which holds its only copy on this machine: restore access to the test store, or set the token in $CUSTOM_TOKEN, then run setup again"
 	carryErrE2          = "the test store holds two different admin tokens for shop/p5, one for the agent's old address and one for its new address: set the one that works in $CUSTOM_TOKEN, then run setup again"
 )
@@ -964,7 +965,31 @@ func TestCLIConfigDoesNotCarryATokenToAnotherAgent(t *testing.T) {
 		}
 		s := newCarrySession(path, carryNewIP, store, "", false)
 		s.Token = "bty.shop.p5.newlymintedtoken"
-		assertTokenLeftForOtherAgent(t, s, path, store)
+		status, detail, err := cliConfigStep(context.Background(), s)
+		if err != nil {
+			t.Fatalf("cliConfigStep failed: %v", err)
+		}
+		if status != StatusChanged {
+			t.Fatalf("status = %q, want %q", status, StatusChanged)
+		}
+		if !strings.HasSuffix(detail, carryNoteNewToken) {
+			t.Fatalf("detail = %q, want suffix %q", detail, carryNoteNewToken)
+		}
+		if strings.Contains(detail, carryOldToken) || strings.Contains(detail, agent.Digest(carryOldToken)) {
+			t.Fatalf("detail leaked token or digest: %q", detail)
+		}
+		if got := readCarryURL(t, path); got != carryNewURL {
+			t.Fatalf("config url = %q, want %q", got, carryNewURL)
+		}
+		if store.Sets() != 0 || store.Deletes() != 0 {
+			t.Fatalf("sets=%d deletes=%d, want 0/0", store.Sets(), store.Deletes())
+		}
+		if got, err := store.Memory.Get(carryKey(carryOldURL)); err != nil || got != carryOldToken {
+			t.Fatalf("old key = (%q, %v), want (%q, nil)", got, err, carryOldToken)
+		}
+		if _, err := store.Memory.Get(carryKey(carryNewURL)); !errors.Is(err, credstore.ErrNotFound) {
+			t.Fatalf("new key err = %v, want ErrNotFound", err)
+		}
 	})
 }
 

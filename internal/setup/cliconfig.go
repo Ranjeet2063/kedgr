@@ -117,6 +117,11 @@ func (s *Session) carryStoredToken(old, next agentclient.Environment, variableSe
 			note: fmt.Sprintf("; the %s could not be read, so a token saved there for the agent's old address was not moved", storeName),
 		}, nil
 	}
+	if s.Token != "" || s.newToken != nil {
+		return tokenCarry{
+			note: "; a new token was made, so the token saved on this machine for the old address was left there",
+		}, nil
+	}
 	if !s.targetRecognisesAdminToken(oldToken) {
 		return tokenCarry{
 			note: "; a token saved on this machine for the old address is not this agent's, so it was left there",
@@ -164,11 +169,8 @@ func (s *Session) carryStoredToken(old, next agentclient.Environment, variableSe
 }
 
 // targetRecognisesAdminToken reports whether the target server's existing agent configuration lists token as an admin
-// token for this run's project and environment and this run did not mint a new token.
+// token for this run's project and environment.
 func (s *Session) targetRecognisesAdminToken(token string) bool {
-	if s.Token != "" || s.newToken != nil {
-		return false
-	}
 	h := s.hosted()
 	if h == nil {
 		return false
