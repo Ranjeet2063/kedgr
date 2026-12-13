@@ -87,8 +87,8 @@ const shownValueLimit = 60
 // specChanges lists, one line each, what the release's spec does to the live spec of a role: a field of the live spec the
 // release does not produce, which the deploy drops, and one the release produces differently, which the deploy sets. A field
 // only the release produces is normally omitted, except when the first deploy disables the Docker health check.
-// Both specs are compared as sameSpec does, with what
-// Docker adds on its own, the Kedgr labels and the Swarm force-update counter set aside. Variables of the environment are
+// Both specs are compared as sameSpec does, with what Docker adds on its own, the Kedgr labels, the Swarm force-update
+// counter and UpdateConfig.FailureAction set aside. Variables of the environment are
 // listed by name and their values never shown, as are the KEDGR_* ones, which every deploy sets. The log driver has its own
 // line, as it always had.
 func specChanges(role string, live, desired json.RawMessage) []string {
@@ -159,7 +159,7 @@ func pick(n int, one, many string) string {
 }
 
 // comparableSpec decodes a spec and sets aside what is not a setting of the role: the name, what Docker adds, the Kedgr
-// labels and the force-update counter, which every restart changes.
+// labels, the force-update counter, which every restart changes, and UpdateConfig.FailureAction, which Kedgr owns.
 func comparableSpec(raw json.RawMessage) (map[string]any, bool) {
 	var v map[string]any
 	d := json.NewDecoder(bytes.NewReader(raw))
@@ -174,6 +174,9 @@ func comparableSpec(raw json.RawMessage) (map[string]any, bool) {
 		if c, ok := task["ContainerSpec"].(map[string]any); ok {
 			dropKedgrLabels(c)
 		}
+	}
+	if uc, ok := v["UpdateConfig"].(map[string]any); ok {
+		delete(uc, "FailureAction")
 	}
 	dropKedgrLabels(v)
 	if ep, ok := v["EndpointSpec"].(map[string]any); ok && ep["Mode"] == "vip" {

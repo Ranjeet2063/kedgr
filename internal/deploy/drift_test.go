@@ -56,6 +56,33 @@ func TestRoleDriftIsEmptyForTheSpecTheReleaseProduces(t *testing.T) {
 	}
 }
 
+func TestRoleDriftSetsAsideTheUpdateFailureAction(t *testing.T) {
+	want := driftDesired(t, driftRole())
+	t.Run("failure action ignored", func(t *testing.T) {
+		live := edited(t, want, func(spec, _ map[string]any) {
+			uc := spec["UpdateConfig"].(map[string]any)
+			if uc["FailureAction"] == "pause" {
+				uc["FailureAction"] = "continue"
+			} else {
+				uc["FailureAction"] = "pause"
+			}
+		})
+		lines, scaled := roleDrift("api/web", live, want, false)
+		if len(lines) != 0 || scaled != "" {
+			t.Fatalf("lines %q scaled %q", lines, scaled)
+		}
+	})
+	t.Run("other update config fields stay compared", func(t *testing.T) {
+		parallel := edited(t, want, func(spec, _ map[string]any) {
+			spec["UpdateConfig"].(map[string]any)["Parallelism"] = 2
+		})
+		lines, scaled := roleDrift("api/web", parallel, want, false)
+		if len(lines) != 1 || !strings.Contains(lines[0], "UpdateConfig.Parallelism") || scaled != "" {
+			t.Fatalf("lines %q scaled %q, want one UpdateConfig.Parallelism line", lines, scaled)
+		}
+	})
+}
+
 func TestRoleDriftNamesAReplicaCountChangedByHand(t *testing.T) {
 	want := driftDesired(t, driftRole())
 	live := edited(t, want, func(spec, _ map[string]any) {
