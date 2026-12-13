@@ -778,7 +778,7 @@ func (e *daemon) WaitContainer(ctx context.Context, id string) (int, error) {
 	}
 	defer resp.Body.Close()
 	var x struct {
-		StatusCode int
+		StatusCode *int
 		Error      *struct{ Message string }
 	}
 	if err = json.NewDecoder(io.LimitReader(resp.Body, maxDockerResponse)).Decode(&x); err != nil {
@@ -787,7 +787,10 @@ func (e *daemon) WaitContainer(ctx context.Context, id string) (int, error) {
 	if x.Error != nil && x.Error.Message != "" {
 		return 0, fmt.Errorf("Docker container wait failed") //nolint:staticcheck // Docker is a proper name.
 	}
-	return x.StatusCode, nil
+	if x.StatusCode == nil {
+		return 0, fmt.Errorf("invalid Docker wait response")
+	}
+	return *x.StatusCode, nil
 }
 
 // RemoveContainer removes a container, stopping it first if it runs: the backup helpers are throwaway and must go even when

@@ -421,3 +421,36 @@ func TestRemoveVolumeOutlastsTheClientTimeout(t *testing.T) {
 		})
 	}
 }
+
+func TestWaitContainerRequiresExplicitStatusCode(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		body    string
+		want    int
+		wantErr bool
+	}{
+		{"missing status code", `{}`, 0, true},
+		{"null status code", `{"StatusCode":null}`, 0, true},
+		{"explicit zero", `{"StatusCode":0}`, 0, false},
+		{"explicit nonzero", `{"StatusCode":1}`, 1, false},
+		{"error object", `{"Error":{"Message":"failed"}}`, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := fakeEngine(func(r *http.Request) (*http.Response, error) {
+				if r.Method != "POST" || r.URL.Path != "/v1.44/containers/c1/wait" {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				}
+				return response(200, tc.body), nil
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			got, err := e.WaitContainer(ctx, "c1")
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("WaitContainer(%s) = (%d, %v), wantErr=%v", tc.body, got, err, tc.wantErr)
+			}
+			if !tc.wantErr && got != tc.want {
+				t.Fatalf("WaitContainer(%s) = %d, want %d", tc.body, got, tc.want)
+			}
+		})
+	}
+}
