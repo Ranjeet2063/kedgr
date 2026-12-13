@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -184,17 +185,17 @@ func TestDoctorReportsDockerVersions(t *testing.T) {
 }
 
 func TestClusterChecksIncludeDockerVersions(t *testing.T) {
-	nodes := []engine.Node{
+	cluster := &serverCluster{nodes: []engine.Node{
 		{ID: "n1", Hostname: "pg", Role: "manager", State: "ready", ManagerReachability: "reachable", EngineVersion: "29.7.2"},
 		{ID: "n2", Hostname: "api1", Role: "worker", State: "ready", EngineVersion: "29.7.2"},
-	}
+	}}
 	hs, err := engine.HostsOf("pg", map[string]engine.Host{"pg": opsHost{nodeDaemon: nodeDaemon{node: "n1"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	sh, f, _, _ := clusterRouteFile(t)
 	f.Server = "pg"
-	sh.Engine = engine.Assemble(&serverCluster{nodes: nodes}, hs)
+	sh.Engine = engine.Assemble(cluster, hs)
 	h := openClusterRouteHost(t, sh, f)
 
 	var check monitor.Check
@@ -211,9 +212,20 @@ func TestClusterChecksIncludeDockerVersions(t *testing.T) {
 		t.Fatalf("docker_versions interval=%s failures=%d, want 30s and 2", check.Interval(), check.Failures())
 	}
 
+	got := check.Run(context.Background())
+	if got.State != monitor.OK || got.Detail != "Docker 29.7.2 on 2 servers" {
+		t.Fatalf("equal versions = %+v, want ok Docker 29.7.2 on 2 servers", got)
+	}
+	cluster.nodes[1].EngineVersion = "29.1.3"
+	wantWarn := "Docker differs between servers: api1 29.1.3, pg 29.7.2; run the same Docker build on every server"
+	got = check.Run(context.Background())
+	if got.State != monitor.Warning || got.Detail != wantWarn {
+		t.Fatalf("mismatch = %+v, want warning %q", got, wantWarn)
+	}
+
 	now := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
 	if err := h.cluster.store.PutCheck(context.Background(), state.CheckState{
-		Name: dockerVersionsCheck, State: monitor.OK, Detail: "Docker 29.7.2 on 2 servers", Since: now,
+		Name: dockerVersionsCheck, State: got.State, Detail: got.Detail, Since: now,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -230,4 +242,116 @@ func TestClusterChecksIncludeDockerVersions(t *testing.T) {
 		}
 	}
 	t.Fatal("docker_versions row missing from CheckRows")
+}
+
+type dockerVersionsFailNodeID struct {
+	opsHost
+}
+
+func (dockerVersionsFailNodeID) NodeID(context.Context) (string, error) {
+	return "", errors.New("node id unavailable")
+}
+
+type dockerVersionsFailNodeIDDoctor struct {
+	doctorServerHost
+}
+
+func (dockerVersionsFailNodeIDDoctor) NodeID(context.Context) (string, error) {
+	return "", errors.New("node id unavailable")
+}
+
+func TestDockerVersionsUnavailable(t *testing.T) {
+	equalNodes := []engine.Node{
+		{ID: "n1", Hostname: "pg", Role: "manager", State: "ready", ManagerReachability: "reachable", EngineVersion: "29.7.2"},
+		{ID: "n2", Hostname: "api1", Role: "worker", State: "ready", EngineVersion: "29.7.2"},
+	}
+	t.Run("monitor node list fails", func(t *testing.T) {
+		cluster := &serverCluster{nodes: equalNodes, err: errors.New("nodes unavailable")}
+		hs, err := engine.HostsOf("pg", map[string]engine.Host{"pg": opsHost{nodeDaemon: nodeDaemon{node: "n1"}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sh, f, _, _ := clusterRouteFile(t)
+		f.Server = "pg"
+		sh.Engine = engine.Assemble(cluster, hs)
+		h := openClusterRouteHost(t, sh, f)
+		check := dockerVersionsMonitorCheck(t, h)
+		got := check.Run(context.Background())
+		if got.State != monitor.Unknown || got.Detail != "Swarm node list unavailable" {
+			t.Fatalf("monitor nodes fail = %+v, want unknown Swarm node list unavailable", got)
+		}
+	})
+	t.Run("monitor agent node ID fails", func(t *testing.T) {
+		cluster := &serverCluster{nodes: equalNodes}
+		hs, err := engine.HostsOf("pg", map[string]engine.Host{"pg": dockerVersionsFailNodeID{opsHost: opsHost{nodeDaemon: nodeDaemon{node: "n1"}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sh, f, _, _ := clusterRouteFile(t)
+		f.Server = "pg"
+		sh.Engine = engine.Assemble(cluster, hs)
+		h := openClusterRouteHost(t, sh, f)
+		check := dockerVersionsMonitorCheck(t, h)
+		got := check.Run(context.Background())
+		if got.State != monitor.Unknown || got.Detail != "Swarm node list unavailable" {
+			t.Fatalf("monitor node ID fail = %+v, want unknown Swarm node list unavailable", got)
+		}
+	})
+	t.Run("doctor node list fails", func(t *testing.T) {
+		cluster := &serverCluster{nodes: equalNodes, err: errors.New("nodes unavailable")}
+		hs, err := engine.HostsOf("pg", map[string]engine.Host{"pg": doctorServerHost{nodeDaemon: nodeDaemon{node: "n1"}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := engine.Assemble(cluster, hs)
+		got := doctorDockerVersions(t, e)
+		if got.OK || got.Critical || got.Detail != "unavailable" {
+			t.Fatalf("doctor nodes fail = %+v, want not ok, not critical, unavailable", got)
+		}
+	})
+	t.Run("doctor agent node ID fails", func(t *testing.T) {
+		cluster := &serverCluster{nodes: equalNodes}
+		hs, err := engine.HostsOf("pg", map[string]engine.Host{
+			"pg": dockerVersionsFailNodeIDDoctor{doctorServerHost: doctorServerHost{nodeDaemon: nodeDaemon{node: "n1"}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := engine.Assemble(cluster, hs)
+		got := doctorDockerVersions(t, e)
+		if got.OK || got.Critical || got.Detail != "unavailable" {
+			t.Fatalf("doctor node ID fail = %+v, want not ok, not critical, unavailable", got)
+		}
+	})
+}
+
+func dockerVersionsMonitorCheck(t *testing.T, h *Host) monitor.Check {
+	t.Helper()
+	for _, ch := range h.cluster.checks(context.Background()) {
+		if ch.Name() == "docker_versions" {
+			return ch
+		}
+	}
+	t.Fatal("docker_versions check missing")
+	return nil
+}
+
+func doctorDockerVersions(t *testing.T, e *engine.Engine) api.Check {
+	t.Helper()
+	h := HandlerWithMetrics(monitoringConfig(""), e, nil)
+	w := serveRequest(t, h, http.MethodGet, "/v1/projects/demo/environments/lab/doctor", monitoringToken("a"))
+	if w.Code != http.StatusOK {
+		t.Fatalf("doctor: %d %s", w.Code, w.Body.String())
+	}
+	var report api.DoctorReport
+	if err := json.Unmarshal(w.Body.Bytes(), &report); err != nil {
+		t.Fatalf("decode doctor: %v", err)
+	}
+	for i := range report.Checks {
+		if report.Checks[i].Name == "docker_versions" {
+			return report.Checks[i]
+		}
+	}
+	t.Fatalf("docker_versions check missing from doctor report: %+v", report.Checks)
+	return api.Check{}
 }
