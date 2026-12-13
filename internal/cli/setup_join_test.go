@@ -1187,6 +1187,60 @@ func TestJoinPassesADefaultEncryptedNetworkOnAStandardUnderlay(t *testing.T) {
 	testJoinEncryptedUnderlay(t, "", "1500")
 }
 
+func TestJoinPassesAPlainNetworkAtTheUnderlayBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		member bool
+	}{
+		{"joining server", false},
+		{"member with another Docker build", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := writeClusterManifest(t, `servers:
+  pg:
+    ssh: ops@pg
+    address: 172.31.250.10
+    agent: true
+  api1:
+    ssh: ops@api1
+    address: 172.31.250.11
+`)
+			const nodeID = "nodeapi100000000000000001"
+			fake := newJoinClusterFake(t, nodeID)
+			mgr := &joinFakeHost{base: installedManagerBox(t, "ops@pg", "172.31.250.10"), isManager: true, fake: fake, nodeID: "nodepg0000000000000000001", overlayMTU: "1450"}
+			box := &joinFakeHost{base: inactiveFreshBox(t, "ops@api1", "172.31.250.11"), fake: fake, nodeID: nodeID, mtu: "1500"}
+			mgr.base.probe += "\nnetwork_options={\"com.docker.network.driver.overlay.vxlanid_list\":\"4097\"}\n"
+			want := "172.31.250.10:2377 and 172.31.250.10:7946 reachable; MTU OK; network p5net is not encrypted"
+			if tc.member {
+				fake.managerNodes[nodeID] = map[string]string{"kedgr.server": "api1"}
+				fake.nodeVersions[nodeID] = 3
+				box.base.probe = strings.ReplaceAll(box.base.probe, "swarm=inactive false", "swarm=active false")
+				box.base.probe = strings.ReplaceAll(box.base.probe, `docker_build="6a43e3d" "Docker Engine - Community"`, `docker_build="29.9.3-0ubuntu1" ""`)
+				want += "; Docker differs from pg's (29.9.3 (29.9.3-0ubuntu1) here, 29.9.3 (6a43e3d, Docker Engine - Community) there)"
+			}
+			withRecordedRunners(t, map[string]setup.Runner{"ops@pg": mgr, "ops@api1": box})
+			t.Setenv("KEDGR_SHOP_P5_TOKEN", testNodeAdminTok)
+			code, out, errout := runSetupCmd("-e", "p5", "--server", "api1", "--manifest-dir", dir, "--json")
+			if code != 0 || errout != "" {
+				t.Fatalf("exit %d, stderr %q, stdout %s", code, errout, out)
+			}
+			var report setupReport
+			if err := json.Unmarshal([]byte(out), &report); err != nil {
+				t.Fatal(err)
+			}
+			for _, step := range report.Steps {
+				if step.Step == "preflight" {
+					if step.Status != setup.StatusOK || step.Detail != want {
+						t.Fatalf("preflight = %+v, want ok with detail %q", step, want)
+					}
+					return
+				}
+			}
+			t.Fatal("no preflight step")
+		})
+	}
+}
+
 func TestJoinPassesAJumboEncryptedNetworkOnAJumboUnderlay(t *testing.T) {
 	testJoinEncryptedUnderlay(t, "9000", "9000")
 }
