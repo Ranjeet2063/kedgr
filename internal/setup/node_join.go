@@ -190,6 +190,7 @@ func nodePreflightStep(ctx context.Context, s *Session) (string, string, error) 
 // checkSameDockerBuild refuses a different or unreadable build before a join.
 // Members keep receiving node upgrades and report the difference in their step detail.
 func (s *Session) checkSameDockerBuild(ctx context.Context) (note string, err error) {
+	s.buildMismatch = nil
 	f, err := s.facts(ctx)
 	if err != nil {
 		return "", err
@@ -220,6 +221,7 @@ func (s *Session) checkSameDockerBuild(ctx context.Context) (note string, err er
 		return "", nil
 	}
 	if member {
+		s.buildMismatch = &struct{ own, agent DockerBuild }{own: own, agent: theirs}
 		return fmt.Sprintf("; Docker differs from %s's (%s here, %s there)", s.Opts.AgentServer, own, theirs), nil
 	}
 	return "", fmt.Errorf("this server runs Docker %s and %s runs Docker %s: install the same Docker build on both, then run setup again", own, s.Opts.AgentServer, theirs)

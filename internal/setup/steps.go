@@ -212,6 +212,8 @@ type Session struct {
 	swarmRotatedRole     string      // non-empty when nodeSwarmStep already rotated and cleared this role's join token
 	swarmRotateFailed    bool        // true when nodeSwarmStep joined but could not immediately rotate the join token
 	leaveWorkerActive    bool        // true when the leaving server is still active in this Swarm
+	// buildMismatch holds both Docker builds when this run's preflight saw that this server and the agent's server differ.
+	buildMismatch *struct{ own, agent DockerBuild }
 }
 
 // StepResult is what a step reported.
@@ -258,6 +260,7 @@ func NodeSteps() []Step {
 		{"preflight", nodePreflightStep},
 		{"placement", nodePlacementStep},
 		{"swarm", nodeSwarmStep},
+		{"network", nodeNetworkStep},
 		{"label", nodeLabelStep},
 		{"rotate", nodeRotateStep},
 		{"node", nodeStep},

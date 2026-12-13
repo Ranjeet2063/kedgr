@@ -53,6 +53,13 @@ func TestStepsOrderUnchanged(t *testing.T) {
 	}
 }
 
+func TestNodeStepOrder(t *testing.T) {
+	want := []string{"connect", "check", "docker", "user", "binary", "cluster", "preflight", "placement", "swarm", "network", "label", "rotate", "node", "verify"}
+	if got := stepNames(NodeSteps()); !slices.Equal(got, want) {
+		t.Fatalf("node steps = %v, want %v", got, want)
+	}
+}
+
 // A move prepares the target in one run and installs in a second run of the same session. The network it takes from the
 // source is set before the first run, so check probes for it and the configuration names it (plan-39 C39-7, R6-4).
 func TestPrepareThenInstallFreshTargetCustomNetwork(t *testing.T) {

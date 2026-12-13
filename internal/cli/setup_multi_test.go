@@ -520,7 +520,7 @@ func TestSetupJSONLinesPerServer(t *testing.T) {
 		for _, st := range second.Steps {
 			nodeSteps = append(nodeSteps, st.Step)
 		}
-		wantNode := []string{"connect", "check", "docker", "user", "binary", "cluster", "preflight", "placement", "swarm", "label", "rotate", "node", "verify"}
+		wantNode := []string{"connect", "check", "docker", "user", "binary", "cluster", "preflight", "placement", "swarm", "network", "label", "rotate", "node", "verify"}
 		if !slices.Equal(nodeSteps, wantNode) {
 			t.Fatalf("non-agent steps = %v, want %v", nodeSteps, wantNode)
 		}
