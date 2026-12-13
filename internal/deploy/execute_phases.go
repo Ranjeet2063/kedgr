@@ -25,6 +25,7 @@ type deployRun struct {
 	drain    time.Duration
 	deadline time.Time
 	bindings []state.Binding
+	surplus  []state.Binding
 	outcome  state.Outcome
 
 	predecessor *manifest.App
@@ -94,7 +95,7 @@ func (c *Controller) prepareDeployRoles(ctx context.Context, d *deployRun, req R
 	}
 	app := req.Manifest.Apps[req.App]
 	for key := range bound {
-		if _, ok := app.Roles[key.role]; !ok || key.unit > req.Manifest.RoleUnits(req.App, key.role) {
+		if _, ok := app.Roles[key.role]; !ok {
 			d.outcome.Err = "removing managed roles unavailable"
 			return false
 		}
@@ -117,6 +118,11 @@ func (c *Controller) prepareDeployRoles(ctx context.Context, d *deployRun, req R
 				return false
 			}
 		}
+		surplus, ok := c.surplusUnits(ctx, d, bindings, role, want)
+		if !ok {
+			return false
+		}
+		d.surplus = append(d.surplus, surplus...)
 	}
 	// The check step of a publishing deploy confirms, before anything changes, that its routes and records can be published.
 	wants, err := c.routeWants(ctx, req.Manifest, []string{req.App})
@@ -416,6 +422,7 @@ func (c *Controller) rollDeployRoles(ctx context.Context, d *deployRun) bool {
 		}
 		d.bindings = append(d.bindings, state.Binding{App: req.App, Role: w.intent.Role, Name: w.intent.Name, ServiceID: id, Unit: w.unit})
 	}
+	d.bindings = append(d.bindings, d.surplus...)
 	d.deadline = time.Now().Add(d.budget)
 	if hold > 0 {
 		d.deadline = d.deadline.Add(rolloutVerificationGrace)
@@ -584,6 +591,12 @@ func (c *Controller) finishDeployRelease(ctx context.Context, d *deployRun) {
 		// The new version runs and its release is recorded. Only its routes are missing.
 		d.outcome.State = "failed"
 		d.outcome.Err = ingressFailure(publishErr, errIngressPublish)
+	}
+	if d.outcome.Release != nil && len(d.surplus) > 0 {
+		if rmErr := c.removeSurplusUnits(ctx, d); rmErr != nil && d.outcome.State == "succeeded" {
+			d.outcome.State = "failed"
+			d.outcome.Err = string(errUnitRemove)
+		}
 	}
 	if d.outcome.State == "succeeded" {
 		// The new version serves and its release is recorded. What the checks find is a warning, never a failure.
