@@ -502,6 +502,23 @@ type startBudget struct {
 	uptime time.Duration
 }
 
+// pausesOnFailure reports whether a service spec tells Swarm to pause an update at its first failed task.
+func pausesOnFailure(spec json.RawMessage) bool {
+	var s struct {
+		UpdateConfig *struct{ FailureAction string }
+	}
+	return json.Unmarshal(spec, &s) == nil && s.UpdateConfig != nil && s.UpdateConfig.FailureAction == "pause"
+}
+
+// rolloutStarts is the failed-start budget of one role of a deploy.
+func rolloutStarts(i state.Intent, attempts int) startBudget {
+	limit := attempts
+	if i.Kind == "update" && updateHasTasks(i.Before) && pausesOnFailure(i.Desired) {
+		limit = 1
+	}
+	return startBudget{limit: limit, uptime: i.Uptime}
+}
+
 // startFailed reports a candidate task that ended on its own: Swarm's own stops end "shutdown".
 func startFailed(t engine.ServiceTask) bool {
 	return t.State == "failed" || t.State == "rejected" || t.State == "complete"
