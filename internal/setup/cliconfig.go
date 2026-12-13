@@ -2,12 +2,15 @@ package setup
 
 import (
 	"context"
+	"crypto/subtle"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"kedgr/internal/agent"
 	"kedgr/internal/agentclient"
 	"kedgr/internal/credstore"
 )
@@ -114,6 +117,11 @@ func (s *Session) carryStoredToken(old, next agentclient.Environment, variableSe
 			note: fmt.Sprintf("; the %s could not be read, so a token saved there for the agent's old address was not moved", storeName),
 		}, nil
 	}
+	if !s.targetRecognisesAdminToken(oldToken) {
+		return tokenCarry{
+			note: "; a token saved on this machine for the old address is not this agent's, so it was left there",
+		}, nil
+	}
 
 	var removeOld func() error
 	if !strings.EqualFold(oldKey.Account(), newKey.Account()) {
@@ -153,6 +161,33 @@ func (s *Session) carryStoredToken(old, next agentclient.Environment, variableSe
 	default:
 		return unmoved()
 	}
+}
+
+// targetRecognisesAdminToken reports whether the target server's existing agent configuration lists token as an admin
+// token for this run's project and environment and this run did not mint a new token.
+func (s *Session) targetRecognisesAdminToken(token string) bool {
+	if s.Token != "" || s.newToken != nil {
+		return false
+	}
+	h := s.hosted()
+	if h == nil {
+		return false
+	}
+	want, err := hex.DecodeString(agent.Digest(token))
+	if err != nil || len(want) != 32 {
+		return false
+	}
+	matched := false
+	for _, t := range h.Tokens {
+		if t.Scope != "admin" {
+			continue
+		}
+		got, err := hex.DecodeString(t.Digest)
+		if err == nil && len(got) == 32 && subtle.ConstantTimeCompare(want, got) == 1 {
+			matched = true
+		}
+	}
+	return matched
 }
 
 // AgentURL is the agent's URL as the CLI configuration holds it.

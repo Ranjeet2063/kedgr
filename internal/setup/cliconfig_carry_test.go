@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"kedgr/internal/agent"
 	"kedgr/internal/agentclient"
 	"kedgr/internal/credstore"
 	"kedgr/internal/credstore/credtest"
@@ -90,22 +91,33 @@ func (f *faultyStore) Deletes() int {
 }
 
 const (
-	carryProject  = "shop"
-	carryEnv      = "p5"
-	carryVar      = "CUSTOM_TOKEN"
-	carryOldURL   = "http://10.0.0.5:7710"
-	carryNewIP    = "100.64.0.5"
-	carryNewURL   = "http://100.64.0.5:7710"
-	carryOldToken = "bty.shop.p5.oldtokenvalue"
-	carryNewToken = "bty.shop.p5.newtokenvalue"
-	carryEnvToken = "bty.shop.p5.envtokenvalue"
-	carryNoteN1   = "; the test store could not be read, so a token saved there for the agent's old address was not moved"
-	carryNoteN2   = "; the token saved in the test store for the agent's old address could not be moved and stays there"
-	carryNoteN3   = "; the test store holds a different token for each of the agent's addresses and both were kept"
-	carryNoteN4   = "; the token stored for the old address could not be removed"
-	carryErrE1    = "the admin token could not be moved to the agent's new address in the test store, which holds its only copy on this machine: restore access to the test store, or set the token in $CUSTOM_TOKEN, then run setup again"
-	carryErrE2    = "the test store holds two different admin tokens for shop/p5, one for the agent's old address and one for its new address: set the one that works in $CUSTOM_TOKEN, then run setup again"
+	carryProject        = "shop"
+	carryEnv            = "p5"
+	carryVar            = "CUSTOM_TOKEN"
+	carryOldURL         = "http://10.0.0.5:7710"
+	carryNewIP          = "100.64.0.5"
+	carryNewURL         = "http://100.64.0.5:7710"
+	carryOldToken       = "bty.shop.p5.oldtokenvalue"
+	carryNewToken       = "bty.shop.p5.newtokenvalue"
+	carryEnvToken       = "bty.shop.p5.envtokenvalue"
+	carryNoteN1         = "; the test store could not be read, so a token saved there for the agent's old address was not moved"
+	carryNoteN2         = "; the token saved in the test store for the agent's old address could not be moved and stays there"
+	carryNoteN3         = "; the test store holds a different token for each of the agent's addresses and both were kept"
+	carryNoteN4         = "; the token stored for the old address could not be removed"
+	carryNoteOtherAgent = "; a token saved on this machine for the old address is not this agent's, so it was left there"
+	carryErrE1          = "the admin token could not be moved to the agent's new address in the test store, which holds its only copy on this machine: restore access to the test store, or set the token in $CUSTOM_TOKEN, then run setup again"
+	carryErrE2          = "the test store holds two different admin tokens for shop/p5, one for the agent's old address and one for its new address: set the one that works in $CUSTOM_TOKEN, then run setup again"
 )
+
+func carryAgentFile(tokens ...agent.Token) *agent.File {
+	return &agent.File{
+		Environments: []agent.Hosted{{
+			Project:     carryProject,
+			Environment: carryEnv,
+			Tokens:      tokens,
+		}},
+	}
+}
 
 func carryEnvEntry(url string) agentclient.Environment {
 	return agentclient.Environment{URL: url, TokenEnv: carryVar}
@@ -128,6 +140,11 @@ func writeCarryFixture(t *testing.T, url string) (string, []byte) {
 func newCarrySession(path string, listenIP string, store credstore.Store, envVal string, dry bool) *Session {
 	return &Session{
 		DryRun: dry,
+		existing: carryAgentFile(agent.Token{
+			Name:   "admin",
+			Scope:  "admin",
+			Digest: agent.Digest(carryOldToken),
+		}),
 		Opts: Options{
 			Project:    carryProject,
 			Env:        carryEnv,
@@ -855,4 +872,184 @@ func TestCLIConfigCaseOnlyURLChangeKeepsTheStoredToken(t *testing.T) {
 			t.Fatalf("existingCredential = (%q, %q, %v), want (%q, %q, nil)", tok, src, err, carryOldToken, agentclient.TokenFromStore)
 		}
 	})
+}
+
+func assertTokenLeftForOtherAgent(t *testing.T, s *Session, path string, store *faultyStore) {
+	t.Helper()
+	status, detail, err := cliConfigStep(context.Background(), s)
+	if err != nil {
+		t.Fatalf("cliConfigStep failed: %v", err)
+	}
+	if status != StatusChanged {
+		t.Fatalf("status = %q, want %q", status, StatusChanged)
+	}
+	if !strings.HasSuffix(detail, carryNoteOtherAgent) {
+		t.Fatalf("detail = %q, want suffix %q", detail, carryNoteOtherAgent)
+	}
+	if strings.Contains(detail, carryOldToken) || strings.Contains(detail, agent.Digest(carryOldToken)) {
+		t.Fatalf("detail leaked token or digest: %q", detail)
+	}
+	if got := readCarryURL(t, path); got != carryNewURL {
+		t.Fatalf("config url = %q, want %q", got, carryNewURL)
+	}
+	if store.Sets() != 0 || store.Deletes() != 0 {
+		t.Fatalf("sets=%d deletes=%d, want 0/0", store.Sets(), store.Deletes())
+	}
+	if got, err := store.Memory.Get(carryKey(carryOldURL)); err != nil || got != carryOldToken {
+		t.Fatalf("old key = (%q, %v), want (%q, nil)", got, err, carryOldToken)
+	}
+	if _, err := store.Memory.Get(carryKey(carryNewURL)); !errors.Is(err, credstore.ErrNotFound) {
+		t.Fatalf("new key err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestCLIConfigDoesNotCarryATokenToAnotherAgent(t *testing.T) {
+	otherDigest := agent.Digest("bty.shop.p5.otheragenttoken")
+
+	t.Run("variable empty", func(t *testing.T) {
+		path, _ := writeCarryFixture(t, carryOldURL)
+		store := newFaultyStore()
+		if err := store.Memory.Set(carryKey(carryOldURL), carryOldToken); err != nil {
+			t.Fatal(err)
+		}
+		s := newCarrySession(path, carryNewIP, store, "", false)
+		s.existing = carryAgentFile(agent.Token{Name: "admin", Scope: "admin", Digest: otherDigest})
+		assertTokenLeftForOtherAgent(t, s, path, store)
+	})
+
+	t.Run("variable set", func(t *testing.T) {
+		path, _ := writeCarryFixture(t, carryOldURL)
+		store := newFaultyStore()
+		if err := store.Memory.Set(carryKey(carryOldURL), carryOldToken); err != nil {
+			t.Fatal(err)
+		}
+		s := newCarrySession(path, carryNewIP, store, carryEnvToken, false)
+		s.existing = carryAgentFile(agent.Token{Name: "admin", Scope: "admin", Digest: otherDigest})
+		assertTokenLeftForOtherAgent(t, s, path, store)
+	})
+
+	t.Run("no existing agent config", func(t *testing.T) {
+		path, _ := writeCarryFixture(t, carryOldURL)
+		store := newFaultyStore()
+		if err := store.Memory.Set(carryKey(carryOldURL), carryOldToken); err != nil {
+			t.Fatal(err)
+		}
+		s := newCarrySession(path, carryNewIP, store, "", false)
+		s.existing = nil
+		assertTokenLeftForOtherAgent(t, s, path, store)
+	})
+
+	t.Run("environment absent from agent config", func(t *testing.T) {
+		path, _ := writeCarryFixture(t, carryOldURL)
+		store := newFaultyStore()
+		if err := store.Memory.Set(carryKey(carryOldURL), carryOldToken); err != nil {
+			t.Fatal(err)
+		}
+		s := newCarrySession(path, carryNewIP, store, "", false)
+		s.existing = &agent.File{
+			Environments: []agent.Hosted{{
+				Project:     carryProject,
+				Environment: "prod",
+				Tokens:      []agent.Token{{Name: "admin", Scope: "admin", Digest: agent.Digest(carryOldToken)}},
+			}},
+		}
+		assertTokenLeftForOtherAgent(t, s, path, store)
+	})
+
+	t.Run("newly minted token", func(t *testing.T) {
+		path, _ := writeCarryFixture(t, carryOldURL)
+		store := newFaultyStore()
+		if err := store.Memory.Set(carryKey(carryOldURL), carryOldToken); err != nil {
+			t.Fatal(err)
+		}
+		s := newCarrySession(path, carryNewIP, store, "", false)
+		s.Token = "bty.shop.p5.newlymintedtoken"
+		assertTokenLeftForOtherAgent(t, s, path, store)
+	})
+}
+
+func TestCLIConfigCarriesATokenTheAgentRecognises(t *testing.T) {
+	otherDigest := agent.Digest("bty.shop.p5.otherenvtoken")
+
+	t.Run("matching environment carries", func(t *testing.T) {
+		path, _ := writeCarryFixture(t, carryOldURL)
+		store := newFaultyStore()
+		if err := store.Memory.Set(carryKey(carryOldURL), carryOldToken); err != nil {
+			t.Fatal(err)
+		}
+		s := newCarrySession(path, carryNewIP, store, "", false)
+		s.existing = &agent.File{
+			Environments: []agent.Hosted{
+				{
+					Project:     carryProject,
+					Environment: "other",
+					Tokens:      []agent.Token{{Name: "admin", Scope: "admin", Digest: otherDigest}},
+				},
+				{
+					Project:     carryProject,
+					Environment: carryEnv,
+					Tokens:      []agent.Token{{Name: "admin", Scope: "admin", Digest: agent.Digest(carryOldToken)}},
+				},
+			},
+		}
+		status, detail, err := cliConfigStep(context.Background(), s)
+		if err != nil {
+			t.Fatalf("cliConfigStep failed: %v", err)
+		}
+		if status != StatusChanged || strings.Contains(detail, "; ") {
+			t.Fatalf("cliConfigStep = (%q, %q), want changed without note", status, detail)
+		}
+		if got := readCarryURL(t, path); got != carryNewURL {
+			t.Fatalf("config url = %q, want %q", got, carryNewURL)
+		}
+		if got, err := store.Memory.Get(carryKey(carryNewURL)); err != nil || got != carryOldToken {
+			t.Fatalf("new key = (%q, %v), want (%q, nil)", got, err, carryOldToken)
+		}
+		if _, err := store.Memory.Get(carryKey(carryOldURL)); !errors.Is(err, credstore.ErrNotFound) {
+			t.Fatalf("old key err = %v, want ErrNotFound", err)
+		}
+	})
+
+	t.Run("digest only in another environment does not carry", func(t *testing.T) {
+		path, _ := writeCarryFixture(t, carryOldURL)
+		store := newFaultyStore()
+		if err := store.Memory.Set(carryKey(carryOldURL), carryOldToken); err != nil {
+			t.Fatal(err)
+		}
+		s := newCarrySession(path, carryNewIP, store, "", false)
+		s.existing = &agent.File{
+			Environments: []agent.Hosted{
+				{
+					Project:     carryProject,
+					Environment: "other",
+					Tokens:      []agent.Token{{Name: "admin", Scope: "admin", Digest: agent.Digest(carryOldToken)}},
+				},
+				{
+					Project:     carryProject,
+					Environment: carryEnv,
+					Tokens:      []agent.Token{{Name: "admin", Scope: "admin", Digest: otherDigest}},
+				},
+			},
+		}
+		assertTokenLeftForOtherAgent(t, s, path, store)
+	})
+}
+
+func TestCLIConfigDoesNotCarryANonAdminToken(t *testing.T) {
+	for _, scope := range []string{"read", "deploy"} {
+		t.Run(scope, func(t *testing.T) {
+			path, _ := writeCarryFixture(t, carryOldURL)
+			store := newFaultyStore()
+			if err := store.Memory.Set(carryKey(carryOldURL), carryOldToken); err != nil {
+				t.Fatal(err)
+			}
+			s := newCarrySession(path, carryNewIP, store, "", false)
+			s.existing = carryAgentFile(agent.Token{
+				Name:   scope,
+				Scope:  scope,
+				Digest: agent.Digest(carryOldToken),
+			})
+			assertTokenLeftForOtherAgent(t, s, path, store)
+		})
+	}
 }
