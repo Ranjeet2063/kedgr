@@ -17,7 +17,7 @@ const bootstrapSchema = `
  CREATE TABLE IF NOT EXISTS intents (operation_id TEXT NOT NULL REFERENCES operations(id), ordinal INTEGER NOT NULL, kind TEXT NOT NULL, role TEXT NOT NULL, name TEXT NOT NULL, service_id TEXT NOT NULL, generation TEXT NOT NULL, seen_version INTEGER NOT NULL, deadline INTEGER NOT NULL, before_sealed BLOB, desired_sealed BLOB NOT NULL, phase TEXT NOT NULL, receipt BLOB NOT NULL, uptime INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(operation_id,ordinal));
  CREATE TABLE IF NOT EXISTS releases (id INTEGER PRIMARY KEY AUTOINCREMENT, environment TEXT NOT NULL, app TEXT NOT NULL, digest TEXT NOT NULL, commit_sha TEXT NOT NULL, manifest BLOB NOT NULL, created INTEGER NOT NULL, modified INTEGER NOT NULL DEFAULT 0);
  CREATE TABLE IF NOT EXISTS applied (environment TEXT NOT NULL, app TEXT NOT NULL, release_id INTEGER NOT NULL REFERENCES releases(id), PRIMARY KEY(environment,app));
- CREATE TABLE IF NOT EXISTS bindings (environment TEXT NOT NULL, app TEXT NOT NULL, role TEXT NOT NULL, name TEXT NOT NULL UNIQUE, service_id TEXT NOT NULL UNIQUE, PRIMARY KEY(environment,app,role));
+ CREATE TABLE IF NOT EXISTS bindings ` + bindingsTable + `;
  CREATE TABLE IF NOT EXISTS secrets (environment TEXT NOT NULL, name TEXT NOT NULL, registry TEXT NOT NULL, sealed BLOB NOT NULL, PRIMARY KEY(environment,name));
  CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, environment TEXT NOT NULL, operation_id TEXT NOT NULL, actor_id TEXT NOT NULL, actor_name TEXT NOT NULL, remote TEXT NOT NULL, action TEXT NOT NULL, outcome TEXT NOT NULL, created INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS ingress (environment TEXT PRIMARY KEY, account_id TEXT NOT NULL, api_token_secret TEXT NOT NULL, tunnel_id TEXT NOT NULL, tunnel_name TEXT NOT NULL, dns INTEGER NOT NULL, updated INTEGER NOT NULL);
@@ -115,6 +115,9 @@ const serversTable = `(node_id TEXT PRIMARY KEY, address TEXT NOT NULL, token_se
 const acquiredImagesTable = `(environment TEXT NOT NULL, node_id TEXT NOT NULL, ref TEXT NOT NULL, image_id TEXT NOT NULL, PRIMARY KEY(environment, node_id, ref),` +
 	` CHECK (typeof(node_id)='text' AND (node_id='' OR length(node_id)=25 AND length(CAST(node_id AS BLOB))=25 AND node_id NOT GLOB '*[^0-9a-z]*')))`
 
+// bindingsTable maps each (environment, app, role, unit) to its Swarm service name and ID.
+const bindingsTable = `(environment TEXT NOT NULL, app TEXT NOT NULL, role TEXT NOT NULL, name TEXT NOT NULL UNIQUE, service_id TEXT NOT NULL UNIQUE, unit INTEGER NOT NULL DEFAULT 1 CHECK (unit >= 1), PRIMARY KEY(environment,app,role,unit))`
+
 // retainedDataTable records each Docker volume kept on a server when an app is removed without --volumes, so data-move
 // checks (by Docker volume name or Compose project across all apps) and server drain/remove refuse to strand or drop
 // that data even after the server leaves Swarm.
@@ -153,6 +156,7 @@ var schemaSteps = [...]schemaStep{
 	28: {}, // The servers table is created by the unconditional bootstrap DDL.
 	29: {apply: schema29, existingOnly: true},
 	30: {}, // The retained_data table is created by the unconditional bootstrap DDL.
+	31: {apply: schema31, existingOnly: true},
 }
 
 const schemaVersion = len(schemaSteps) - 1
@@ -384,6 +388,16 @@ func schema29(tx *sql.Tx) error {
 		INSERT INTO acquired_images_next SELECT environment, '', ref, image_id FROM acquired_images;
 		DROP TABLE acquired_images;
 		ALTER TABLE acquired_images_next RENAME TO acquired_images`)
+	return err
+}
+
+// schema31 keys bindings by unit as well as role so an every_server role with per_server > 1 can bind one Swarm service
+// per unit. Existing bindings predate per_server and become unit 1.
+func schema31(tx *sql.Tx) error {
+	_, err := tx.Exec(`CREATE TABLE bindings_next ` + bindingsTable + `;
+		INSERT INTO bindings_next SELECT environment, app, role, name, service_id, 1 FROM bindings;
+		DROP TABLE bindings;
+		ALTER TABLE bindings_next RENAME TO bindings`)
 	return err
 }
 
