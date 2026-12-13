@@ -21,6 +21,7 @@ func TestParseFactsDockerBuild(t *testing.T) {
 		{"trailing junk", "29.9.3", `docker_build="" "" junk`, false, "", ""},
 		{"null", "29.9.3", `docker_build=null ""`, false, "", ""},
 		{"platform control", "29.9.3", `docker_build="" "bad\u001b"`, false, "", ""},
+		{"platform backslash", "29.9.3", `docker_build="6a43e3d" "Docker Engine\\Community"`, false, "", ""},
 		{"platform punctuation", "29.9.3", `docker_build="" "bad;platform"`, false, "", ""},
 		{"long commit", "29.9.3", `docker_build="` + strings.Repeat("a", 81) + `" ""`, false, "", ""},
 		{"bad version", "29.9.3;bad", `docker_build="" ""`, false, "", ""},

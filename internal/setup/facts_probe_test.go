@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -38,5 +39,34 @@ func TestProbeCapturesIngressInspectFailure(t *testing.T) {
 				t.Errorf("failed inspect supplied subnet: %q", out)
 			}
 		})
+	}
+}
+
+func TestProbePreservesDockerBuildJSON(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires sh")
+	}
+	const buildJSON = `"6a43e3d" "Docker Engine\\Community"`
+	var buildLine string
+	for _, line := range strings.Split(fmt.Sprintf(probeScript, shellQuote("p5net")), "\n") {
+		if strings.Contains(line, "docker_build=") {
+			buildLine = line
+			break
+		}
+	}
+	if buildLine == "" {
+		t.Fatal("Docker build query missing")
+	}
+	cmd := exec.Command("sh", "-c", "docker() { printf '%s\\n' "+shellQuote(buildJSON)+"; }; t=; "+buildLine)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("build probe: %v: %s", err, out)
+	}
+	if want := "docker_build=" + buildJSON + "\n"; string(out) != want {
+		t.Fatalf("build probe output = %q, want %q; preserve JSON bytes with fixed-format printf", out, want)
+	}
+	f := ParseFacts("docker_version=29.9.3\n" + string(out))
+	if _, ok := f.DockerBuild(); ok || f.DockerBuildRead {
+		t.Fatal("platform grammar accepted a literal backslash")
 	}
 }

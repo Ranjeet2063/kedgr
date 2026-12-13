@@ -78,7 +78,7 @@ if [ -n "$d" ]; then
     t=
     command -v timeout >/dev/null 2>&1 && t="timeout 30"
     echo "docker_version=$($t docker version --format '{{.Server.Version}}' 2>/dev/null)"
-    echo "docker_build=$($t docker version --format '{{json .Server.GitCommit}} {{json .Server.Platform.Name}}' 2>/dev/null)"
+    printf 'docker_build=%%s\n' "$($t docker version --format '{{json .Server.GitCommit}} {{json .Server.Platform.Name}}' 2>/dev/null)"
     swarm=$($t docker info --format '{{.Swarm.LocalNodeState}} {{.Swarm.ControlAvailable}}' 2>/dev/null)
     echo "swarm=$swarm"
     if [ "$swarm" = "active true" ]; then
