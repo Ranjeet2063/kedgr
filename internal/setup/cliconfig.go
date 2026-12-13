@@ -50,17 +50,28 @@ func cliConfigStep(ctx context.Context, s *Session) (string, string, error) {
 	}
 	s.TokenEnv = tokenEnv
 	want := agentclient.Environment{URL: url, TokenEnv: tokenEnv, Host: have.Host}
-	s.cliEntry = want
-	s.cliConfigKnown = true
 	changed, err := c.Put(project, env, want)
 	if err != nil {
 		return "", "", err
 	}
 	if !changed {
+		s.cliEntry = want
+		s.cliConfigKnown = true
 		return StatusOK, fmt.Sprintf("%s has %s at %s (token in $%s)", filepath.Base(path), env, url, tokenEnv), nil
 	}
 	if s.DryRun {
+		s.cliEntry = want
+		s.cliConfigKnown = true
 		return StatusWouldChange, fmt.Sprintf("would write %s to %s", env, filepath.Base(path)), nil
+	}
+	var carry tokenCarry
+	if have.URL != "" && s.Opts.Tokens != nil && !credstore.Disabled(s.Opts.Tokens) &&
+		agentclient.StoreUsable(project, env, have) && agentclient.StoreUsable(project, env, want) &&
+		agentclient.StoreKey(project, env, have).Account() != agentclient.StoreKey(project, env, want).Account() {
+		carry, err = s.carryStoredToken(have, want, s.Opts.getenv(tokenEnv) != "")
+		if err != nil {
+			return "", "", err
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return "", "", fmt.Errorf("creating the CLI configuration directory: %w", err)
@@ -68,7 +79,75 @@ func cliConfigStep(ctx context.Context, s *Session) (string, string, error) {
 	if err := agentclient.WriteConfig(path, c); err != nil {
 		return "", "", fmt.Errorf("writing the CLI configuration: %w", err)
 	}
-	return StatusChanged, fmt.Sprintf("wrote %s at %s to %s (token in $%s)", env, url, filepath.Base(path), tokenEnv), nil
+	s.cliEntry = want
+	s.cliConfigKnown = true
+	if carry.remove != nil {
+		if err := carry.remove(); err != nil {
+			carry.note = "; the token stored for the old address could not be removed"
+		}
+	}
+	return StatusChanged, fmt.Sprintf("wrote %s at %s to %s (token in $%s)", env, url, filepath.Base(path), tokenEnv) + carry.note, nil
+}
+
+// tokenCarry is what moving a stored admin token to the key of a new URL came to.
+type tokenCarry struct {
+	note   string       // fixed text appended to the step detail; "" when there is nothing to say
+	remove func() error // removes the old URL's credential once the configuration names the new one; nil when nothing is to remove
+}
+
+// carryStoredToken files the entry's stored admin token under the key of its new URL. variableSet says whether the
+// entry's token variable holds a token, which the CLI reads before the store. An error means the configuration must
+// not be written.
+func (s *Session) carryStoredToken(old, next agentclient.Environment, variableSet bool) (tokenCarry, error) {
+	store := s.Opts.Tokens
+	project, env := s.Opts.Project, s.Opts.Env
+	oldKey := agentclient.StoreKey(project, env, old)
+	newKey := agentclient.StoreKey(project, env, next)
+	storeName := store.Name()
+
+	oldToken, err := store.Get(oldKey)
+	if errors.Is(err, credstore.ErrNotFound) {
+		return tokenCarry{}, nil
+	}
+	if err != nil {
+		return tokenCarry{
+			note: fmt.Sprintf("; the %s could not be read, so a token saved there for the agent's old address was not moved", storeName),
+		}, nil
+	}
+
+	removeOld := func() error {
+		_, err := store.Delete(oldKey)
+		return err
+	}
+	unmoved := func() (tokenCarry, error) {
+		if variableSet {
+			return tokenCarry{
+				note: fmt.Sprintf("; the token saved in the %s for the agent's old address could not be moved and stays there", storeName),
+			}, nil
+		}
+		return tokenCarry{}, fmt.Errorf("the admin token could not be moved to the agent's new address in the %s, which holds its only copy on this machine: restore access to the %s, or set the token in $%s, then run setup again", storeName, storeName, next.TokenEnv)
+	}
+
+	newToken, err := store.Get(newKey)
+	switch {
+	case err == nil:
+		if newToken == oldToken {
+			return tokenCarry{remove: removeOld}, nil
+		}
+		if variableSet {
+			return tokenCarry{
+				note: fmt.Sprintf("; the %s holds a different token for each of the agent's addresses and both were kept", storeName),
+			}, nil
+		}
+		return tokenCarry{}, fmt.Errorf("the %s holds two different admin tokens for %s/%s, one for the agent's old address and one for its new address: set the one that works in $%s, then run setup again", storeName, project, env, next.TokenEnv)
+	case errors.Is(err, credstore.ErrNotFound):
+		if err := store.Set(newKey, oldToken); err != nil {
+			return unmoved()
+		}
+		return tokenCarry{remove: removeOld}, nil
+	default:
+		return unmoved()
+	}
 }
 
 // AgentURL is the agent's URL as the CLI configuration holds it.
