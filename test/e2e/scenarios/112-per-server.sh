@@ -22,29 +22,33 @@ export HOME="$FS_HOME"
 . "$(dirname "$0")/../every-server-swarm.sh"
 
 declare -a watch_pids=()
-declare -a created_markers=()
+declare -A owned_containers=()
 declare -A watch_pid_by_server=()
 declare -A watch_file_by_server=()
 declare -A watch_err_by_server=()
 watch_t0=""
 
-probe_ctr=""
-probe_ctr_created=0
+remove_owned_container() {
+  local srv=$1 cid=$2 key
+  [ -n "$cid" ] || return 0
+  key="$srv|$cid"
+  if inside "$srv" docker rm -f "$cid" >/dev/null 2>&1 </dev/null; then
+    unset 'owned_containers[$key]'
+  fi
+}
+
 per_server_cleanup() {
-  local rc=$? pid entry srv ctr
+  local rc=$? pid entry srv cid
   trap - EXIT
   for pid in "${watch_pids[@]}"; do
     kill "$pid" >/dev/null 2>&1 || :
     wait "$pid" >/dev/null 2>&1 || :
   done
-  for entry in "${created_markers[@]}"; do
+  for entry in "${!owned_containers[@]}"; do
     srv=${entry%%|*}
-    ctr=${entry#*|}
-    inside "$srv" docker rm -f "$ctr" >/dev/null 2>&1 </dev/null || :
+    cid=${entry#*|}
+    inside "$srv" docker rm -f "$cid" >/dev/null 2>&1 </dev/null || :
   done
-  if [ "$probe_ctr_created" -eq 1 ] && [ -n "$probe_ctr" ]; then
-    inside "$s2" docker rm -f "$probe_ctr" >/dev/null 2>&1 </dev/null || :
-  fi
   two_servers_cleanup "$rc"
 }
 trap per_server_cleanup EXIT
@@ -109,7 +113,7 @@ start_event_watchers() {
 # finish_event_watchers LABEL TAG: emits one throwaway marker container on each server, waits for its die event in
 # the server's watcher file (proving the stream covered the whole window), then stops the watcher and checks stderr.
 finish_event_watchers() {
-  local label=$1 tag=$2 server srv_tag pid evfile errfile mark existing marker_line ok=0
+  local label=$1 tag=$2 server srv_tag pid evfile errfile mark existing mark_cid marker_line ok=0
   for server in "$s2" "$s3"; do
     if [ "$server" = "$s2" ]; then srv_tag="s2"; else srv_tag="s3"; fi
     pid=${watch_pid_by_server[$server]:-}
@@ -130,19 +134,31 @@ finish_event_watchers() {
       continue
     fi
 
-    created_markers+=("$server|$mark")
-    if ! inside "$server" docker run --name "$mark" --entrypoint true "$REG/e2e/web@$WEB_V1_DIGEST" >/dev/null </dev/null; then
-      inside "$server" docker rm -f "$mark" >/dev/null 2>&1 </dev/null || :
+    mark_cid=$(inside "$server" docker create --name "$mark" --entrypoint true "$REG/e2e/web@$WEB_V1_DIGEST" </dev/null) || {
       stop_one_watcher "$pid"
-      fail "$label ($server): emit marker container $mark" "docker run failed"
+      fail "$label ($server): create marker container $mark" "docker create failed"
+      ok=1
+      continue
+    }
+    if [ -z "$mark_cid" ]; then
+      stop_one_watcher "$pid"
+      fail "$label ($server): create marker container $mark" "empty container ID"
       ok=1
       continue
     fi
-    inside "$server" docker rm -f "$mark" >/dev/null 2>&1 </dev/null || :
+    owned_containers["$server|$mark_cid"]=1
+    if ! inside "$server" docker start -a "$mark_cid" >/dev/null </dev/null; then
+      remove_owned_container "$server" "$mark_cid"
+      stop_one_watcher "$pid"
+      fail "$label ($server): start marker container $mark ($mark_cid)" "docker start failed"
+      ok=1
+      continue
+    fi
+    remove_owned_container "$server" "$mark_cid"
 
-    marker_seen() { grep -Eq "^die [0-9a-f]+ ${mark}$" "$evfile"; }
+    marker_seen() { grep -Fxq "die ${mark_cid} ${mark}" "$evfile"; }
     if wait_for "$label ($server) marker $mark" marker_seen; then
-      marker_line=$(grep -m1 -E "^die [0-9a-f]+ ${mark}$" "$evfile")
+      marker_line=$(grep -m1 -Fx "die ${mark_cid} ${mark}" "$evfile")
       stop_one_watcher "$pid"
       if [ -s "$errfile" ]; then
         fail "$label ($server): watcher closed cleanly without stderr" "$(cat "$errfile")"
@@ -618,12 +634,14 @@ probe_ctr="$PROJECT-$ENVN-dns-$nonce"
 existing_probe=$(complete_listing inside "$s2" docker ps -aq --no-trunc --filter "name=^/${probe_ctr}\$") || die "step 7: cannot list containers on s2"
 [ -z "$existing_probe" ] || die "step 7: throwaway container $probe_ctr already exists on s2"
 
-probe_ctr_created=1
-probe_out=$(inside "$s2" docker run --name "$probe_ctr" --network "$NETWORK" \
+probe_cid=$(inside "$s2" docker create --name "$probe_ctr" --network "$NETWORK" \
   --entrypoint sh "$REG/e2e/web@$WEB_V1_DIGEST" -c \
-  'wget -q -O /dev/null http://web-web/ && printf "WGET_OK\n" && getent ahostsv4 tasks.web-web' </dev/null 2>&1); probe_code=$?
-inside "$s2" docker rm -f "$probe_ctr" >/dev/null 2>&1 </dev/null || :
-probe_ctr_created=0
+  'wget -q -O /dev/null http://web-web/ && printf "WGET_OK\n" && getent ahostsv4 tasks.web-web' </dev/null) ||
+  die "step 7: cannot create throwaway container $probe_ctr on s2"
+[ -n "$probe_cid" ] || die "step 7: empty container ID for $probe_ctr on s2"
+owned_containers["$s2|$probe_cid"]=1
+probe_out=$(inside "$s2" docker start -a "$probe_cid" </dev/null 2>&1); probe_code=$?
+remove_owned_container "$s2" "$probe_cid"
 printf '%s\n' "$probe_out" >"$LOG/per-server-s7-probe.out"
 
 expect_code "step 7: throwaway wget and tasks.web-web lookup exit 0" 0 "$probe_code" "$probe_out"
