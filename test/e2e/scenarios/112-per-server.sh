@@ -180,7 +180,7 @@ write_per_server_manifest() {
   local per_server=$1 health_mode=${2:-ok} timeout=${3:-} health_test deploy_block="" entrypoint_line=""
   if [ "$health_mode" = fail ]; then
     health_test='["CMD", "false"]'
-    entrypoint_line=$'        entrypoint: ["sh", "-c", "trap '\''exit 3'\'' TERM QUIT; tail -f /dev/null & wait"]\n'
+    entrypoint_line='        entrypoint: ["sh", "-c", "trap '\''exit 3'\'' TERM QUIT; tail -f /dev/null & wait"]'$'\n'
   else
     health_test='["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/"]'
   fi
