@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"maps"
 	"net/http"
 	"testing"
 )
@@ -62,16 +63,11 @@ func TestInspectNetworkKeepsTheOptions(t *testing.T) {
 			if err != nil {
 				t.Fatalf("InspectNetwork: %v", err)
 			}
-			if len(got.Options) != len(tc.want) {
-				t.Fatalf("Options = %#v, want %#v", got.Options, tc.want)
-			}
-			for k, v := range tc.want {
-				if got.Options[k] != v {
-					t.Fatalf("Options[%q] = %q, want %q (all %#v)", k, got.Options[k], v, got.Options)
-				}
-			}
 			if tc.want == nil && got.Options != nil {
 				t.Fatalf("Options = %#v, want nil", got.Options)
+			}
+			if !maps.Equal(got.Options, tc.want) {
+				t.Fatalf("Options = %#v, want %#v", got.Options, tc.want)
 			}
 		})
 	}
