@@ -88,21 +88,40 @@ func TestUptimeRolloutCanRecoverBelowLimit(t *testing.T) {
 	})
 }
 
-func TestCommandHealthRetainsExistingCompletionPolicy(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		running := runningTask("healthy", "op")
-		completed := []engine.ServiceTask{running, failedTask("one", "complete", "op"), failedTask("two", "complete", "op")}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if _, err := waitHealthy(ctx, healthFake{tasks: completed, status: "healthy"}, "s", "op", 1, startBudget{limit: 2}, rolloutTiming{hold: rolloutMonitor}); err != nil {
-			t.Fatalf("command check counted clean exits: %v", err)
-		}
-		failed := append(completed, failedTask("three", "failed", "op"), failedTask("four", "rejected", "op"))
-		_, err := waitHealthy(ctx, healthFake{tasks: failed, status: "healthy"}, "s", "op", 1, startBudget{limit: 2}, rolloutTiming{hold: rolloutMonitor})
-		var gaveUp *errStartAttempts
-		if !errors.As(err, &gaveUp) || gaveUp.Failed != 2 || gaveUp.Limit != 2 {
-			t.Fatalf("error %v, want the failed and rejected tasks to exhaust the budget", err)
-		}
+func TestCommandHealthCountsCleanExitsAsFailedStarts(t *testing.T) {
+	t.Run("two clean exits exhaust the budget", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tasks := []engine.ServiceTask{runningTask("healthy", "op"), failedTask("one", "complete", "op"), failedTask("two", "complete", "op")}
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			_, err := waitHealthy(ctx, healthFake{tasks: tasks, status: "healthy"}, "s", "op", 1, startBudget{limit: 2}, rolloutTiming{hold: rolloutMonitor})
+			var gaveUp *errStartAttempts
+			if !errors.As(err, &gaveUp) || gaveUp.Failed != 2 || gaveUp.Limit != 2 {
+				t.Fatalf("error %v, want *errStartAttempts with Failed=2 Limit=2", err)
+			}
+		})
+	})
+	t.Run("failed and rejected exhaust the budget", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tasks := []engine.ServiceTask{runningTask("healthy", "op"), failedTask("one", "failed", "op"), failedTask("two", "rejected", "op")}
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			_, err := waitHealthy(ctx, healthFake{tasks: tasks, status: "healthy"}, "s", "op", 1, startBudget{limit: 2}, rolloutTiming{hold: rolloutMonitor})
+			var gaveUp *errStartAttempts
+			if !errors.As(err, &gaveUp) || gaveUp.Failed != 2 || gaveUp.Limit != 2 {
+				t.Fatalf("error %v, want *errStartAttempts with Failed=2 Limit=2", err)
+			}
+		})
+	})
+	t.Run("one clean exit listed in every poll counts once", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tasks := []engine.ServiceTask{runningTask("healthy", "op"), failedTask("one", "complete", "op")}
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			if _, err := waitHealthy(ctx, healthFake{tasks: tasks, status: "healthy"}, "s", "op", 1, startBudget{limit: 2}, rolloutTiming{hold: rolloutMonitor}); err != nil {
+				t.Fatalf("single clean exit failed the rollout: %v", err)
+			}
+		})
 	})
 }
 

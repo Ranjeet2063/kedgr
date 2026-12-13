@@ -403,7 +403,7 @@ func (c *Controller) rollDeployRoles(ctx context.Context, d *deployRun) bool {
 			d.work[n] = w
 		}
 		id := w.intent.ServiceID
-		starts := startBudget{limit: attempts, uptime: w.intent.Uptime}
+		starts := rolloutStarts(w.intent, attempts)
 		var e error
 		if w.intent.Kind == "create" {
 			id, e = createRole(rollCtx, c.Store, c.rollout(), d.opID, w.intent, d.prepared.Auth, w.replicas, starts, timing)

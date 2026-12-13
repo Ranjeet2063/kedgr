@@ -533,6 +533,46 @@ func TestUpdateHasTasks(t *testing.T) {
 	}
 }
 
+func TestRolloutStartsGiveAPausingUpdateOneStart(t *testing.T) {
+	const (
+		twoReplicas  = `{"Mode":{"Replicated":{"Replicas":2}}}`
+		zeroReplicas = `{"Mode":{"Replicated":{"Replicas":0}}}`
+		globalMode   = `{"Mode":{"Global":{}}}`
+		pausing      = `{"UpdateConfig":{"FailureAction":"pause"}}`
+		continuing   = `{"UpdateConfig":{"FailureAction":"continue"}}`
+		noConfig     = `{"Name":"svc"}`
+	)
+	tests := []struct {
+		name            string
+		kind            string
+		before, desired string
+		wantLimit       int
+	}{
+		{"replicated update pausing", "update", twoReplicas, pausing, 1},
+		{"global update pausing", "update", globalMode, pausing, 1},
+		{"zero-replica update pausing", "update", zeroReplicas, pausing, 3},
+		{"create pausing", "create", "", pausing, 3},
+		{"replicated update continue", "update", twoReplicas, continuing, 3},
+		{"replicated update no UpdateConfig", "update", twoReplicas, noConfig, 3},
+		{"replicated update invalid JSON", "update", twoReplicas, `not json`, 3},
+	}
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			uptime := time.Duration(i+1) * time.Second
+			intent := state.Intent{
+				Kind:    tt.kind,
+				Before:  json.RawMessage(tt.before),
+				Desired: json.RawMessage(tt.desired),
+				Uptime:  uptime,
+			}
+			got := rolloutStarts(intent, 3)
+			if got.limit != tt.wantLimit || got.uptime != uptime {
+				t.Fatalf("rolloutStarts() = %+v, want limit=%d uptime=%v", got, tt.wantLimit, uptime)
+			}
+		})
+	}
+}
+
 func TestAdoptedHealthRequiresPinnedTaskImage(t *testing.T) {
 	e := healthFake{tasks: []engine.ServiceTask{{ServiceID: "s", ContainerID: "c", State: "running", DesiredState: "running", Slot: 1, Image: "repo@sha256:old"}}, status: "healthy"}
 	if healthyImageOnce(context.Background(), e, "s", "repo@sha256:new", 1) == nil {
@@ -815,6 +855,26 @@ func TestWaitHealthyGivesUpAtTheStartAttemptLimit(t *testing.T) {
 	}
 }
 
+func TestRolloutIgnoresTasksSwarmStopped(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		foreign := failedTask("foreign", "complete", "op")
+		foreign.ServiceID = "other"
+		tasks := []engine.ServiceTask{
+			runningTask("healthy", "op"),
+			failedTask("stopped", "shutdown", "op"),
+			failedTask("lost", "orphaned", "op"),
+			failedTask("removed", "remove", "op"),
+			failedTask("prior", "complete", "prior"),
+			foreign,
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if _, err := waitHealthy(ctx, healthFake{tasks: tasks, status: "healthy"}, "s", "op", 1, startBudget{limit: 1}, rolloutTiming{hold: rolloutMonitor}); err != nil {
+			t.Fatalf("rollout counted non-candidate or Swarm-stopped tasks: %v", err)
+		}
+	})
+}
+
 func TestWaitHealthyIgnoresFailuresOfOtherGenerationsAndBelowTheLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		e := healthFake{tasks: []engine.ServiceTask{failedTask("o1", "failed", "other"), failedTask("o2", "failed", "other"), failedTask("o3", "failed", "other"), failedTask("o4", "failed", "other"), failedTask("t1", "failed", "op"), failedTask("t2", "failed", "op")}, status: "starting"}
@@ -915,7 +975,7 @@ func TestUpdateRoleStopsAtTheStartAttemptLimit(t *testing.T) {
 	}
 }
 
-func TestServiceSpecLetsKedgrDecideWhenAnUpdateFails(t *testing.T) {
+func TestServiceSpecPausesAStartFirstUpdateOnFailure(t *testing.T) {
 	one := 1
 	b, err := serviceSpec("env", "proj", "app", "web", (&manifest.Manifest{Project: "proj"}).ServiceName("env", "app", "web"), "op", "network", "image", func(v string) string { return (&manifest.Manifest{Project: "proj"}).VolumeName("env", v) }, nil, manifest.Role{Replicas: &one, Health: &manifest.Health{Test: []string{"CMD", "true"}}}, manifest.Anywhere{}, "start-first", "10s", nil, "")
 	if err != nil {
@@ -928,8 +988,8 @@ func TestServiceSpecLetsKedgrDecideWhenAnUpdateFails(t *testing.T) {
 	if err = json.Unmarshal(b, &v); err != nil {
 		t.Fatal(err)
 	}
-	// Swarm keeps replacing a failing new task; Kedgr counts them and compensates when its attempts are used up.
-	if v.UpdateConfig["FailureAction"] != "continue" || v.UpdateConfig["Order"] != "start-first" {
+	// Swarm pauses a start-first Docker-health update at the first failed candidate so the old tasks keep running.
+	if v.UpdateConfig["FailureAction"] != "pause" || v.UpdateConfig["Order"] != "start-first" {
 		t.Fatalf("update config %v", v.UpdateConfig)
 	}
 	if v.RollbackConfig["FailureAction"] != "rollback" || v.RollbackConfig["Order"] != "start-first" {
@@ -941,6 +1001,22 @@ func TestServiceSpecLetsKedgrDecideWhenAnUpdateFails(t *testing.T) {
 	rp := v.TaskTemplate.RestartPolicy
 	if rp["Condition"] != "any" || rp["Delay"] != float64(5*time.Second) || rp["MaxAttempts"] != float64(0) {
 		t.Fatalf("restart policy %v", rp)
+	}
+}
+
+func TestServiceSpecKeepsContinueForAnUptimeRole(t *testing.T) {
+	one := 1
+	s := "5s"
+	b, err := serviceSpec("env", "proj", "app", "web", (&manifest.Manifest{Project: "proj"}).ServiceName("env", "app", "web"), "op", "network", "image", func(v string) string { return (&manifest.Manifest{Project: "proj"}).VolumeName("env", v) }, nil, manifest.Role{Replicas: &one, Health: &manifest.Health{Uptime: &s}}, manifest.Anywhere{}, "start-first", "10s", nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct{ UpdateConfig map[string]any }
+	if err = json.Unmarshal(b, &v); err != nil {
+		t.Fatal(err)
+	}
+	if v.UpdateConfig["FailureAction"] != "continue" {
+		t.Fatalf("update config %v, want FailureAction continue", v.UpdateConfig)
 	}
 }
 

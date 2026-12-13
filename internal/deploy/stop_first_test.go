@@ -24,8 +24,13 @@ func writableWeb(app *manifest.App) {
 func TestServiceSpecSendsTheUpdateOrderToUpdateAndRollback(t *testing.T) {
 	one := 1
 	r := manifest.Role{Replicas: &one, Health: &manifest.Health{Test: []string{"CMD", "true"}}}
-	for _, order := range []string{"start-first", "stop-first"} {
-		b, err := serviceSpec("env", "proj", "app", "web", (&manifest.Manifest{Project: "proj"}).ServiceName("env", "app", "web"), "op", "network", "image", func(v string) string { return (&manifest.Manifest{Project: "proj"}).VolumeName("env", v) }, nil, r, manifest.Anywhere{}, order, "10s", nil, "")
+	for _, tc := range []struct {
+		order, wantFailure string
+	}{
+		{"start-first", "pause"},
+		{"stop-first", "continue"},
+	} {
+		b, err := serviceSpec("env", "proj", "app", "web", (&manifest.Manifest{Project: "proj"}).ServiceName("env", "app", "web"), "op", "network", "image", func(v string) string { return (&manifest.Manifest{Project: "proj"}).VolumeName("env", v) }, nil, r, manifest.Anywhere{}, tc.order, "10s", nil, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -33,12 +38,11 @@ func TestServiceSpecSendsTheUpdateOrderToUpdateAndRollback(t *testing.T) {
 		if err = json.Unmarshal(b, &v); err != nil {
 			t.Fatal(err)
 		}
-		if v.UpdateConfig["Order"] != order || v.RollbackConfig["Order"] != order {
-			t.Fatalf("order %s: update %v, rollback %v", order, v.UpdateConfig["Order"], v.RollbackConfig["Order"])
+		if v.UpdateConfig["Order"] != tc.order || v.RollbackConfig["Order"] != tc.order {
+			t.Fatalf("order %s: update %v, rollback %v", tc.order, v.UpdateConfig["Order"], v.RollbackConfig["Order"])
 		}
-		// Only the order is decided by the app; the failure handling does not change with it.
-		if v.UpdateConfig["FailureAction"] != "continue" || v.RollbackConfig["FailureAction"] != "rollback" {
-			t.Fatalf("failure actions %v %v", v.UpdateConfig, v.RollbackConfig)
+		if v.UpdateConfig["FailureAction"] != tc.wantFailure || v.RollbackConfig["FailureAction"] != "rollback" {
+			t.Fatalf("order %s: failure actions %v %v", tc.order, v.UpdateConfig, v.RollbackConfig)
 		}
 	}
 }
@@ -102,6 +106,35 @@ func TestFailedStopFirstRolloutSaysTheRoleWasDown(t *testing.T) {
 		}), observed)
 		want := "role web: container never became healthy (last check: exit 1) (gave up after 1 failed starts); role web was stopped first, so it was down until the previous version came back"
 		if op.State != "rolled_back" || op.Err != "rollout failed and was cleaned up" || op.Reason != want {
+			t.Fatalf("operation %s %q reason %q", op.State, op.Err, op.Reason)
+		}
+	})
+}
+
+func TestUpdatedStopFirstRoleKeepsItsStartAttempts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		observed := make(chan struct{}, 1)
+		f := newDiagFake()
+		f.tasksFor = func(generation, image string) []engine.ServiceTask {
+			if strings.Contains(image, strings.Repeat("b", 64)) {
+				select {
+				case observed <- struct{}{}:
+				default:
+				}
+				return failedTasks(generation, 2)
+			}
+			return []engine.ServiceTask{{ID: "good", ContainerID: "c-good", State: "running", DesiredState: "running", Slot: 1, Labels: map[string]string{"kedgr.operation": generation}, Image: image}}
+		}
+		f.diagnose = exitedContainers(2, "starting")
+		c, s := diagController(t, f)
+		if op := deployWeb(t, c, s, "first", "a", webManifest(testDeployTimeout, writableWeb)); op.State != "succeeded" {
+			t.Fatalf("first deploy %s %s", op.State, op.Err)
+		}
+		op := deployWebAfterTasks(t, c, "second", "b", webManifest("1m", func(a *manifest.App) {
+			writableWeb(a)
+			withStartAttempts(2)(a)
+		}), observed)
+		if op.State != "rolled_back" || !strings.Contains(op.Reason, "(gave up after 2 failed starts)") {
 			t.Fatalf("operation %s %q reason %q", op.State, op.Err, op.Reason)
 		}
 	})

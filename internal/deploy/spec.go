@@ -150,10 +150,10 @@ func serviceSpec(env, project, app, role, name, operation, network, image string
 	if r.User != "" {
 		container["User"] = r.User
 	}
-	// A rollout gives the new version a bounded number of failed starts, and Kedgr, not Swarm, decides when that is used
-	// up: "continue" keeps Swarm replacing a failing new task under the restart policy while Kedgr counts the failures
-	// and restores the previous spec itself. Swarm's own "rollback" would give up after the first failure.
-	update := map[string]any{"Parallelism": 1, "FailureAction": "continue", "Order": order, "MaxFailureRatio": 0, "Monitor": int64(rolloutMonitor)}
+	// A start-first role with a Docker health check pauses on failure so Swarm keeps the old tasks while Kedgr captures
+	// evidence and restores the previous version. Every other role keeps "continue" so Swarm keeps replacing failing
+	// tasks while Kedgr counts start_attempts.
+	update := map[string]any{"Parallelism": 1, "FailureAction": updateFailureAction(order, r.Health != nil && r.Health.Uptime != nil), "Order": order, "MaxFailureRatio": 0, "Monitor": int64(rolloutMonitor)}
 	rollback := map[string]any{"Parallelism": 1, "FailureAction": "rollback", "Order": order, "MaxFailureRatio": 0, "Monitor": int64(rolloutMonitor)}
 	// Written out so the cadence is documented: a task that exits is replaced after 5 seconds, without limit. In steady
 	// state a crashed app always comes back; only a rollout stops early.
@@ -184,6 +184,14 @@ func serviceSpec(env, project, app, role, name, operation, network, image string
 		spec["TaskTemplate"].(map[string]any)["Placement"] = map[string]any{"Constraints": constraints}
 	}
 	return json.Marshal(spec)
+}
+
+// updateFailureAction is what Swarm does when a task of the new version fails during an update.
+func updateFailureAction(order string, uptime bool) string {
+	if order == manifest.StartFirst && !uptime {
+		return "pause"
+	}
+	return "continue"
 }
 
 // placementConstraints is the Swarm constraints of a role's placement: its server's kedgr.server label, or each label in
