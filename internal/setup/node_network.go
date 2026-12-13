@@ -19,6 +19,11 @@ const (
 // nodeNetworkStep proves that one TCP connection crosses the shared overlay network between this server and the agent's
 // server. It runs right after swarm and before label, skipping servers whose Swarm availability is drain or pause.
 func nodeNetworkStep(ctx context.Context, s *Session) (status, detail string, err error) {
+	defer func() {
+		if err != nil && s.swarmRotateFailed {
+			err = fmt.Errorf("%w"+pendingRotationSuffix, err)
+		}
+	}()
 	if s.DryRun && s.joinedNodeID == "" {
 		return StatusSkipped, fmt.Sprintf("would check that %s carries traffic to %s", s.Opts.Network, s.Opts.AgentServer), nil
 	}

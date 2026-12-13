@@ -538,3 +538,48 @@ func TestNetworkStepBoundsStalledDialToTimeout(t *testing.T) {
 		})
 	}
 }
+
+func TestNetworkStepReportsPendingRotationOnFailure(t *testing.T) {
+	t.Run("failed traffic check carries pending rotation suffix", func(t *testing.T) {
+		t.Setenv("KEDGR_SHOP_P5_TOKEN", testNodeAdminTok)
+		synctest.Test(t, func(t *testing.T) {
+			dir, mgr, _, _, _ := newNetworkCheckCluster(t, false)
+			mgr.fake.failRotate = true
+			mgr.dialCode = 1
+
+			code, out, errout := runSetupCtx(t.Context(), "-e", "p5", "--server", "api1", "--manifest-dir", dir, "--json")
+			if code != 1 || errout != "" {
+				t.Fatalf("exit %d, stderr %q\nstdout:\n%s", code, errout, out)
+			}
+			var report setupReport
+			if err := json.Unmarshal([]byte(out), &report); err != nil {
+				t.Fatalf("decode report: %v\n%s", err, out)
+			}
+			last := report.Steps[len(report.Steps)-1]
+			want := "no traffic crosses p5net between this server and pg: allow ESP (IP protocol 50) and 4789/udp between the servers; the server joined the Swarm but has no labels yet, so only roles without a server or labels can be placed on it; a join token rotation is pending"
+			if last.Step != "network" || last.Status != setup.StatusFailed || last.Detail != want {
+				t.Fatalf("last step = %+v\nwant failed network %q", last, want)
+			}
+		})
+	})
+
+	t.Run("failed cleanup carries pending rotation suffix", func(t *testing.T) {
+		dir, mgr, box, _, _ := newNetworkCheckCluster(t, false)
+		mgr.fake.failRotate = true
+		box.stopCode = 1
+
+		code, out, errout := runSetupCmd("-e", "p5", "--server", "api1", "--manifest-dir", dir, "--json")
+		if code != 1 || errout != "" {
+			t.Fatalf("exit %d, stderr %q\nstdout:\n%s", code, errout, out)
+		}
+		var report setupReport
+		if err := json.Unmarshal([]byte(out), &report); err != nil {
+			t.Fatalf("decode report: %v\n%s", err, out)
+		}
+		last := report.Steps[len(report.Steps)-1]
+		want := "could not remove the traffic check's container on this server; a join token rotation is pending"
+		if last.Step != "network" || last.Status != setup.StatusFailed || last.Detail != want {
+			t.Fatalf("last step = %+v\nwant failed network %q", last, want)
+		}
+	})
+}
