@@ -3857,10 +3857,13 @@ One Kedgr agent can manage a Docker Swarm cluster of several Linux servers. One 
 
 #### Declare the cluster in the manifest
 
+> `servers.<name>.kedgr_address` requires a release newer than the current one (or a development build from `main`).
+
 List every server under `servers` in the environment overlay (for example `kedgr.prod.yml`). As soon as `servers` has two or more entries, they form one cluster:
 
 - Exactly one entry must set `agent: true` (`servers: exactly one server sets agent: true in a cluster of several servers`). That server runs the agent and is always a Swarm manager (`manager: true` cannot be combined with `agent: true`).
-- Every entry must set `address` to its private or VPN IP address (`servers.<name>.address: required in a cluster of several servers`).
+- Every entry must set `address` to its private or VPN IP address (`servers.<name>.address: required in a cluster of several servers`). Docker Swarm keeps using `address`.
+- Optional `kedgr_address` is the private or VPN IP Kedgr's own API uses on that server when it differs from `address`. On a joining server, `kedgr node` listens on `<kedgr_address>:7711` and is registered there. On the agent's server, a first install listens on `<kedgr_address>:7710`. Setup does not move an agent that already listens elsewhere; see [Move the agent API to kedgr_address](#move-the-agent-api-to-kedgr_address).
 - Set `manager: true` on any extra server that should join as a Swarm manager instead of a worker. Prefer an odd number of managers (1, 3 or 5); the `swarm_managers` check warns with `an even number of managers does not add fault tolerance` when the count is even, and goes critical if any manager is unreachable.
 - Set `labels` on any server you want to target with `placement.labels` (keys starting with `kedgr.` are reserved; setup always manages `kedgr.server=<name>`).
 
@@ -3869,6 +3872,7 @@ servers:
   pg:
     ssh: ops@192.168.50.5
     address: 192.168.50.5
+    # kedgr_address: 100.64.0.5   # optional: Kedgr API when it differs from address
     agent: true
   api1:
     ssh: ops@192.168.50.6
@@ -3896,9 +3900,29 @@ Open these ports on the servers' **private addresses only** (never on a public i
 | `2377` | TCP | Between managers (and from joining nodes to managers) | Docker Swarm cluster management |
 | `7946` | TCP and UDP | Between all cluster servers | Docker Swarm node discovery and gossip |
 | `4789` | UDP | Between all cluster servers | Docker Swarm overlay network (VXLAN) |
-| `7711` | TCP | From the agent's server to each other server only | `kedgr node` API (private addresses only) |
+| `7711` | TCP | From the agent's server to each other server only | `kedgr node` API, on whichever address the node API uses (`kedgr_address` when set, else `address`) |
 
-Keep `7710/tcp` open on the agent's private address for your CLI and CI, as on a single server.
+Keep `7710/tcp` open on whichever address the agent API uses on the agent's server (`kedgr_address` when set, else `address`) for your CLI and CI, as on a single server.
+
+#### Move the agent API to kedgr_address
+
+One agent has one listen address. It may host several environments and projects. Moving that listen address covers every hosted environment.
+
+Setup does not move an agent that already listens elsewhere. When the manifest sets `kedgr_address` and the agent still listens on another address, `check` fails with:
+
+`the agent listens on <listen>, not on the manifest's kedgr_address <ip>: setup does not move the agent; see "Move the agent API to kedgr_address" in the user guide`
+
+When the manifest gives only `address` and the agent listens elsewhere, `check` fails with:
+
+`the agent listens on <listen>, not on the manifest's address <ip>: correct the server's address in the manifest, or set kedgr_address when the agent listens on another address than Docker Swarm uses`
+
+To move the agent API by hand:
+
+1. On the agent's server, change `listen` in `/etc/kedgr/agent.json` to `<kedgr_address>:7710` and restart `kedgr.service`.
+2. In the manifest of every environment this agent hosts, in every project, set the same `kedgr_address` on that server. A manifest that still gives only `address` is refused with the second message above.
+3. Run `kedgr setup -e <env>` once for each hosted environment, from the machine that set it up. Each run rewrites that environment's CLI entry and moves that entry's admin token, if the machine's credential store keeps it, to the new address. When the store cannot be read, setup writes the entry and says the token was not moved: set the token variable, or issue a new token with `--new-token`.
+4. On any other machine or CI job, change each entry's URL. A token in a variable keeps working. A token kept in that machine's credential store is filed under the old address: run `kedgr setup -e <env>` there too, or add the entry again with `kedgr context add ... --save-token` (see [Another laptop](#another-laptop)).
+5. Move the firewall rule for `7710` to the new address.
 
 #### Set up the cluster
 
