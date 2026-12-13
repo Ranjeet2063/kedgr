@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"kedgr/internal/api"
@@ -182,6 +183,64 @@ func TestDoctorReportsDockerVersions(t *testing.T) {
 			}
 		})
 	}
+}
+
+// firstNodesCallSpendsDeadline holds the first Nodes call until its context ends, then fails it.
+// That is what a shared servers deadline looks like after a stalled kedgr-node hello: the servers
+// check has used the budget; docker_versions must still read the manager's node list on a fresh one.
+type firstNodesCallSpendsDeadline struct {
+	serverCluster
+	calls int
+}
+
+func (c *firstNodesCallSpendsDeadline) Nodes(ctx context.Context) ([]engine.Node, error) {
+	c.calls++
+	if c.calls == 1 {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	// A cancelled servers deadline (shared context) must fail like a real Docker read would.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return c.serverCluster.Nodes(ctx)
+}
+
+func TestDoctorReportsDockerVersionsAfterServersDeadlineIsSpent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		nodes := []engine.Node{
+			{ID: "n1", Hostname: "pg", Role: "manager", State: "ready", ManagerReachability: "reachable", EngineVersion: "29.7.2"},
+			{ID: "n2", Hostname: "api1", Role: "worker", State: "ready", EngineVersion: "29.1.3"},
+		}
+		hs, err := engine.HostsOf("pg", map[string]engine.Host{"pg": doctorServerHost{nodeDaemon: nodeDaemon{node: "n1"}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := engine.Assemble(&firstNodesCallSpendsDeadline{serverCluster: serverCluster{nodes: nodes}}, hs)
+		h := HandlerWithMetrics(monitoringConfig(""), e, nil)
+		w := serveRequest(t, h, http.MethodGet, "/v1/projects/demo/environments/lab/doctor", monitoringToken("a"))
+		if w.Code != http.StatusOK {
+			t.Fatalf("doctor: %d %s", w.Code, w.Body.String())
+		}
+		var report api.DoctorReport
+		if err := json.Unmarshal(w.Body.Bytes(), &report); err != nil {
+			t.Fatalf("decode doctor: %v", err)
+		}
+		var got *api.Check
+		for i := range report.Checks {
+			if report.Checks[i].Name == "docker_versions" {
+				got = &report.Checks[i]
+				break
+			}
+		}
+		if got == nil {
+			t.Fatalf("docker_versions check missing from doctor report: %+v", report.Checks)
+		}
+		want := "Docker differs between servers: api1 29.1.3, pg 29.7.2; run the same Docker build on every server"
+		if got.OK || got.Critical || got.Detail != want {
+			t.Fatalf("docker_versions = %+v, want not ok, not critical, %q", *got, want)
+		}
+	})
 }
 
 func TestClusterChecksIncludeDockerVersions(t *testing.T) {
