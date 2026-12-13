@@ -824,7 +824,7 @@ The agent's checks are:
 | `disk` | The root disk has more than 10 percent free. |
 | `docker`, `docker_api` | Docker answers, and its API version is compatible. |
 | `swarm_manager` | This server is a Swarm manager. |
-| `network` | The shared network exists and is an attachable overlay. It checks the network in the agent configuration, or else the one in the environment's settings. |
+| `network` | The shared network exists and is an attachable overlay. It checks the network in the agent configuration, or else the one in the environment's settings. Warns without failing the exit code when the overlay is not encrypted on a cluster of more than one server, or when doctor cannot tell whether it is encrypted. |
 | `ingress_tunnel` | The Cloudflare tunnel, once managed ingress is set up. |
 | `compose` | The Compose plugin answers. |
 | `registry:<host>` | The registry password of each registry that a deployed image app pulls from: whether the registry still accepts it. See [step 8](#step-8-keep-it-healthy). |

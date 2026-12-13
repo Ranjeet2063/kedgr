@@ -64,7 +64,30 @@ type ServiceTask struct {
 type Network struct {
 	ID, Name, Driver, Scope string
 	Attachable              bool
+	Options                 map[string]string // driver options Docker reports
 }
+
+// Encryption is what a swarm overlay's driver options prove.
+type Encryption int
+
+const (
+	EncryptionUnknown Encryption = iota // the options prove neither
+	Encrypted                           // the key "encrypted" is present
+	NotEncrypted                        // "com.docker.network.driver.overlay.vxlanid_list" is present and "encrypted" is not
+)
+
+// OverlayEncryption classifies a swarm overlay from the driver options Docker reports. NotEncrypted needs the
+// vxlanid_list key as positive evidence; an options object that proves neither is EncryptionUnknown.
+func OverlayEncryption(options map[string]string) Encryption {
+	if _, ok := options["encrypted"]; ok {
+		return Encrypted
+	}
+	if _, ok := options["com.docker.network.driver.overlay.vxlanid_list"]; ok {
+		return NotEncrypted
+	}
+	return EncryptionUnknown
+}
+
 type Image struct {
 	ID          string
 	RepoDigests []string

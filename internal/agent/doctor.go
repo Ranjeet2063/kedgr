@@ -47,7 +47,9 @@ func doctorNetwork(ctx context.Context, c Config, deployment *deploy.Controller)
 }
 
 // networkCheck reports whether the shared network exists as an attachable overlay of the swarm scope, which is the kind the
-// apps join. Its detail is the name, and what is wrong with the network when it is not OK.
+// apps join. Its detail is the name, and what is wrong with the network when it is not OK. An attachable overlay that is
+// not encrypted warns on a cluster of more than one server (or when the node list cannot be read); one that the options
+// do not classify warns on any cluster.
 func networkCheck(ctx context.Context, e *engine.Engine, name string) api.Check {
 	c := api.Check{Name: "network", Critical: true, Detail: name}
 	if e == nil {
@@ -64,7 +66,21 @@ func networkCheck(ctx context.Context, e *engine.Engine, name string) api.Check 
 	case n.Driver != "overlay" || n.Scope != "swarm" || !n.Attachable:
 		c.Detail = name + ": not an attachable overlay"
 	default:
-		c.OK = true
+		switch engine.OverlayEncryption(n.Options) {
+		case engine.Encrypted:
+			c.OK = true
+		case engine.NotEncrypted:
+			nodes, nerr := e.Cluster().Nodes(ctx)
+			if nerr == nil && len(nodes) == 1 {
+				c.OK = true
+				break
+			}
+			c.Critical = false
+			c.Detail = name + ": not encrypted; traffic between servers is readable on their network (user guide: Encrypt an existing shared network)"
+		default: // EncryptionUnknown
+			c.Critical = false
+			c.Detail = name + ": could not tell whether it is encrypted"
+		}
 	}
 	return c
 }
