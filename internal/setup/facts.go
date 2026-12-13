@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"kedgr/internal/engine"
 )
 
 // Facts is what one probe of the server found. A fact the server could not give is the zero value.
@@ -33,6 +35,7 @@ type Facts struct {
 	SwarmState   string // the Swarm's local node state: inactive, active, pending, error or locked; empty when unknown
 	SwarmManager bool
 
+	NetworkOptions    map[string]string
 	NetworkFound      bool
 	NetworkName       string
 	NetworkDriver     string
@@ -106,6 +109,7 @@ kedgr_ingress_result='
     out=$($t docker network inspect -f '{{.Driver}} {{.Scope}} {{.Attachable}} {{.Name}} {{json .IPAM.Config}}' %s 2>&1)
     if [ $? -eq 0 ]; then
       echo "network=$out"
+      printf 'network_options=%%s\n' "$($t docker network inspect -f '{{json .Options}}' %[1]s 2>/dev/null)"
     else
       case "$out" in
         *"No such network"*|*"not found"*) ;;
@@ -207,6 +211,23 @@ func ParseFacts(out string) *Facts {
 					f.NetworkName = fields[3]
 				}
 				f.NetworkSubnets = parseSubnets(value)
+			}
+		case "network_options":
+			var options map[string]*string
+			f.NetworkOptions = nil
+			if json.Unmarshal([]byte(value), &options) == nil && options != nil {
+				parsed := make(map[string]string, len(options))
+				valid := true
+				for key, option := range options {
+					if option == nil {
+						valid = false
+						break
+					}
+					parsed[key] = *option
+				}
+				if valid {
+					f.NetworkOptions = parsed
+				}
 			}
 		case "ingress_subnets":
 			f.IngressSubnets = parseSubnets(value)
@@ -377,4 +398,9 @@ fi
 		}
 	}
 	return f, nil
+}
+
+// NetworkEncryption is what the probed driver options prove.
+func (f *Facts) NetworkEncryption() engine.Encryption {
+	return engine.OverlayEncryption(f.NetworkOptions)
 }

@@ -179,6 +179,14 @@ func (s *setupServer) Run(ctx context.Context, script string, stdin io.Reader) (
 		return setup.Result{}, nil
 	case strings.Contains(script, " agent reach "):
 		return setup.Result{Code: 0}, nil
+	case strings.Contains(script, " agent overlay-check listen "):
+		return setup.Result{Stdout: []byte("10.0.1.9\n")}, nil
+	case strings.Contains(script, " agent overlay-check dial "):
+		return setup.Result{Code: 0}, nil
+	case strings.Contains(script, " agent overlay-check stop"):
+		return setup.Result{Code: 0}, nil
+	case strings.Contains(script, "docker node inspect -f '{{.Spec.Availability}}'"):
+		return setup.Result{Stdout: []byte("active\n")}, nil
 	case strings.Contains(script, " agent host-mtu "):
 		return setup.Result{Stdout: []byte("1500\n")}, nil
 	case strings.Contains(script, "com.docker.network.driver.mtu"):
@@ -562,7 +570,7 @@ func TestSetupResolvesTheHostFromTheEnvironmentManifest(t *testing.T) {
 		for _, st := range report.Steps {
 			names = append(names, st.Step)
 		}
-		want := []string{"connect", "check", "docker", "user", "binary", "cluster", "preflight", "placement", "swarm", "label", "rotate", "node", "verify"}
+		want := []string{"connect", "check", "docker", "user", "binary", "cluster", "preflight", "placement", "swarm", "network", "label", "rotate", "node", "verify"}
 		if !slices.Equal(names, want) {
 			t.Fatalf("worker steps = %v, want %v", names, want)
 		}

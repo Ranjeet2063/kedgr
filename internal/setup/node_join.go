@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"kedgr/internal/agent"
+	"kedgr/internal/engine"
 	"kedgr/internal/keywrap"
 	"kedgr/internal/scope"
 	"kedgr/internal/state"
@@ -27,6 +28,9 @@ const (
 	secretWrapReplyPrefix = "kedgr-secret-wrap/1 ok "
 	pendingRotationSuffix = "; a join token rotation is pending"
 )
+
+// dockerUnderlayBudget is the packet size Docker sizes an overlay for when its MTU option is absent.
+const dockerUnderlayBudget = 1500
 
 // swarmAddr is the address Swarm advertises for this server: SwarmIP, else ListenIP, else DefaultListenIP; "" when none.
 func (s *Session) swarmAddr() string {
@@ -132,7 +136,7 @@ func nodeClusterStep(ctx context.Context, s *Session) (string, string, error) {
 }
 
 // nodePreflightStep verifies TCP reachability from the joining server to the agent server's Swarm ports
-// (2377 and 7946) and checks that the joining server's underlay MTU is at least the overlay MTU + 50.
+// (2377 and 7946) and checks the underlay MTU against the shared network's budget.
 func nodePreflightStep(ctx context.Context, s *Session) (string, string, error) {
 	note, err := s.checkSameDockerBuild(ctx)
 	if err != nil {
@@ -153,7 +157,17 @@ func nodePreflightStep(ctx context.Context, s *Session) (string, string, error) 
 			return "", "", fmt.Errorf("%s is not reachable from this server", hp)
 		}
 	}
-	overlayMTU, err := readOverlayMTU(ctx, s.agentR, s.Opts.Network)
+
+	encryption := s.agentFacts.NetworkEncryption()
+	var budget int
+	switch encryption {
+	case engine.Encrypted:
+		budget, err = encryptedUnderlayBudget(s.agentFacts.NetworkOptions)
+	case engine.NotEncrypted:
+		budget, err = readOverlayMTU(ctx, s.agentR, s.Opts.Network)
+	case engine.EncryptionUnknown:
+		return "", "", fmt.Errorf("could not tell whether network %s is encrypted", s.Opts.Network)
+	}
 	if err != nil {
 		return "", "", err
 	}
@@ -161,15 +175,22 @@ func nodePreflightStep(ctx context.Context, s *Session) (string, string, error) 
 	if err != nil {
 		return "", "", err
 	}
-	if underlayMTU < overlayMTU+overlayMTUHeadroom {
-		return "", "", fmt.Errorf("the underlay MTU %d is below the overlay's %d + %d", underlayMTU, overlayMTU, overlayMTUHeadroom)
+	if encryption == engine.NotEncrypted {
+		if underlayMTU < budget+overlayMTUHeadroom {
+			return "", "", fmt.Errorf("the underlay MTU %d is below the overlay's %d + %d", underlayMTU, budget, overlayMTUHeadroom)
+		}
+		note = fmt.Sprintf("; network %s is not encrypted", s.Opts.Network) + note
+	} else if underlayMTU < budget {
+		return "", "", fmt.Errorf("the underlay MTU %d is below the %d bytes the encrypted network %s is sized for", underlayMTU, budget, s.Opts.Network)
 	}
+
 	return StatusOK, fmt.Sprintf("%s and %s reachable; MTU OK", net.JoinHostPort(agentAddr, "2377"), net.JoinHostPort(agentAddr, "7946")) + note, nil
 }
 
 // checkSameDockerBuild refuses a different or unreadable build before a join.
 // Members keep receiving node upgrades and report the difference in their step detail.
 func (s *Session) checkSameDockerBuild(ctx context.Context) (note string, err error) {
+	s.buildMismatch = nil
 	f, err := s.facts(ctx)
 	if err != nil {
 		return "", err
@@ -200,6 +221,7 @@ func (s *Session) checkSameDockerBuild(ctx context.Context) (note string, err er
 		return "", nil
 	}
 	if member {
+		s.buildMismatch = &struct{ own, agent DockerBuild }{own: own, agent: theirs}
 		return fmt.Sprintf("; Docker differs from %s's (%s here, %s there)", s.Opts.AgentServer, own, theirs), nil
 	}
 	return "", fmt.Errorf("this server runs Docker %s and %s runs Docker %s: install the same Docker build on both, then run setup again", own, s.Opts.AgentServer, theirs)
@@ -679,4 +701,17 @@ func formatRotateDetail(verb string, roles []string) string {
 		return verb + " the " + roles[0] + " join token"
 	}
 	return verb + " the " + strings.Join(roles, " and ") + " join tokens"
+}
+
+// encryptedUnderlayBudget is the largest underlay packet Docker sizes the overlay for.
+func encryptedUnderlayBudget(options map[string]string) (int, error) {
+	raw, set := options["com.docker.network.driver.mtu"]
+	if !set {
+		return dockerUnderlayBudget, nil
+	}
+	mtu, err := strconv.Atoi(raw)
+	if err != nil || mtu <= 0 {
+		return 0, errors.New("could not read the overlay network's MTU")
+	}
+	return mtu, nil
 }

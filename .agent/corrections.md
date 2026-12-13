@@ -521,3 +521,21 @@
 - Proven: Before the fix, the valid create-race loser failed and a /16 reached network creation. The corrected suite passes fresh, existing, valid race, invalid driver/label/subnet, missing winner, and invalid prefix cases.
 - Existing violations: 2 fixed, 0 baselined.
 - Follow-up: The same first-network ensure_network creation race is outside this fix's scope and remains unchanged.
+
+## 2026-12-13: Pin successful plain-network preflight details
+
+- Rule: In join preflight tests, cover a plain network at exact MTU equality and compare the complete success detail, because refusal-only tests miss a lost network note, reordered Docker-build note, or an equality refusal.
+- Level: 2. Runtime results and message order need a behavioral assertion; types cannot guarantee them.
+- Enforced by: `TestJoinPassesAPlainNetworkAtTheUnderlayBoundary` in `internal/cli/setup_join_test.go`.
+- Proven: Dropping the network note, moving it after the Docker-build note, and changing the plain MTU comparison to refuse equality each fail the test.
+- Existing violations: 1 test coverage gap fixed, 0 baselined; production behavior already met the contract.
+- Follow-up: none.
+
+## 2026-12-13: Require complete packet captures before proving absence
+
+- Rule: In scenario 115, require final tcpdump statistics with zero kernel drops and equal captured/received counts before asserting packet absence or size, because lost packets cannot prove either.
+- Level: 1. The shared cap_stop refuses an incomplete capture before returning it to any of the three assertion blocks.
+- Enforced by: cap_stop in test/e2e/scenarios/115-encrypted-network.sh; the committed scenario runs through the real capture path.
+- Proven: A fixture accepted unequal counts before the guard and was rejected after it. Drop, missing-summary, missing-field and duplicate-summary fixtures were rejected; complete and singular-packet summaries passed.
+- Existing violations: 1 shared helper fixed, covering all 3 capture sites; 0 baselined. No other pcap capture helper was found in test/e2e.
+- Follow-up: none.

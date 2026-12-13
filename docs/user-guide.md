@@ -282,7 +282,7 @@ The steps run in this order. Each one checks first and only acts when something 
 | `check` | Confirms Linux with systemd, a supported CPU and an assigned listen address, and checks the desired configuration for conflicts. Before provisioning, live setup also refuses an unusable binary source, an unavailable required release, an invalid supplied key or an occupied listen address. |
 | `docker` | Confirms Docker Engine is installed (version 25 or newer), enabled at boot and running. Installs it with Docker's official script when it is missing (unless `--no-install-docker`), and starts it when it is stopped. A Docker you did not install is never upgraded or reconfigured. Before a server joins the cluster, `preflight` requires its Docker build to match the agent server's. |
 | `swarm` | Turns on Swarm with your private address as the advertise address, with the management port on that address only. A server that already is a manager keeps its Swarm. A worker in another Swarm stops the run. |
-| `network` | Creates the attachable overlay network for this hosted environment (`todo-prod` by default, or the name in the manifest), unless it exists. An existing network that is not an attachable overlay stops the run. Setup also checks the ingress and shared overlay subnets against the host's assigned network prefixes. |
+| `network` | Creates the encrypted attachable overlay network for this hosted environment (`todo-prod` by default, or the name in the manifest), unless it exists. Existing unencrypted networks are kept. An existing network that is not an attachable overlay stops the run. Setup also checks the ingress and shared overlay subnets against the host's assigned network prefixes. |
 | `user` | Creates the `kedgr` system user and adds it to the `docker` group. |
 | `binary` | Installs the Kedgr binary as `/usr/local/bin/kedgr` (see "Where the binary comes from"). |
 | `label` | When setup picks a server from the manifest's `servers`, sets `kedgr.server=<name>` on its Swarm node (refusing if the node already carries another name: `server at ADDRESS is named OTHER in the cluster; use that name`) and applies `servers.<name>.labels`. |
@@ -381,6 +381,7 @@ api1
   ✓ preflight   192.168.50.5:2377 and 192.168.50.5:7946 reachable; MTU OK
   ✓ placement   every app with data names its server
   ✓ swarm       worker in this cluster
+  ✓ network     todo-prod carries traffic to pg (encrypted)
   ✓ label       kedgr.server=api1
   ✓ rotate      no join token was used
   ✓ node        kedgr-node is current
@@ -824,7 +825,7 @@ The agent's checks are:
 | `disk` | The root disk has more than 10 percent free. |
 | `docker`, `docker_api` | Docker answers, and its API version is compatible. |
 | `swarm_manager` | This server is a Swarm manager. |
-| `network` | The shared network exists and is an attachable overlay. It checks the network in the agent configuration, or else the one in the environment's settings. |
+| `network` | The shared network exists and is an attachable overlay. It checks the network in the agent configuration, or else the one in the environment's settings. A plain network warns unless doctor can confirm the cluster has exactly one server. Warns without failing the exit code when doctor cannot tell whether the overlay is encrypted. |
 | `ingress_tunnel` | The Cloudflare tunnel, once managed ingress is set up. |
 | `compose` | The Compose plugin answers. |
 | `registry:<host>` | The registry password of each registry that a deployed image app pulls from: whether the registry still accepts it. See [step 8](#step-8-keep-it-healthy). |
@@ -3893,16 +3894,25 @@ Every server needs key-based SSH login to `root` or an account with passwordless
 
 #### Firewall ports
 
-Open these ports on the servers' **private addresses only** (never on a public interface). Like the agent API (`7710/tcp`), `kedgr node` (`7711/tcp`) speaks plain HTTP; use a VPN (such as WireGuard or Tailscale) or an encrypted private network between the servers.
+Open these ports and allow ESP on the servers' **private addresses only** (never on a public interface). Setup creates an encrypted shared overlay for application traffic between servers. The agent API (`7710/tcp`) and `kedgr node` (`7711/tcp`) still speak plain HTTP on each server's Kedgr address (`kedgr_address` when set, else `address`); use a VPN (such as WireGuard or Tailscale) or an encrypted private network for those APIs.
 
 | Port | Protocol | Between | Purpose |
 | --- | --- | --- | --- |
 | `2377` | TCP | Between managers (and from joining nodes to managers) | Docker Swarm cluster management |
 | `7946` | TCP and UDP | Between all cluster servers | Docker Swarm node discovery and gossip |
 | `4789` | UDP | Between all cluster servers | Docker Swarm overlay network (VXLAN) |
+| No port | ESP (IP protocol 50) | Between all cluster servers | Encrypted overlay traffic |
 | `7711` | TCP | From the agent's server to each other server only | `kedgr node` API, on whichever address the node API uses (`kedgr_address` when set, else `address`) |
 
 Keep `7710/tcp` open on whichever address the agent API uses on the agent's server (`kedgr_address` when set, else `address`) for your CLI and CI, as on a single server.
+
+#### Encrypt an existing shared network
+
+A cluster set up with this release gets an encrypted shared network. Setup keeps an existing unencrypted network; `kedgr doctor` warns about it on a cluster of more than one server. Docker cannot switch a network to encrypted in place, and Kedgr has no command for it. On one server, container traffic never leaves the machine, so overlay encryption does not matter there. To get an encrypted shared network on a cluster, set the cluster up again from scratch. For a one-server cluster with an unencrypted network, do this before a second server joins.
+
+Containers on a default encrypted overlay have an interface MTU of 1424 bytes, instead of 1450 on a plain overlay, so a full-sized packet crosses a 1500-byte underlay as a 1500-byte ESP packet without fragmentation.
+
+For jumbo frames, create the attachable overlay by hand before setup with `--opt encrypted --opt com.docker.network.driver.mtu=<underlay MTU>`. The option is the underlay budget: Docker gives containers that budget minus 76 bytes, rounded down to a multiple of 4 (8924 for a 9000-byte underlay). Setup adopts the network, and `preflight` requires every joining server's underlay MTU to be at least the option. No jumbo-frame throughput gain has been measured; Kedgr adds no jumbo-frame setting.
 
 #### Move the agent API to kedgr_address
 
@@ -3935,10 +3945,11 @@ kedgr setup -e prod --dry-run
 kedgr setup -e prod
 ```
 
-Setup runs the `agent: true` server first, then each remaining server in name order, stopping with exit 1 on the first failure. On each joining server, setup runs `connect`, `check`, `docker`, `user`, `binary`, `cluster`, `preflight`, `placement`, `swarm`, `label`, `rotate`, `node` and `verify`:
+Setup runs the `agent: true` server first, then each remaining server in name order, stopping with exit 1 on the first failure. On each joining server, setup runs `connect`, `check`, `docker`, `user`, `binary`, `cluster`, `preflight`, `placement`, `swarm`, `network`, `label`, `rotate`, `node` and `verify`:
 
-- `preflight` compares Docker's version, Git commit and platform name with the agent server's build before the Swarm join. A different build is refused with `this server runs Docker <own> and <agent server> runs Docker <theirs>: install the same Docker build on both, then run setup again`. An unreadable build is refused with `could not read this server's Docker build` or `could not read the Docker build of <agent server>`. A server already in the Swarm is not refused for a different or unreadable build; its step detail carries a note. It also checks that the joining server can reach `<agent address>:2377` and `<agent address>:7946` over TCP and that its underlay MTU is at least the overlay network's MTU plus 50 bytes (`the underlay MTU <N> is below the overlay's <M> + 50`).
+- `preflight` compares Docker's version, Git commit and platform name with the agent server's build before the Swarm join. A different build is refused with `this server runs Docker <own> and <agent server> runs Docker <theirs>: install the same Docker build on both, then run setup again`. An unreadable build is refused with `could not read this server's Docker build` or `could not read the Docker build of <agent server>`. A server already in the Swarm is not refused for a different or unreadable build; its step detail carries a note. It also checks that the joining server can reach `<agent address>:2377` and `<agent address>:7946` over TCP and that, for a plain network, its underlay MTU is at least the overlay network's MTU plus 50 bytes (`the underlay MTU <N> is below the overlay's <M> + 50`). For an encrypted network, the underlay must be at least `com.docker.network.driver.mtu`, or 1500 bytes when that option is absent, with no extra headroom (`the underlay MTU <N> is below the <budget> bytes the encrypted network <name> is sized for`). Docker gives containers that budget minus 76 bytes, rounded down to a multiple of 4, so ESP packets fit the budget. An unreadable encryption mode is refused with `could not tell whether network <name> is encrypted`; an invalid MTU option is refused with `could not read the overlay network's MTU`.
 - `swarm` joins the server without ever printing or passing the Swarm join token in clear (it wraps the token for a one-run key pair on the joining server) and immediately rotates the Swarm join token right after the join attempt whether it succeeds or fails, keeping a pending rotation record if rotation fails.
+- `network` proves that a TCP connection crosses the shared overlay network between this server and the agent's server (retried for up to 30 seconds before failing with the required ports, or both Docker builds when a member's build differs) and removes its check containers afterwards. It runs right after `swarm` and before `label`, so a failed check stops this run before it applies labels. On a drained or paused server, Docker cannot attach a standalone container to the overlay, so the step skips the check, says how to activate the server before running setup again, and lets setup continue.
 - `label` applies `kedgr.server=<name>` and `servers.<name>.labels` on the manager.
 - `rotate` confirms the join token rotation from `swarm` and finishes any pending rotation left by an earlier run.
 - `node` registers the server with the agent, installs `/etc/kedgr/node.json` and `kedgr-node.service`, starts `kedgr-node` on port `7711`, and waits for the agent to see it.

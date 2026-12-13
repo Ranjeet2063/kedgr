@@ -115,3 +115,27 @@ func TestInspectContainerDetailReadsWhatTheHelperIsCheckedAgainst(t *testing.T) 
 		t.Fatalf("networks: %+v", c.Networks)
 	}
 }
+
+func TestInspectContainerDetailAddresses(t *testing.T) {
+	e := fakeEngine(func(r *http.Request) (*http.Response, error) {
+		return response(200, `{"Id":"c1","NetworkSettings":{"Networks":{`+
+			`"lab-net":{"NetworkID":"net1","IPAddress":"10.0.1.6"},`+
+			`"empty-net":{"NetworkID":"net2","IPAddress":""},`+
+			`"missing-net":{"NetworkID":"net3"},`+
+			`"zero-net":{"NetworkID":"net4","IPAddress":"0.0.0.0"},`+
+			`"v6-net":{"NetworkID":"net5","IPAddress":"fd00::6"},`+
+			`"mapped-net":{"NetworkID":"net6","IPAddress":"::ffff:10.0.1.7"},`+
+			`"bad-net":{"NetworkID":"net7","IPAddress":"10.0.1.6/24"}`+
+			`}}}`), nil
+	})
+	c, err := e.InspectContainerDetail(context.Background(), "c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Addresses) != 1 || c.Addresses["lab-net"] != "10.0.1.6" {
+		t.Fatalf("Addresses = %#v, want only lab-net=10.0.1.6", c.Addresses)
+	}
+	if len(c.Networks) != 7 {
+		t.Fatalf("Networks = %#v, want all 7 entries", c.Networks)
+	}
+}

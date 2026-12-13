@@ -18,9 +18,13 @@ import (
 )
 
 const (
-	attachableOverlay = `{"Id":"n1","Name":"NAME","Driver":"overlay","Scope":"swarm","Attachable":true}`
+	attachableOverlay = `{"Id":"n1","Name":"NAME","Driver":"overlay","Scope":"swarm","Attachable":true,"Options":{"encrypted":"","com.docker.network.driver.overlay.vxlanid_list":"4097"}}`
 	bridgeNetwork     = `{"Id":"n2","Name":"NAME","Driver":"bridge","Scope":"local","Attachable":false}`
 	plainOverlay      = `{"Id":"n3","Name":"NAME","Driver":"overlay","Scope":"swarm","Attachable":false}`
+	// unencryptedOverlay is an attachable swarm overlay whose driver options prove it is not encrypted (C0).
+	unencryptedOverlay = `{"Id":"n1","Name":"NAME","Driver":"overlay","Scope":"swarm","Attachable":true,"Options":{"com.docker.network.driver.overlay.vxlanid_list":"4115"}}`
+	// unknownOverlay is an attachable swarm overlay whose options prove neither encrypted nor not.
+	unknownOverlay = `{"Id":"n1","Name":"NAME","Driver":"overlay","Scope":"swarm","Attachable":true,"Options":{}}`
 )
 
 // doctorDocker serves, over a Unix socket, the Docker routes the doctor reads: the API version, a Swarm manager, and the
@@ -41,6 +45,12 @@ func doctorDockerContainers(t *testing.T, networks map[string]string, containers
 
 // doctorDockerWithInfo is doctorDockerContainers with a chosen /info body.
 func doctorDockerWithInfo(t *testing.T, networks map[string]string, containers, info string) (*engine.Engine, func() []string) {
+	t.Helper()
+	return doctorDockerWithNodes(t, networks, containers, info, "")
+}
+
+// doctorDockerWithNodes is doctorDockerWithInfo whose /v1.44/nodes route answers nodes when that body is set, or 404 when it is empty.
+func doctorDockerWithNodes(t *testing.T, networks map[string]string, containers, info, nodes string) (*engine.Engine, func() []string) {
 	t.Helper()
 	// The directory is short on purpose: a Unix socket path holds about 108 bytes, and a test's temporary directory can be longer.
 	dir, err := os.MkdirTemp("", "bd")
@@ -63,6 +73,13 @@ func doctorDockerWithInfo(t *testing.T, networks map[string]string, containers, 
 			w.Write([]byte(info))
 		case r.URL.Path == "/v1.44/containers/json":
 			w.Write([]byte(containers))
+		case r.URL.Path == "/v1.44/nodes":
+			if nodes == "" {
+				w.WriteHeader(http.StatusNotFound)
+				w.Write([]byte(`{"message":"no such route"}`))
+				return
+			}
+			w.Write([]byte(nodes))
 		case strings.HasPrefix(r.URL.Path, "/v1.44/networks/"):
 			name := strings.TrimPrefix(r.URL.Path, "/v1.44/networks/")
 			mu.Lock()
@@ -124,6 +141,43 @@ func TestDoctorNetworkIsOKForAnAttachableSwarmOverlay(t *testing.T) {
 	e, _ := doctorDocker(t, map[string]string{"lab-net": attachableOverlay})
 	c, ok := findCheck(doctorChecks(t, NewDeploymentHandler(doctorConfig("lab-net"), e, nil, nil)), "network")
 	if !ok || !c.OK || !c.Critical || c.Detail != "lab-net" {
+		t.Fatalf("network: %+v found %v", c, ok)
+	}
+}
+
+func TestDoctorNetworkWarnsAboutAnUnencryptedNetworkOfSeveralServers(t *testing.T) {
+	const detail = "lab-net: not encrypted; traffic between servers is readable on their network (user guide: Encrypt an existing shared network)"
+	const twoNodes = `[{"ID":"n1","Description":{"Hostname":"a"}},{"ID":"n2","Description":{"Hostname":"b"}}]`
+	e, _ := doctorDockerWithNodes(t, map[string]string{"lab-net": unencryptedOverlay}, "[]", doctorInfoDefault, twoNodes)
+	c, ok := findCheck(doctorChecks(t, NewDeploymentHandler(doctorConfig("lab-net"), e, nil, nil)), "network")
+	if !ok || c.OK || c.Critical || c.Detail != detail {
+		t.Fatalf("network: %+v found %v", c, ok)
+	}
+}
+
+func TestDoctorNetworkOfOneServerIsOKUnencrypted(t *testing.T) {
+	const oneNode = `[{"ID":"n1","Description":{"Hostname":"a"}}]`
+	e, _ := doctorDockerWithNodes(t, map[string]string{"lab-net": unencryptedOverlay}, "[]", doctorInfoDefault, oneNode)
+	c, ok := findCheck(doctorChecks(t, NewDeploymentHandler(doctorConfig("lab-net"), e, nil, nil)), "network")
+	if !ok || !c.OK || !c.Critical || c.Detail != "lab-net" {
+		t.Fatalf("network: %+v found %v", c, ok)
+	}
+}
+
+func TestDoctorNetworkWarnsWhenTheNodeListIsUnreadable(t *testing.T) {
+	const detail = "lab-net: not encrypted; traffic between servers is readable on their network (user guide: Encrypt an existing shared network)"
+	e, _ := doctorDocker(t, map[string]string{"lab-net": unencryptedOverlay})
+	c, ok := findCheck(doctorChecks(t, NewDeploymentHandler(doctorConfig("lab-net"), e, nil, nil)), "network")
+	if !ok || c.OK || c.Critical || c.Detail != detail {
+		t.Fatalf("network: %+v found %v", c, ok)
+	}
+}
+
+func TestDoctorNetworkSaysWhenItCannotTell(t *testing.T) {
+	const detail = "lab-net: could not tell whether it is encrypted"
+	e, _ := doctorDocker(t, map[string]string{"lab-net": unknownOverlay})
+	c, ok := findCheck(doctorChecks(t, NewDeploymentHandler(doctorConfig("lab-net"), e, nil, nil)), "network")
+	if !ok || c.OK || c.Critical || c.Detail != detail {
 		t.Fatalf("network: %+v found %v", c, ok)
 	}
 }

@@ -17,6 +17,7 @@ import (
 	"kedgr/internal/agent"
 	"kedgr/internal/agentclient"
 	"kedgr/internal/credstore"
+	"kedgr/internal/engine"
 	"kedgr/internal/keywrap"
 )
 
@@ -211,6 +212,8 @@ type Session struct {
 	swarmRotatedRole     string      // non-empty when nodeSwarmStep already rotated and cleared this role's join token
 	swarmRotateFailed    bool        // true when nodeSwarmStep joined but could not immediately rotate the join token
 	leaveWorkerActive    bool        // true when the leaving server is still active in this Swarm
+	// buildMismatch holds both Docker builds when this run's preflight saw that this server and the agent's server differ.
+	buildMismatch *struct{ own, agent DockerBuild }
 }
 
 // StepResult is what a step reported.
@@ -257,6 +260,7 @@ func NodeSteps() []Step {
 		{"preflight", nodePreflightStep},
 		{"placement", nodePlacementStep},
 		{"swarm", nodeSwarmStep},
+		{"network", nodeNetworkStep},
 		{"label", nodeLabelStep},
 		{"rotate", nodeRotateStep},
 		{"node", nodeStep},
@@ -665,7 +669,7 @@ func swarmStep(ctx context.Context, s *Session) (string, string, error) {
 
 // networkCreateScript creates the shared network: an overlay network that containers of the apps can attach to.
 func networkCreateScript(name string) string {
-	return "docker network create --driver overlay --attachable " + shellQuote(name) + " 2>&1"
+	return "docker network create --driver overlay --attachable --opt encrypted " + shellQuote(name) + " 2>&1"
 }
 
 func networkStep(ctx context.Context, s *Session) (string, string, error) {
@@ -698,6 +702,9 @@ func networkStep(ctx context.Context, s *Session) (string, string, error) {
 		if err := checkSharedNetwork(name, f); err != nil {
 			return "", "", err
 		}
+		if f.NetworkEncryption() == engine.NotEncrypted {
+			return StatusOK, name + " (attachable overlay, not encrypted)", nil
+		}
 		return StatusOK, name + " (attachable overlay)", nil
 	}
 	if s.DryRun {
@@ -719,6 +726,9 @@ func networkStep(ctx context.Context, s *Session) (string, string, error) {
 	}
 	if err := checkSharedNetwork(name, f); err != nil {
 		return "", "", err
+	}
+	if f.NetworkEncryption() != engine.Encrypted {
+		return "", "", fmt.Errorf("network %s was created but is not encrypted", name)
 	}
 	return StatusChanged, "created network " + name, nil
 }

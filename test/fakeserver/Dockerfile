@@ -10,7 +10,7 @@ ENV container=docker \
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       systemd systemd-sysv dbus openssh-server sudo iproute2 curl \
-      ca-certificates procps kmod iptables \
+      ca-certificates procps kmod iptables tcpdump iputils-ping \
  && rm -rf /var/lib/apt/lists/*
 
 # Units that make no sense in a container (no ttys, no hardware, the host owns

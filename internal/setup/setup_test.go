@@ -197,7 +197,7 @@ func TestFreshServerInstallsDockerSwarmAndNetwork(t *testing.T) {
 	if !strings.Contains(swarm, "--advertise-addr '"+listenIP+"'") || !strings.Contains(swarm, "--listen-addr '"+listenIP+":2377'") {
 		t.Errorf("swarm init = %q", swarm)
 	}
-	if n := g.changes()[2]; !strings.Contains(n, "docker network create --driver overlay --attachable 'p5net'") {
+	if n := g.changes()[2]; !strings.Contains(n, "docker network create --driver overlay --attachable --opt encrypted 'p5net' 2>&1") || strings.Contains(n, "com.docker.network.driver.mtu") {
 		t.Errorf("network create = %q", n)
 	}
 	if !g.sudoSet {
@@ -437,11 +437,15 @@ func TestSetupChecksSubnetAfterNetworkCreate(t *testing.T) {
 	for _, tc := range []struct{ name, network, detail string }{
 		{"overlap", `network=overlay swarm true p5net [{"Subnet":"10.0.1.0/24"}]`, "network p5net subnet 10.0.1.0/24 overlaps host network 10.0.0.0/16"},
 		{"absent", "", "network p5net was created but could not be found"},
+		{"not encrypted after create", `network=overlay swarm true p5net [{"Subnet":"172.20.0.0/24"}]`, "network p5net was created but is not encrypted"},
 		{"wrong shape", `network=bridge local false p5net [{"Subnet":"172.20.0.0/24"}]`, "network p5net exists but is not an attachable overlay"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newServer(probe)
 			g := &sequenceServer{fakeServer: f, outputs: [][]string{probe, with(probe, tc.network)}}
+			if tc.name == "not encrypted after create" {
+				g.outputs[1] = with(g.outputs[1], `network_options={"com.docker.network.driver.overlay.vxlanid_list":"4097"}`)
+			}
 			s := newSession(t, f, false).withRunner(g)
 			s.Opts.ListenIP = net.ParseIP("10.0.0.5")
 			var got []StepResult
@@ -761,6 +765,10 @@ func TestProbeScript(t *testing.T) {
 			t.Errorf("the probe contains %q", bad)
 		}
 	}
+	optionsLine := `printf 'network_options=%s\n' "$($t docker network inspect -f '{{json .Options}}' 'it'\''s;$(x)' 2>/dev/null)"`
+	if !strings.Contains(script, optionsLine) || strings.Index(script, optionsLine) < strings.Index(script, `echo "network=$out"`) {
+		t.Error("network options must use fixed-format printf after a successful network inspect")
+	}
 	buildLine := `printf 'docker_build=%s\n' "$($t docker version --format '{{json .Server.GitCommit}} {{json .Server.Platform.Name}}' 2>/dev/null)"`
 	if !strings.Contains(script, buildLine) || strings.Index(script, buildLine) < strings.Index(script, `[ "$active" = active ]`) {
 		t.Error("Docker build query must use fixed-format printf in the active branch to preserve JSON backslashes")
@@ -879,5 +887,14 @@ func TestSetupRejectsNetworkIDInsteadOfName(t *testing.T) {
 	results, ok := runAll(t, f, false)
 	if ok || lastResult(results).Step != "network" {
 		t.Fatalf("accepted network ID: %+v", results)
+	}
+}
+
+func TestSetupKeepsAnExistingUnencryptedNetwork(t *testing.T) {
+	f := newServer(probeWith(map[string]string{"network_options": `{"com.docker.network.driver.overlay.vxlanid_list":"4097"}`}))
+	got, ok := runAll(t, f, false)
+	last := lastResult(got)
+	if !ok || last.Status != StatusOK || last.Detail != "p5net (attachable overlay, not encrypted)" || len(f.changes()) != 0 {
+		t.Fatalf("last=%+v ok=%v changes=%v", last, ok, f.changes())
 	}
 }

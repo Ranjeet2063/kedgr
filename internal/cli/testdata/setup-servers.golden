@@ -25,6 +25,7 @@ api1
   ✓ preflight   192.168.50.5:2377 and 192.168.50.5:7946 reachable; MTU OK
   ✓ placement   every app with data names its server
   ✓ swarm       worker in this cluster
+  ✓ network     todo-prod carries traffic to pg (encrypted)
   ✓ label       kedgr.server=api1
   ✓ rotate      no join token was used
   ✓ node        kedgr-node is current
