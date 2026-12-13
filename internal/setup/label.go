@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"strings"
 
 	"kedgr/internal/swarmjoin"
@@ -79,7 +78,7 @@ func labelStep(ctx context.Context, s *Session) (string, string, error) {
 	return StatusOK, detail, nil
 }
 
-// nodeCheckStep checks a server other than the agent's: Linux, systemd, supported arch, its manifest address assigned
+// nodeCheckStep checks a server other than the agent's: Linux, systemd, supported arch, its manifest addresses assigned
 // on the box, and binary source availability.
 func nodeCheckStep(ctx context.Context, s *Session) (string, string, error) {
 	f, err := s.facts(ctx)
@@ -103,14 +102,14 @@ func nodeCheckStep(ctx context.Context, s *Session) (string, string, error) {
 	if ip == nil {
 		return "", "", errors.New("this server has no address in the manifest")
 	}
-	assigned := false
-	for _, a := range f.Addrs {
-		if parsed := net.ParseIP(a); parsed != nil && parsed.Equal(ip) {
-			assigned = true
+	if !addressAssigned(f, ip) {
+		if s.Opts.SwarmIP != nil {
+			return "", "", fmt.Errorf("%s is not assigned to this server: the manifest's kedgr_address for it must be one of its addresses", ip)
 		}
-	}
-	if !assigned {
 		return "", "", fmt.Errorf("%s is not assigned to this server: the manifest's address for it must be one of its addresses", ip)
+	}
+	if s.Opts.SwarmIP != nil && !addressAssigned(f, s.Opts.SwarmIP) {
+		return "", "", fmt.Errorf("%s is not assigned to this server: the manifest's address for it must be one of its addresses", s.Opts.SwarmIP)
 	}
 	s.binary, s.binaryErr = s.prepareBinary(ctx, f, arch)
 	if s.binaryErr != nil && !s.DryRun {
@@ -122,5 +121,9 @@ func nodeCheckStep(ctx context.Context, s *Session) (string, string, error) {
 	if err := checkNodeServersAccess(ctx, s); err != nil {
 		return "", "", err
 	}
-	return StatusOK, fmt.Sprintf("linux %s, systemd, %s assigned", arch, ip), nil
+	assigned := ip.String()
+	if s.Opts.SwarmIP != nil {
+		assigned += " and " + s.Opts.SwarmIP.String()
+	}
+	return StatusOK, fmt.Sprintf("linux %s, systemd, %s assigned", arch, assigned), nil
 }

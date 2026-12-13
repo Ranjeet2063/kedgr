@@ -386,7 +386,7 @@ func confirmNodeUp(ctx context.Context, s *Session, token string) (bool, error) 
 }
 
 func nodeStep(ctx context.Context, s *Session) (string, string, error) {
-	addr, err := netip.ParseAddr(s.nodeAdvertiseAddr())
+	addr, err := netip.ParseAddr(s.nodeAPIAddr())
 	if err != nil {
 		return "", "", errors.New("this server has no valid address in the manifest")
 	}
