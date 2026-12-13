@@ -453,7 +453,7 @@ func (c *Controller) planAdoption(ctx context.Context, req Request) (plan Plan, 
 			}
 			return Plan{}, nil, &preflightFailure{check: check, category: category, err: errors.New("adoption service is not healthy")}
 		}
-		bindings = append(bindings, state.Binding{App: req.App, Role: role, Name: r.Service, ServiceID: live.ID})
+		bindings = append(bindings, state.Binding{App: req.App, Role: role, Name: r.Service, ServiceID: live.ID, Unit: 1})
 	}
 	check = "adoption selector"
 	if req.Version != "" {
