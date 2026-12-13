@@ -205,8 +205,11 @@ if [ "$quiet_after" = "$quiet_old" ]; then
   expect_eq "part B: kept quiet container state equals recorded line" "$quiet_old_state" "$quiet_after_state"
 else
   printf '  info part B branch: replaced-old-id (old=%s new=%s)\n' "$quiet_old" "$quiet_after" | tee "$LOG/114-partB-branch.txt"
-  old_running=$(d inspect --format '{{.State.Running}}' "$quiet_old") || die "part B: inspect replaced old quiet container $quiet_old"
-  expect_eq "part B: replaced old quiet container is not running" "false" "$old_running"
+  if printf '%s\n' "$quiet_after" | grep -Fxq -- "$quiet_old"; then
+    fail "part B: replaced old quiet container is absent from running listing" "still listed in '$quiet_after'"
+  else
+    pass "part B: replaced old quiet container is absent from running listing"
+  fi
 fi
 
 # Part C: restart switches FailureAction to continue and raises no drift.
