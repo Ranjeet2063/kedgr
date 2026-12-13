@@ -309,3 +309,29 @@ func TestAppsReportsASwarmReplicasStart(t *testing.T) {
 		t.Errorf("pending task T2 StartedAt = %v, want nil", *r.StartedAt)
 	}
 }
+
+func TestNodesDecodeTheEngineVersion(t *testing.T) {
+	e := fakeEngine(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != "/v1.44/nodes" {
+			t.Errorf("unexpected Docker request %s", r.URL.Path)
+			return response(404, `{}`), nil
+		}
+		return response(200, `[
+{"ID":"n1","Description":{"Hostname":"box","Engine":{"EngineVersion":"29.7.2"}},"Spec":{"Role":"manager","Availability":"active"},"Status":{"State":"ready","Addr":"10.0.0.1"},"ManagerStatus":{"Reachability":"reachable"}},
+{"ID":"n2","Description":{"Hostname":"w2"},"Spec":{"Role":"worker","Availability":"active"},"Status":{"State":"ready","Addr":"10.0.0.2"}}
+]`), nil
+	})
+	got, err := e.Nodes(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("got %d nodes, want 2", len(got))
+	}
+	if got[0].EngineVersion != "29.7.2" {
+		t.Errorf("n1 EngineVersion = %q, want 29.7.2", got[0].EngineVersion)
+	}
+	if got[1].EngineVersion != "" {
+		t.Errorf("n2 EngineVersion = %q, want empty", got[1].EngineVersion)
+	}
+}
