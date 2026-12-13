@@ -23,6 +23,7 @@ type networkCheckHost struct {
 	listenCode   int
 	dialCode     int
 	dialCodes    []int
+	dialRun      func(context.Context) (setup.Result, error)
 	stopCode     int
 	dialCalls    int
 	stopCalls    int
@@ -87,9 +88,13 @@ func (h *networkCheckHost) Run(ctx context.Context, script string, stdin io.Read
 			idx := min(h.dialCalls-1, len(h.dialCodes)-1)
 			code = h.dialCodes[idx]
 		}
+		fn := h.dialRun
 		h.mu.Unlock()
 		_, after, _ := strings.Cut(script, " agent overlay-check dial ")
 		h.logEvent("mgr:dial:" + strings.TrimSpace(after))
+		if fn != nil {
+			return fn(ctx)
+		}
 		return setup.Result{Code: code}, nil
 	case strings.Contains(script, " agent overlay-check stop"):
 		h.mu.Lock()
@@ -476,5 +481,60 @@ func TestNetworkStepStopsListenerWhenListenFails(t *testing.T) {
 	}
 	if box.stopCalls != 1 {
 		t.Fatalf("stopCalls = %d, want 1 after failed listen", box.stopCalls)
+	}
+}
+
+func TestNetworkStepBoundsStalledDialToTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fn   func(context.Context) (setup.Result, error)
+	}{
+		{
+			name: "stalled dial cancelled at 30s",
+			fn: func(ctx context.Context) (setup.Result, error) {
+				<-ctx.Done()
+				return setup.Result{}, ctx.Err()
+			},
+		},
+		{
+			name: "late success after deadline is rejected",
+			fn: func(ctx context.Context) (setup.Result, error) {
+				<-ctx.Done()
+				return setup.Result{Code: 0}, nil
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("KEDGR_SHOP_P5_TOKEN", testNodeAdminTok)
+			synctest.Test(t, func(t *testing.T) {
+				dir, mgr, box, _, _ := newNetworkCheckCluster(t, false)
+				mgr.dialRun = tc.fn
+				// Parent timeout > 30s ensures an unbounded dial fails cleanly instead of hanging.
+				parentCtx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+				defer cancel()
+
+				start := time.Now()
+				code, out, errout := runSetupCtx(parentCtx, "-e", "p5", "--server", "api1", "--manifest-dir", dir, "--json")
+				elapsed := time.Since(start)
+				if code != 1 || errout != "" {
+					t.Fatalf("exit %d, stderr %q\nstdout:\n%s", code, errout, out)
+				}
+				if elapsed != 30*time.Second {
+					t.Fatalf("elapsed = %v, want 30s", elapsed)
+				}
+				var report setupReport
+				if err := json.Unmarshal([]byte(out), &report); err != nil {
+					t.Fatalf("decode report: %v\n%s", err, out)
+				}
+				last := report.Steps[len(report.Steps)-1]
+				want := "no traffic crosses p5net between this server and pg: allow ESP (IP protocol 50) and 4789/udp between the servers; the server joined the Swarm but has no labels yet, so only roles without a server or labels can be placed on it"
+				if last.Step != "network" || last.Status != setup.StatusFailed || last.Detail != want {
+					t.Fatalf("last step = %+v\nwant failed network %q", last, want)
+				}
+				if box.stopCalls != 1 {
+					t.Fatalf("stopCalls = %d, want 1", box.stopCalls)
+				}
+			})
+		})
 	}
 }

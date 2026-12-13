@@ -64,13 +64,24 @@ func nodeNetworkStep(ctx context.Context, s *Session) (status, detail string, er
 	}
 
 	dialScript := shellQuote(binPath) + " agent overlay-check dial " + shellQuote(s.Opts.Network) + " " + shellQuote(addr.String())
-	deadline := time.Now().Add(overlayCheckTimeout)
+	dialCtx, cancelDial := context.WithTimeout(ctx, overlayCheckTimeout)
+	defer cancelDial()
+	deadline, _ := dialCtx.Deadline()
 	for {
-		res, dialErr := s.agentR.Run(ctx, dialScript, nil)
-		if dialErr != nil {
+		if dialCtx.Err() != nil {
 			if ctx.Err() != nil {
 				return "", "", ctx.Err()
 			}
+			return "", "", overlayNoTrafficError(s)
+		}
+		res, dialErr := s.agentR.Run(dialCtx, dialScript, nil)
+		if ctx.Err() != nil {
+			return "", "", ctx.Err()
+		}
+		if dialCtx.Err() != nil {
+			return "", "", overlayNoTrafficError(s)
+		}
+		if dialErr != nil {
 			return "", "", preserveTransport(dialErr, fmt.Sprintf("could not run the traffic check on %s", s.Opts.AgentServer))
 		}
 		switch res.Code {
@@ -93,9 +104,12 @@ func nodeNetworkStep(ctx context.Context, s *Session) (status, detail string, er
 		wait := min(overlayCheckInterval, remaining)
 		timer := time.NewTimer(wait)
 		select {
-		case <-ctx.Done():
+		case <-dialCtx.Done():
 			timer.Stop()
-			return "", "", ctx.Err()
+			if ctx.Err() != nil {
+				return "", "", ctx.Err()
+			}
+			return "", "", overlayNoTrafficError(s)
 		case <-timer.C:
 		}
 	}
