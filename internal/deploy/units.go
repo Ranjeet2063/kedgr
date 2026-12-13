@@ -3,7 +3,9 @@ package deploy
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"slices"
+	"strings"
 
 	"kedgr/internal/state"
 )
@@ -57,4 +59,54 @@ func (c *Controller) removeSurplusUnits(ctx context.Context, d *deployRun) error
 		})
 	}
 	return nil
+}
+
+// unitNotes describes the units a deploy adds or removes for roles that already have at least one bound unit, in role
+// order and unit order. A first deploy of a role emits no note.
+func (c *Controller) unitNotes(ctx context.Context, req Request) ([]string, error) {
+	if c.Store == nil || req.Adopt {
+		return nil, nil
+	}
+	app, ok := req.Manifest.Apps[req.App]
+	if !ok || app.Kind != "image" {
+		return nil, nil
+	}
+	bindings, err := c.Store.Bindings(ctx, req.App)
+	if err != nil {
+		return nil, err
+	}
+	byRole := map[string][]state.Binding{}
+	boundUnit := map[unitKey]bool{}
+	for _, b := range bindings {
+		byRole[b.Role] = append(byRole[b.Role], b)
+		boundUnit[unitKey{b.Role, b.Unit}] = true
+	}
+	var notes []string
+	for _, role := range sortedKeys(app.Roles) {
+		roleBindings := byRole[role]
+		if len(roleBindings) == 0 {
+			continue
+		}
+		slices.SortFunc(roleBindings, func(a, b state.Binding) int { return cmp.Compare(a.Unit, b.Unit) })
+		want := req.Manifest.RoleUnits(req.App, role)
+		var adds []string
+		for unit := 1; unit <= want; unit++ {
+			if !boundUnit[unitKey{role, unit}] {
+				adds = append(adds, req.Manifest.UnitServiceName(c.Environment, req.App, role, unit))
+			}
+		}
+		if len(adds) > 0 {
+			notes = append(notes, fmt.Sprintf("role %s: per_server %d adds %s", role, want, strings.Join(adds, ", ")))
+		}
+		var removes []string
+		for _, b := range roleBindings {
+			if b.Unit > want {
+				removes = append(removes, b.Name)
+			}
+		}
+		if len(removes) > 0 {
+			notes = append(notes, fmt.Sprintf("role %s: per_server %d removes %s once the new release is verified", role, want, strings.Join(removes, ", ")))
+		}
+	}
+	return notes, nil
 }

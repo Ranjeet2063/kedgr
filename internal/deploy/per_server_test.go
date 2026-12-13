@@ -5,12 +5,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 
 	"kedgr/internal/api"
+	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
 	"kedgr/internal/state"
 )
@@ -638,5 +644,620 @@ func TestRoutesOfAOneUnitRoleIgnoreHigherUnits(t *testing.T) {
 	})
 	if len(gotHigherOnly) != 1 || gotHigherOnly[0].Service != "http://demo-test-api-web:8080" {
 		t.Fatalf("units 2,3 only = %+v, want http://demo-test-api-web:8080", gotHigherOnly)
+	}
+}
+
+func perServerIngressManifest(t *testing.T, perServer int, appExtra string) manifest.Manifest {
+	t.Helper()
+	raw := `{"project":"demo","network":"overlay",` +
+		`"servers":{"a":{"ssh":"ops@10.0.0.1","address":"10.0.0.1","agent":true},"b":{"ssh":"ops@10.0.0.2","address":"10.0.0.2"}},` +
+		`"ingress":{"cloudflare":{"account_id":"acct","api_token_secret":"CF_TOKEN","image":"cloudflare/cloudflared@sha256:` + strings.Repeat("c", 64) + `"}},` +
+		`"apps":{"api":{"kind":"image","image":"ghcr.io/acme/api"` + appExtra + `,"roles":{"web":{"command":["serve"],"port":8080,"hostnames":["api.example.com"],` +
+		`"placement":{"every_server":true,"per_server":` + string(rune('0'+perServer)) + `,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}}}}}}`
+	m, err := manifest.DecodeJSON([]byte(raw))
+	if err != nil {
+		t.Fatalf("decode perServerIngressManifest: %v", err)
+	}
+	return *m
+}
+
+func TestLoweringPerServerRemovesHighestUnitsAfterTheBarrier(t *testing.T) {
+	ctx := context.Background()
+	nodes := twoTierAPINodes()
+	f := newIngressFixtureWithStore(t, openStore(t))
+	e := &everyServerRoleEngine{loggedEngine: f.docker, nodes: nodes}
+	f.ctrl.Engine = e
+	f.ctrl.Hosts = everyServerHosts{host: e, nodes: nodes}
+
+	// Record every Cloudflare PUT body so we verify no config written during the lowering run names -2 or -3.
+	var cfMu sync.Mutex
+	var putBodies []string
+	rec := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			body, _ := io.ReadAll(r.Body)
+			cfMu.Lock()
+			putBodies = append(putBodies, string(body))
+			cfMu.Unlock()
+			r.Body = io.NopCloser(bytes.NewReader(body))
+		}
+		logRequests(f.calls, f.cf.Handler()).ServeHTTP(w, r)
+	}))
+	t.Cleanup(rec.Close)
+	f.ctrl.CloudflareURL = rec.URL + "/client/v4"
+
+	m3 := perServerIngressManifest(t, 3, "")
+	m1 := perServerIngressManifest(t, 1, "")
+	img1 := "ghcr.io/acme/api@sha256:" + strings.Repeat("1", 64)
+	img2 := "ghcr.io/acme/api@sha256:" + strings.Repeat("2", 64)
+
+	f.applyIngress("apply", m3)
+	if op := f.deploy("dep-1", "api", img1, m3); op.State != "succeeded" {
+		t.Fatalf("deploy 1 state=%s err=%q", op.State, op.Err)
+	}
+	s1Before, err := e.InspectService(ctx, "demo-test-api-web")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f.calls.reset()
+	cfMu.Lock()
+	putBodies = nil
+	cfMu.Unlock()
+	barrierMissingAtDelete := false
+	e.mu.Lock()
+	e.onDelete = func(name string) {
+		active, err := f.store.Active(ctx)
+		if err != nil {
+			barrierMissingAtDelete = true
+			return
+		}
+		intents, err := f.store.Intents(ctx, active.ID)
+		if err != nil {
+			barrierMissingAtDelete = true
+			return
+		}
+		found := false
+		for _, i := range intents {
+			if i.Kind == "barrier" {
+				found = true
+			}
+		}
+		if !found {
+			barrierMissingAtDelete = true
+		}
+	}
+	e.mu.Unlock()
+
+	op := f.deploy("dep-lower", "api", img2, m1)
+	if op.State != "succeeded" {
+		t.Fatalf("lower deploy state=%s err=%q", op.State, op.Err)
+	}
+	if barrierMissingAtDelete {
+		t.Fatal("DeleteService was called before the barrier intent was recorded")
+	}
+
+	var deletes []string
+	for _, c := range f.calls.all() {
+		if strings.HasPrefix(c, "service delete ") {
+			deletes = append(deletes, c)
+		}
+	}
+	wantDeletes := []string{"service delete demo-test-api-web-3", "service delete demo-test-api-web-2"}
+	if !slices.Equal(deletes, wantDeletes) {
+		t.Fatalf("deletes = %v, want %v", deletes, wantDeletes)
+	}
+
+	s1After, err := e.InspectService(ctx, "demo-test-api-web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s1After.ID != s1Before.ID {
+		t.Fatalf("unit 1 ID changed: %s -> %s", s1Before.ID, s1After.ID)
+	}
+	for _, gone := range []string{"demo-test-api-web-2", "demo-test-api-web-3"} {
+		if _, err := e.InspectService(ctx, gone); err == nil {
+			t.Errorf("surplus service %s still exists", gone)
+		}
+	}
+	gotBindings, err := f.store.Bindings(ctx, "api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantBindings := []state.Binding{{App: "api", Role: "web", Name: "demo-test-api-web", ServiceID: s1Before.ID, Unit: 1}}
+	if !slices.Equal(gotBindings, wantBindings) {
+		t.Fatalf("bindings = %+v, want %+v", gotBindings, wantBindings)
+	}
+
+	// Claim 14: Store.Claims no longer holds the removed unit names.
+	claims, err := f.store.Claims(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cl := range claims {
+		if cl.Kind == state.ClaimService && (cl.Name == "demo-test-api-web-2" || cl.Name == "demo-test-api-web-3") {
+			t.Errorf("claim still held for removed surplus unit: %+v", cl)
+		}
+	}
+
+	// Published tunnel rule points to unit 1, and no config written during the run names -2 or -3.
+	if got := describeRules(f.tunnelConfig(f.tunnel().ID)); !reflect.DeepEqual(got, []string{"api.example.com||http://demo-test-api-web:8080", "||http_status:404"}) {
+		t.Fatalf("tunnel rules = %v, want api.example.com||http://demo-test-api-web:8080", got)
+	}
+	cfMu.Lock()
+	bodies := slices.Clone(putBodies)
+	cfMu.Unlock()
+	if len(bodies) == 0 {
+		t.Fatal("expected at least one Cloudflare config PUT during lowering run")
+	}
+	for i, body := range bodies {
+		if strings.Contains(body, "demo-test-api-web-2") || strings.Contains(body, "demo-test-api-web-3") {
+			t.Errorf("Cloudflare config PUT %d names a surplus unit: %s", i, body)
+		}
+	}
+}
+
+func TestLoweringPerServerFailureBeforeTheBarrierKeepsEveryUnit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		f, e := newEveryServerFixture(t, twoTierAPINodes())
+		m3 := everyServerManifest(t, `,"deploy":{"deploy_timeout":"10s"}`, `,"placement":{"every_server":true,"per_server":3,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
+		m1 := everyServerManifest(t, `,"deploy":{"deploy_timeout":"10s"}`, `,"placement":{"every_server":true,"per_server":1,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
+		img1 := "ghcr.io/acme/api@sha256:" + strings.Repeat("1", 64)
+		img2 := "ghcr.io/acme/api@sha256:" + strings.Repeat("2", 64)
+
+		if op := f.deploy("dep-1", "api", img1, m3); op.State != "succeeded" {
+			t.Fatalf("deploy 1 state=%s err=%q", op.State, op.Err)
+		}
+		names := []string{"demo-test-api-web", "demo-test-api-web-2", "demo-test-api-web-3"}
+		before := make([]engine.ServiceSnapshot, len(names))
+		for i, name := range names {
+			snap, err := e.InspectService(ctx, name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before[i] = snap
+		}
+		bindingsBefore, err := f.store.Bindings(ctx, "api")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		e.calls.reset()
+		e.mu.Lock()
+		e.unhealthyImage = img2
+		e.mu.Unlock()
+		op := f.deploy("dep-lower-fail", "api", img2, m1)
+		if op.State != "rolled_back" {
+			t.Fatalf("state=%s err=%q, want rolled_back", op.State, op.Err)
+		}
+		if n := e.calls.count("service delete "); n != 0 {
+			t.Fatalf("got %d delete calls before barrier: %v", n, e.calls.all())
+		}
+		for i, name := range names {
+			after, err := e.InspectService(ctx, name)
+			if err != nil {
+				t.Fatalf("service %s missing: %v", name, err)
+			}
+			if !bytes.Equal(after.Spec, before[i].Spec) {
+				t.Errorf("service %s spec changed:\ngot:  %s\nwant: %s", name, after.Spec, before[i].Spec)
+			}
+		}
+		bindingsAfter, err := f.store.Bindings(ctx, "api")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(bindingsAfter, bindingsBefore) {
+			t.Fatalf("bindings = %+v, want %+v", bindingsAfter, bindingsBefore)
+		}
+	})
+}
+
+func TestLoweringPerServerRemovalFailureKeepsTheRelease(t *testing.T) {
+	ctx := context.Background()
+	f, e := newEveryServerFixture(t, twoTierAPINodes())
+	m3 := everyServerManifest(t, "", `,"placement":{"every_server":true,"per_server":3,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
+	m1 := everyServerManifest(t, "", `,"placement":{"every_server":true,"per_server":1,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
+	img1 := "ghcr.io/acme/api@sha256:" + strings.Repeat("1", 64)
+	img2 := "ghcr.io/acme/api@sha256:" + strings.Repeat("2", 64)
+
+	if op := f.deploy("dep-1", "api", img1, m3); op.State != "succeeded" {
+		t.Fatalf("deploy 1 state=%s err=%q", op.State, op.Err)
+	}
+	s1, _ := e.InspectService(ctx, "demo-test-api-web")
+	s2, _ := e.InspectService(ctx, "demo-test-api-web-2")
+
+	e.mu.Lock()
+	e.failDelete = map[string]error{"demo-test-api-web-2": errors.New("docker delete failed")}
+	e.mu.Unlock()
+
+	op := f.deploy("dep-lower-rmfail", "api", img2, m1)
+	if op.State != "failed" || op.Err != string(errUnitRemove) {
+		t.Fatalf("state=%s err=%q, want failed with %q", op.State, op.Err, errUnitRemove)
+	}
+	if !PublicMessage(string(errUnitRemove)) {
+		t.Fatalf("PublicMessage(errUnitRemove) = false, want true")
+	}
+
+	rel, err := f.store.Applied(ctx, "api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rel.Digest != img2 {
+		t.Fatalf("applied digest = %s, want %s", rel.Digest, img2)
+	}
+	var appliedM manifest.Manifest
+	if err := json.Unmarshal(rel.Manifest, &appliedM); err != nil {
+		t.Fatal(err)
+	}
+	if got := appliedM.RoleUnits("api", "web"); got != 1 {
+		t.Fatalf("applied manifest RoleUnits = %d, want 1", got)
+	}
+	wantBindings := []state.Binding{
+		{App: "api", Role: "web", Name: "demo-test-api-web", ServiceID: s1.ID, Unit: 1},
+		{App: "api", Role: "web", Name: "demo-test-api-web-2", ServiceID: s2.ID, Unit: 2},
+	}
+	if !slices.Equal(rel.Bindings, wantBindings) {
+		t.Fatalf("applied bindings = %+v, want %+v", rel.Bindings, wantBindings)
+	}
+	if _, err := e.InspectService(ctx, "demo-test-api-web-3"); err == nil {
+		t.Error("unit 3 should have been deleted before unit 2 failed")
+	}
+	if _, err := e.InspectService(ctx, "demo-test-api-web-2"); err != nil {
+		t.Errorf("unit 2 should still exist: %v", err)
+	}
+}
+
+func TestLoweringPerServerConvergesAfterAnInterruptedRemoval(t *testing.T) {
+	ctx := context.Background()
+	f, e := newEveryServerFixture(t, twoTierAPINodes())
+	m3 := everyServerManifest(t, "", `,"placement":{"every_server":true,"per_server":3,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
+	m1 := everyServerManifest(t, "", `,"placement":{"every_server":true,"per_server":1,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
+	img1 := "ghcr.io/acme/api@sha256:" + strings.Repeat("1", 64)
+	img2 := "ghcr.io/acme/api@sha256:" + strings.Repeat("2", 64)
+
+	// Start with three live services and bindings.
+	if op := f.deploy("dep-1", "api", img1, m3); op.State != "succeeded" {
+		t.Fatalf("deploy 1 state=%s err=%q", op.State, op.Err)
+	}
+	s1, _ := e.InspectService(ctx, "demo-test-api-web")
+	s2, _ := e.InspectService(ctx, "demo-test-api-web-2")
+	s3, _ := e.InspectService(ctx, "demo-test-api-web-3")
+
+	// Simulate an interrupted lowering release: applied manifest says per_server 1, bindings still hold units 1-3,
+	// claims are held for -2 and -3, and -3 is already gone from Docker (by name and ID).
+	rawM1, err := json.Marshal(m1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedOp, _, err := f.store.Admit(ctx, state.Admission{RequestID: "interrupted-lower", ActorID: "admin", Kind: "deploy", App: "api", PublicRequest: []byte(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.Finish(ctx, seedOp.ID, state.Outcome{
+		State: "succeeded",
+		Release: &state.Release{
+			App:      "api",
+			Digest:   img1,
+			Manifest: rawM1,
+			Bindings: []state.Binding{
+				{App: "api", Role: "web", Name: "demo-test-api-web", ServiceID: s1.ID, Unit: 1},
+				{App: "api", Role: "web", Name: "demo-test-api-web-2", ServiceID: s2.ID, Unit: 2},
+				{App: "api", Role: "web", Name: "demo-test-api-web-3", ServiceID: s3.ID, Unit: 3},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.AddClaims(ctx, []state.Claim{
+		{Kind: state.ClaimService, Name: "demo-test-api-web-2"},
+		{Kind: state.ClaimService, Name: "demo-test-api-web-3"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.loggedEngine.DeleteService(ctx, s3.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	e.calls.reset()
+	op := f.deploy("dep-converge", "api", img2, m1)
+	if op.State != "succeeded" {
+		t.Fatalf("converge deploy state=%s err=%q", op.State, op.Err)
+	}
+	var deletes []string
+	for _, c := range e.calls.all() {
+		if strings.HasPrefix(c, "service delete ") {
+			deletes = append(deletes, c)
+		}
+	}
+	if want := []string{"service delete demo-test-api-web-2"}; !slices.Equal(deletes, want) {
+		t.Fatalf("deletes = %v, want exactly %v", deletes, want)
+	}
+	if n := e.calls.count("service create "); n != 0 {
+		t.Fatalf("unexpected service creates: %v", e.calls.all())
+	}
+	gotBindings, err := f.store.Bindings(ctx, "api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantBindings := []state.Binding{{App: "api", Role: "web", Name: "demo-test-api-web", ServiceID: s1.ID, Unit: 1}}
+	if !slices.Equal(gotBindings, wantBindings) {
+		t.Fatalf("bindings = %+v, want %+v", gotBindings, wantBindings)
+	}
+	// Claim 14: neither -2 nor -3 remains in Store.Claims.
+	claims, err := f.store.Claims(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cl := range claims {
+		if cl.Kind == state.ClaimService && (cl.Name == "demo-test-api-web-2" || cl.Name == "demo-test-api-web-3") {
+			t.Errorf("stale claim still held: %+v", cl)
+		}
+	}
+}
+
+func TestUncertainPostCommandKeepsSurplusUnits(t *testing.T) {
+	ctx := context.Background()
+	f, e := newEveryServerFixture(t, twoTierAPINodes())
+	m3 := everyServerManifest(t, "", `,"placement":{"every_server":true,"per_server":3,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
+	m1 := everyServerManifest(t, `,"hooks":{"post_deploy":[{"run":["notify"]}]}`, `,"placement":{"every_server":true,"per_server":1,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
+	img1 := "ghcr.io/acme/api@sha256:" + strings.Repeat("1", 64)
+	img2 := "ghcr.io/acme/api@sha256:" + strings.Repeat("2", 64)
+
+	if op := f.deploy("dep-1", "api", img1, m3); op.State != "succeeded" {
+		t.Fatalf("deploy 1 state=%s err=%q", op.State, op.Err)
+	}
+
+	e.calls.reset()
+	e.mu.Lock()
+	e.createContainerErr = errors.New("docker lost")
+	e.mu.Unlock()
+	op := f.deploy("dep-uncertain-post", "api", img2, m1)
+	if op.State != "recovery_required" {
+		t.Fatalf("state=%s err=%q, want recovery_required", op.State, op.Err)
+	}
+	if n := e.calls.count("service delete "); n != 0 {
+		t.Fatalf("surplus units deleted despite uncertain post command: %v", e.calls.all())
+	}
+	for _, name := range []string{"demo-test-api-web", "demo-test-api-web-2", "demo-test-api-web-3"} {
+		if _, err := e.InspectService(ctx, name); err != nil {
+			t.Errorf("service %s missing: %v", name, err)
+		}
+	}
+	intents, err := f.store.Intents(ctx, op.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var candidate state.Outcome
+	foundBarrier := false
+	for _, i := range intents {
+		if i.Kind == "barrier" {
+			foundBarrier = true
+			if err := json.Unmarshal(i.Desired, &candidate); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if !foundBarrier || candidate.Release == nil || len(candidate.Release.Bindings) != 3 {
+		t.Fatalf("barrier candidate = %+v (found=%v), want 3 bindings", candidate, foundBarrier)
+	}
+}
+
+func TestFailedPostCommandStillRemovesSurplusUnits(t *testing.T) {
+	t.Run("successful removal after failed post command", func(t *testing.T) {
+		ctx := context.Background()
+		f, e := newEveryServerFixture(t, twoTierAPINodes())
+		m3 := everyServerManifest(t, "", `,"placement":{"every_server":true,"per_server":3,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
+		m1 := everyServerManifest(t, `,"hooks":{"post_deploy":[{"run":["notify"]}]}`, `,"placement":{"every_server":true,"per_server":1,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
+		img1 := "ghcr.io/acme/api@sha256:" + strings.Repeat("1", 64)
+		img2 := "ghcr.io/acme/api@sha256:" + strings.Repeat("2", 64)
+
+		if op := f.deploy("dep-1", "api", img1, m3); op.State != "succeeded" {
+			t.Fatalf("deploy 1 state=%s err=%q", op.State, op.Err)
+		}
+		s1, _ := e.InspectService(ctx, "demo-test-api-web")
+
+		e.calls.reset()
+		e.exit = 1
+		op := f.deploy("dep-failed-post", "api", img2, m1)
+		if op.State != "failed" || op.Err != "post-deploy command failed" {
+			t.Fatalf("state=%s err=%q, want failed with post-deploy command failed", op.State, op.Err)
+		}
+		oneOffIdx := e.calls.index("one-off kedgr-")
+		delIdx := e.calls.index("service delete ")
+		if oneOffIdx < 0 || delIdx < 0 || oneOffIdx > delIdx {
+			t.Fatalf("calls = %v, want one-off before service delete", e.calls.all())
+		}
+		rel, err := f.store.Applied(ctx, "api")
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantBindings := []state.Binding{{App: "api", Role: "web", Name: "demo-test-api-web", ServiceID: s1.ID, Unit: 1}}
+		if !slices.Equal(rel.Bindings, wantBindings) {
+			t.Fatalf("applied bindings = %+v, want %+v", rel.Bindings, wantBindings)
+		}
+	})
+
+	// Amendment A2: when both the post-deploy command and a surplus deletion fail, the post-command failure text stays
+	// public and the undeleted unit stays in the release's bindings.
+	t.Run("failed post command and failed surplus deletion keeps post text and undeleted binding", func(t *testing.T) {
+		ctx := context.Background()
+		f, e := newEveryServerFixture(t, twoTierAPINodes())
+		m3 := everyServerManifest(t, "", `,"placement":{"every_server":true,"per_server":3,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
+		m1 := everyServerManifest(t, `,"hooks":{"post_deploy":[{"run":["notify"]}]}`, `,"placement":{"every_server":true,"per_server":1,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
+		img1 := "ghcr.io/acme/api@sha256:" + strings.Repeat("1", 64)
+		img2 := "ghcr.io/acme/api@sha256:" + strings.Repeat("2", 64)
+
+		if op := f.deploy("dep-1", "api", img1, m3); op.State != "succeeded" {
+			t.Fatalf("deploy 1 state=%s err=%q", op.State, op.Err)
+		}
+		s1, _ := e.InspectService(ctx, "demo-test-api-web")
+		s2, _ := e.InspectService(ctx, "demo-test-api-web-2")
+
+		e.calls.reset()
+		e.exit = 1
+		e.mu.Lock()
+		e.failDelete = map[string]error{"demo-test-api-web-2": errors.New("docker delete failed")}
+		e.mu.Unlock()
+		op := f.deploy("dep-failed-both", "api", img2, m1)
+		if op.State != "failed" || op.Err != "post-deploy command failed" {
+			t.Fatalf("state=%s err=%q, want failed with post-deploy command failed", op.State, op.Err)
+		}
+		rel, err := f.store.Applied(ctx, "api")
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantBindings := []state.Binding{
+			{App: "api", Role: "web", Name: "demo-test-api-web", ServiceID: s1.ID, Unit: 1},
+			{App: "api", Role: "web", Name: "demo-test-api-web-2", ServiceID: s2.ID, Unit: 2},
+		}
+		if !slices.Equal(rel.Bindings, wantBindings) {
+			t.Fatalf("applied bindings = %+v, want %+v", rel.Bindings, wantBindings)
+		}
+	})
+}
+
+func TestPerServerPlanNotes(t *testing.T) {
+	ctx := context.Background()
+	admin := Actor{ID: "admin", Admin: true}
+	f, _ := newEveryServerFixture(t, twoTierAPINodes())
+	m1 := everyServerManifest(t, "", `,"placement":{"every_server":true,"per_server":1,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
+	m10 := everyServerManifest(t, "", `,"placement":{"every_server":true,"per_server":10,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
+	img := "ghcr.io/acme/api@sha256:" + strings.Repeat("1", 64)
+
+	// First deploy has no per_server notes.
+	firstPlan, err := f.ctrl.Plan(ctx, admin, Request{DeployRequest: api.DeployRequest{Kind: "deploy", App: "api", Version: img, Manifest: m10, DryRun: true}})
+	if err != nil {
+		t.Fatalf("first Plan: %v", err)
+	}
+	for _, note := range firstPlan.Notes {
+		if strings.Contains(note, "per_server") {
+			t.Fatalf("first deploy should have no per_server notes, got %v", firstPlan.Notes)
+		}
+	}
+
+	// Deploy 1 unit, then plan raising 1 -> 10 (unit order: -2 before -10).
+	if op := f.deploy("dep-1", "api", img, m1); op.State != "succeeded" {
+		t.Fatalf("deploy 1 state=%s err=%q", op.State, op.Err)
+	}
+	raisePlan, err := f.ctrl.Plan(ctx, admin, Request{DeployRequest: api.DeployRequest{Kind: "deploy", App: "api", Version: img, Manifest: m10, DryRun: true}})
+	if err != nil {
+		t.Fatalf("raise Plan: %v", err)
+	}
+	wantAdd := "role web: per_server 10 adds demo-test-api-web-2, demo-test-api-web-3, demo-test-api-web-4, demo-test-api-web-5, demo-test-api-web-6, demo-test-api-web-7, demo-test-api-web-8, demo-test-api-web-9, demo-test-api-web-10"
+	if !slices.Contains(raisePlan.Notes, wantAdd) {
+		t.Fatalf("raise notes = %v, want %q", raisePlan.Notes, wantAdd)
+	}
+
+	// Deploy 10 units, then plan lowering 10 -> 1 (unit order: -2 before -10).
+	if op := f.deploy("dep-10", "api", img, m10); op.State != "succeeded" {
+		t.Fatalf("deploy 10 state=%s err=%q", op.State, op.Err)
+	}
+	lowerPlan, err := f.ctrl.Plan(ctx, admin, Request{DeployRequest: api.DeployRequest{Kind: "deploy", App: "api", Version: img, Manifest: m1, DryRun: true}})
+	if err != nil {
+		t.Fatalf("lower Plan: %v", err)
+	}
+	wantRemove := "role web: per_server 1 removes demo-test-api-web-2, demo-test-api-web-3, demo-test-api-web-4, demo-test-api-web-5, demo-test-api-web-6, demo-test-api-web-7, demo-test-api-web-8, demo-test-api-web-9, demo-test-api-web-10 once the new release is verified"
+	if !slices.Contains(lowerPlan.Notes, wantRemove) {
+		t.Fatalf("lower notes = %v, want %q", lowerPlan.Notes, wantRemove)
+	}
+}
+
+func TestPerServerPlanIgnoresNodeCount(t *testing.T) {
+	ctx := context.Background()
+	admin := Actor{ID: "admin", Admin: true}
+	twoNodes := twoTierAPINodes()
+	threeNodes := append(slices.Clone(twoNodes), engine.Node{
+		ID: "n3", State: "ready", Availability: "active",
+		Labels: map[string]string{"kedgr.server": "c", "tier": "api", "zone": "eu"},
+	})
+	f, e := newEveryServerFixture(t, twoNodes)
+	m2 := everyServerManifest(t, "", `,"placement":{"every_server":true,"per_server":2,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
+	m3 := everyServerManifest(t, "", `,"placement":{"every_server":true,"per_server":3,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
+	img := "ghcr.io/acme/api@sha256:" + strings.Repeat("1", 64)
+
+	if op := f.deploy("dep-1", "api", img, m2); op.State != "succeeded" {
+		t.Fatalf("deploy 1 state=%s err=%q", op.State, op.Err)
+	}
+	planBytes := func() []byte {
+		t.Helper()
+		p, err := f.ctrl.Plan(ctx, admin, Request{DeployRequest: api.DeployRequest{Kind: "deploy", App: "api", Version: img, Manifest: m3, DryRun: true}})
+		if err != nil {
+			t.Fatalf("Plan: %v", err)
+		}
+		b, err := json.Marshal(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	first := planBytes()
+	second := planBytes()
+	if !bytes.Equal(first, second) {
+		t.Fatalf("Plan JSON not deterministic across two calls:\n1: %s\n2: %s", first, second)
+	}
+	e.mu.Lock()
+	e.nodes = threeNodes
+	e.mu.Unlock()
+	f.ctrl.Hosts = everyServerHosts{host: e, nodes: threeNodes}
+	withThree := planBytes()
+	if !bytes.Equal(first, withThree) {
+		t.Fatalf("Plan JSON changed with node count:\n2 nodes: %s\n3 nodes: %s", first, withThree)
+	}
+}
+
+func TestAdoptionRefusesPerServer(t *testing.T) {
+	ctx := context.Background()
+	admin := Actor{ID: "admin", Admin: true}
+	img := "ghcr.io/acme/api@sha256:" + strings.Repeat("1", 64)
+	replicatedSpec := json.RawMessage(`{"Name":"existing-api","Mode":{"Replicated":{"Replicas":1}},"TaskTemplate":{"ContainerSpec":{"Image":"` + img + `","Healthcheck":{"Test":["CMD","true"]}},"Networks":[{"Target":"net"}]}}`)
+	raw := `{"project":"demo","network":"overlay","apps":{"api":{"kind":"image","image":"ghcr.io/acme/api","roles":{"web":{"service":"existing-api","placement":{"every_server":true,"per_server":2},"health":{"test":["CMD","true"]}}}}}}`
+	m, err := manifest.DecodeJSON([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f := newRoleModeFixture(t)
+	f.bound.add("existing-id", replicatedSpec)
+	before := f.snapshot(t, "api")
+
+	if _, err := f.ctrl.Plan(ctx, admin, Request{DeployRequest: api.DeployRequest{Kind: "deploy", App: "api", Adopt: true, Manifest: *m, DryRun: true}}); err == nil || err.Error() != string(errAdoptRoleMode) {
+		t.Fatalf("Plan adopt err = %v, want %q", err, errAdoptRoleMode)
+	}
+	f.assertUnchanged(t, "api", "", before)
+
+	got := f.run(Request{DeployRequest: api.DeployRequest{
+		RequestID: "adopt-per-server",
+		Kind:      "deploy",
+		Adopt:     true,
+		App:       "api",
+		Manifest:  *m,
+	}})
+	if got.State != "failed" || got.Err != string(errAdoptRoleMode) {
+		t.Fatalf("adopt state=%s err=%q, want failed with %q", got.State, got.Err, errAdoptRoleMode)
+	}
+	f.assertUnchanged(t, "api", got.ID, before)
+}
+
+func TestDiffShowsPerServer(t *testing.T) {
+	m1 := everyServerManifest(t, "", `,"placement":{"every_server":true,"per_server":1,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
+	m2 := everyServerManifest(t, "", `,"placement":{"every_server":true,"per_server":2,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
+	m3 := everyServerManifest(t, "", `,"placement":{"every_server":true,"per_server":3,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
+
+	d := ReleaseDiff("api", side(m2, oldDigest, ""), side(m3, oldDigest, ""))
+	wantChange := []string{"web: placement every server tier=api, 2 per server -> every server tier=api, 3 per server"}
+	wantFields := []DiffField{{
+		Path:   []string{"roles", "web", "placement"},
+		Before: diffSide("every server tier=api, 2 per server", true),
+		After:  diffSide("every server tier=api, 3 per server", true),
+	}}
+	if d.Same || !reflect.DeepEqual(changesOf(d), wantChange) || !reflect.DeepEqual(d.Fields, wantFields) {
+		t.Fatalf("diff 2->3 = %+v, want changes %q and fields %+v", d, wantChange, wantFields)
+	}
+
+	d12 := ReleaseDiff("api", side(m1, oldDigest, ""), side(m2, oldDigest, ""))
+	want12 := []string{"web: placement every server tier=api -> every server tier=api, 2 per server"}
+	if d12.Same || !reflect.DeepEqual(changesOf(d12), want12) {
+		t.Fatalf("diff 1->2 = %+v, want changes %q", d12, want12)
 	}
 }

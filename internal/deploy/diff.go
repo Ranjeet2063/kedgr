@@ -243,9 +243,18 @@ func (d *differ) placement(app string, pm, nm manifest.Manifest) {
 	}
 	for _, name := range slices.Sorted(maps.Keys(na.Roles)) {
 		if _, ok := pa.Roles[name]; ok {
-			d.setting(name, "placement", whereText(pm.RoleWhere(app, name)), whereText(nm.RoleWhere(app, name)), "", "roles", name, "placement")
+			d.setting(name, "placement", placementText(pm.RoleWhere(app, name), pm.RoleUnits(app, name)), placementText(nm.RoleWhere(app, name), nm.RoleUnits(app, name)), "", "roles", name, "placement")
 		}
 	}
+}
+
+// placementText is how a diff shows an image role's placement, including its per_server count when above 1.
+func placementText(w manifest.Where, units int) string {
+	text := whereText(w)
+	if units > 1 {
+		return fmt.Sprintf("%s, %d per server", text, units)
+	}
+	return text
 }
 
 // whereText is how a diff shows a placement: anywhere, server NAME, or labels KEY=VALUE in key order.

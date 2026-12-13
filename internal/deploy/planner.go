@@ -149,6 +149,11 @@ func (c *Controller) prepare(ctx context.Context, req Request, image string) (re
 	if err := c.checkRoleModes(ctx, req); err != nil {
 		return Plan{}, err
 	}
+	if notes, err := c.unitNotes(ctx, req); err != nil {
+		return Plan{}, err
+	} else {
+		p.Notes = append(p.Notes, notes...)
+	}
 	check = "deployment image reference"
 	named, err := reference.ParseNormalizedNamed(image)
 	if err != nil {

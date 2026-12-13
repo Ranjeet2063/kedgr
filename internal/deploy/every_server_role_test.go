@@ -25,6 +25,9 @@ type everyServerRoleEngine struct {
 	unhealthyImage     string
 	unhealthyService   string
 	onUpdate           func(name string)
+	onDelete           func(name string)
+	failDelete         map[string]error
+	createContainerErr error
 	desiredStatusReads int
 	startedAt          map[string]time.Time
 	lastUpdateDeadline time.Time
@@ -191,6 +194,37 @@ func (e *everyServerRoleEngine) UpdateService(ctx context.Context, id string, ve
 	e.lastUpdateDeadline, _ = ctx.Deadline()
 	e.mu.Unlock()
 	return nil
+}
+
+func (e *everyServerRoleEngine) DeleteService(ctx context.Context, id string) error {
+	name := id
+	if snap, err := e.loggedEngine.InspectService(ctx, id); err == nil {
+		if n := specName(snap.Spec); n != "" {
+			name = n
+		}
+	}
+	e.mu.Lock()
+	onDelete := e.onDelete
+	failErr := e.failDelete[name]
+	e.mu.Unlock()
+	if onDelete != nil {
+		onDelete(name)
+	}
+	e.calls.add("service delete " + name)
+	if failErr != nil {
+		return failErr
+	}
+	return e.loggedEngine.DeleteService(ctx, id)
+}
+
+func (e *everyServerRoleEngine) CreateContainer(ctx context.Context, name string, spec json.RawMessage) (string, error) {
+	e.mu.Lock()
+	err := e.createContainerErr
+	e.mu.Unlock()
+	if err != nil {
+		return "", err
+	}
+	return e.loggedEngine.CreateContainer(ctx, name, spec)
 }
 
 type everyServerHosts struct {
