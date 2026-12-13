@@ -12,6 +12,11 @@ import (
 	"kedgr/internal/state"
 )
 
+type bindingRoleKey struct {
+	app  string
+	role string
+}
+
 func logicalInventory(apps []api.App, bindings []state.Binding, ids map[string]string, composeProjects map[string]string) []api.App {
 	grouped := map[string]*api.App{}
 	managed := map[string]bool{}
@@ -21,23 +26,30 @@ func logicalInventory(apps []api.App, bindings []state.Binding, ids map[string]s
 			byName[a.Ref.Name] = a
 		}
 	}
+	byRole := map[bindingRoleKey][]state.Binding{}
+	var roleKeys []bindingRoleKey
 	for _, b := range bindings {
-		a := grouped[b.App]
-		if a == nil {
-			a = &api.App{Ref: api.AppRef{Kind: "image", Name: b.App}, Managed: new(bool), AppKey: b.App, Roles: []api.Role{}}
-			*a.Managed = true
-			grouped[b.App] = a
+		key := bindingRoleKey{app: b.App, role: b.Role}
+		if _, ok := byRole[key]; !ok {
+			roleKeys = append(roleKeys, key)
 		}
-		role := api.Role{Name: b.Role, Replicas: []api.Replica{}}
-		if ids[b.Name] == b.ServiceID && b.ServiceID != "" {
-			if source, ok := byName[b.Name]; ok && len(source.Roles) == 1 {
-				role = source.Roles[0]
-				role.Name = b.Role
-				managed[b.Name] = true
+		byRole[key] = append(byRole[key], b)
+	}
+	for _, key := range roleKeys {
+		units := byRole[key]
+		sort.Slice(units, func(i, j int) bool {
+			if units[i].Unit != units[j].Unit {
+				return units[i].Unit < units[j].Unit
 			}
+			return units[i].Name < units[j].Name
+		})
+		a := grouped[key.app]
+		if a == nil {
+			a = &api.App{Ref: api.AppRef{Kind: "image", Name: key.app}, Managed: new(bool), AppKey: key.app, Roles: []api.Role{}}
+			*a.Managed = true
+			grouped[key.app] = a
 		}
-		role.DockerName = b.Name
-		a.Roles = append(a.Roles, role)
+		a.Roles = append(a.Roles, mergeRoleUnits(key.role, units, byName, ids, managed))
 	}
 	out := make([]api.App, 0, len(apps)+len(grouped))
 	for _, a := range apps {
@@ -60,6 +72,56 @@ func logicalInventory(apps []api.App, bindings []state.Binding, ids map[string]s
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Ref.Kind+":"+out[i].Ref.Name < out[j].Ref.Kind+":"+out[j].Ref.Name })
 	return out
+}
+
+func mergeRoleUnits(roleName string, units []state.Binding, byName map[string]api.App, ids map[string]string, managed map[string]bool) api.Role {
+	type unitEntry struct {
+		present bool
+		role    api.Role
+	}
+	entries := make([]unitEntry, len(units))
+	role := api.Role{
+		Name:       roleName,
+		DockerName: units[0].Name,
+		Replicas:   []api.Replica{},
+	}
+	if len(units) > 1 {
+		role.PerServer = len(units)
+	}
+	var maxDesired uint64
+	hasDesired := false
+	seenPresent := false
+	for i, b := range units {
+		if ids[b.Name] == b.ServiceID && b.ServiceID != "" {
+			if source, ok := byName[b.Name]; ok && len(source.Roles) == 1 {
+				u := source.Roles[0]
+				entries[i] = unitEntry{present: true, role: u}
+				managed[b.Name] = true
+				role.Running += u.Running
+				role.Replicas = append(role.Replicas, u.Replicas...)
+				if !seenPresent {
+					role.EveryServer = u.EveryServer
+					seenPresent = true
+				}
+				if u.Desired != nil && (!hasDesired || *u.Desired > maxDesired) {
+					maxDesired = *u.Desired
+					hasDesired = true
+				}
+			}
+		}
+	}
+	if hasDesired {
+		var total uint64
+		for _, e := range entries {
+			if e.present && e.role.Desired != nil {
+				total += *e.role.Desired
+			} else {
+				total += maxDesired
+			}
+		}
+		role.Desired = &total
+	}
+	return role
 }
 func appInventory(ctx context.Context, e *engine.Engine, d *deploy.Controller, opts ...engine.AppsOption) ([]api.App, error) {
 	if e == nil {
