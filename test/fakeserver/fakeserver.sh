@@ -195,19 +195,25 @@ cmd_start() {
 
 cmd_ip() { need_name "${1:-}"; exists "$1" || die "no such server: $1"; ip_of "$1"; }
 
+# An existing mismatch is fatal; only an inspection failure permits an attempted create.
+check_second_network() {
+  local network
+  network=$(d network inspect -f '{{.Driver}} {{index .Labels "berthy.fakeserver"}} {{range .IPAM.Config}}{{.Subnet}}{{end}}' "$NETWORK2" 2>/dev/null) || return 1
+  [[ "$network" == "bridge 1 $SUBNET2" ]] || die "network $NETWORK2 is not our bridge with subnet $SUBNET2"
+}
+
 cmd_second_address() {
-  local name="${1:-}" id first address current network
+  local name="${1:-}" id first address current
   need_name "$name"
+  [[ "$SUBNET2" == */24 ]] || die "FS_SUBNET2 must be a /24 subnet"
   id=$(need_cid "$name") || die "cannot find server $name"
   first=$(ip_of "$name") || die "cannot read $name's first address"
   [[ "$first" == "${SUBNET%.*}."* && "${first##*.}" =~ ^[0-9]+$ ]] ||
     die "$name has no first address in $SUBNET"
   address="${SUBNET2%.*}.${first##*.}"
-  if network=$(d network inspect -f '{{.Driver}} {{index .Labels "berthy.fakeserver"}} {{range .IPAM.Config}}{{.Subnet}}{{end}}' "$NETWORK2" 2>/dev/null); then
-    [[ "$network" == "bridge 1 $SUBNET2" ]] || die "network $NETWORK2 is not our bridge with subnet $SUBNET2"
-  else
+  if ! check_second_network; then
     d network create --driver bridge --subnet "$SUBNET2" --gateway "${SUBNET2%.*}.1" \
-      --label "$LABEL" "$NETWORK2" >/dev/null || die "cannot create network $NETWORK2"
+      --label "$LABEL" "$NETWORK2" >/dev/null || check_second_network || die "cannot create network $NETWORK2"
   fi
   current=$(d container inspect -f "{{with index .NetworkSettings.Networks \"$NETWORK2\"}}{{.IPAddress}}{{end}}" "$id") ||
     die "cannot read $name's second address"

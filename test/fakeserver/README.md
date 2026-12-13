@@ -42,8 +42,9 @@ a restarted server keeps its address. Override with `FS_SUBNET`, `FS_GATEWAY`,
 prints its IP. It keeps the host number of the first address: `172.31.250.N`
 gets `172.31.251.N`. Repeating the command returns the same address. The bridge
 defaults to `$FS_NETWORK-b` (or `berthy-fakeservers-b`) and `172.31.251.0/24`;
-override these with `FS_NETWORK2` and `FS_SUBNET2`. The bridge is shared between
-fixture runs and is left in place on cleanup.
+override these with `FS_NETWORK2` and `FS_SUBNET2`. `FS_SUBNET2` must be a `/24`;
+other prefixes are refused before creating anything. The bridge is shared
+between fixture runs and is left in place on cleanup.
 
 Everything created is labelled `berthy.fakeserver=1`. `/var/lib/docker` and
 `/var/lib/containerd` of each server are the named volumes `NAME-docker` and
