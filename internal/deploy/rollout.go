@@ -502,9 +502,9 @@ type startBudget struct {
 	uptime time.Duration
 }
 
-// An uptime rollout also spends an attempt when a candidate exits cleanly. Swarm can already want that task shut down.
-func startFailed(t engine.ServiceTask, budget startBudget) bool {
-	return t.State == "failed" || t.State == "rejected" || budget.uptime > 0 && t.State == "complete"
+// startFailed reports a candidate task that ended on its own: Swarm's own stops end "shutdown".
+func startFailed(t engine.ServiceTask) bool {
+	return t.State == "failed" || t.State == "rejected" || t.State == "complete"
 }
 
 func waitHealthy(ctx context.Context, e healthReader, id, generation string, replicas int, budget startBudget, timing rolloutTiming) (time.Time, error) {
@@ -549,7 +549,7 @@ func waitHealthyTarget(ctx context.Context, e healthReader, match taskMatch, tar
 		if err == nil {
 			newFailure := false
 			for _, t := range tasks {
-				if t.ID != "" && startFailed(t, budget) && !failed[t.ID] && match.matches(t) {
+				if t.ID != "" && startFailed(t) && !failed[t.ID] && match.matches(t) {
 					failed[t.ID] = true
 					newFailure = true
 				}

@@ -815,6 +815,26 @@ func TestWaitHealthyGivesUpAtTheStartAttemptLimit(t *testing.T) {
 	}
 }
 
+func TestRolloutIgnoresTasksSwarmStopped(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		foreign := failedTask("foreign", "complete", "op")
+		foreign.ServiceID = "other"
+		tasks := []engine.ServiceTask{
+			runningTask("healthy", "op"),
+			failedTask("stopped", "shutdown", "op"),
+			failedTask("lost", "orphaned", "op"),
+			failedTask("removed", "remove", "op"),
+			failedTask("prior", "complete", "prior"),
+			foreign,
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if _, err := waitHealthy(ctx, healthFake{tasks: tasks, status: "healthy"}, "s", "op", 1, startBudget{limit: 1}, rolloutTiming{hold: rolloutMonitor}); err != nil {
+			t.Fatalf("rollout counted non-candidate or Swarm-stopped tasks: %v", err)
+		}
+	})
+}
+
 func TestWaitHealthyIgnoresFailuresOfOtherGenerationsAndBelowTheLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		e := healthFake{tasks: []engine.ServiceTask{failedTask("o1", "failed", "other"), failedTask("o2", "failed", "other"), failedTask("o3", "failed", "other"), failedTask("o4", "failed", "other"), failedTask("t1", "failed", "op"), failedTask("t2", "failed", "op")}, status: "starting"}
