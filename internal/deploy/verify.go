@@ -49,36 +49,45 @@ func (c *Controller) verifyDeploy(ctx context.Context, opID, network string, app
 	if !app.Deploy.Verifies() {
 		return
 	}
+	failed := map[string]bool{}
 	for _, w := range work {
 		role := w.intent.Role
 		port := app.Roles[role].Port
 		// A role scaled to zero has no task to answer.
-		if c.Reacher != nil && port > 0 && w.replicas > 0 {
-			c.verifyNetwork(ctx, opID, network, role, w.intent.Name, port)
+		if c.Reacher != nil && port > 0 && w.replicas > 0 && !failed[role] {
+			if !c.verifyNetwork(ctx, opID, network, role, w.intent.Name, port, w.last) {
+				failed[role] = true
+			}
 		}
 	}
 	if !published {
 		return
 	}
+	seenOutside := map[string]bool{}
 	for _, w := range work {
 		role := w.intent.Role
-		if w.replicas > 0 {
+		if w.replicas > 0 && !seenOutside[role] {
+			seenOutside[role] = true
 			c.verifyOutside(ctx, opID, role, app.Roles[role].Hostnames)
 		}
 	}
 }
 
 // verifyNetwork records whether the Swarm service of a role answers on its port from the shared network.
-func (c *Controller) verifyNetwork(ctx context.Context, opID, network, role, service string, port int) {
+func (c *Controller) verifyNetwork(ctx context.Context, opID, network, role, service string, port int, emitOK bool) bool {
 	err := c.Reacher.Reach(ctx, network, service, port)
 	switch {
 	case err == nil:
-		c.verifyEvent(ctx, opID, role, "network", "ok", fmt.Sprintf("role %s: port %d answers on the network", role, port))
+		if emitOK {
+			c.verifyEvent(ctx, opID, role, "network", "ok", fmt.Sprintf("role %s: port %d answers on the network", role, port))
+		}
+		return true
 	case errors.Is(err, ErrReachUnavailable):
 		c.verifyEvent(ctx, opID, role, "network", "unknown", fmt.Sprintf("role %s: port %d could not be checked on the network (%s)", role, port, detailOf(err)))
 	default:
 		c.verifyEvent(ctx, opID, role, "network", "warn", fmt.Sprintf("role %s: healthy, but port %d does not answer on the network; is the app listening on 127.0.0.1?", role, port))
 	}
+	return false
 }
 
 // detailOf is the reason inside an unavailable check's error: the text after "check unavailable: ", cut to a line.

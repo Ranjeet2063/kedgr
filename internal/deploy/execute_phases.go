@@ -373,7 +373,14 @@ func (c *Controller) rollDeployRoles(ctx context.Context, d *deployRun) bool {
 	attempts := app.Deploy.StartAttemptLimit()
 	hold := c.monitorHold()
 	for n, w := range d.work {
-		timing := rolloutTiming{window: d.budget, cutoff: time.Now().Add(d.budget), hold: hold, drain: d.drain}
+		timing := rolloutTiming{
+			window:      d.budget,
+			cutoff:      time.Now().Add(d.budget),
+			hold:        hold,
+			drain:       d.drain,
+			skipStarted: !w.first,
+			skipReady:   !w.last,
+		}
 		w.intent.Deadline = timing.cutoff
 		rollCtx, stopRoll := interruptible(ctx)
 		if w.replace {
