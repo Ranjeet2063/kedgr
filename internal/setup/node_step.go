@@ -385,6 +385,37 @@ func confirmNodeUp(ctx context.Context, s *Session, token string) (bool, error) 
 	}
 }
 
+// Diagnose before recovery changes the process or binary being checked. Give recovery its own budget afterwards.
+func nodeFailureMessage(ctx context.Context, s *Session, wantAddr netip.AddrPort) string {
+	const fallback = "kedgr-node did not come up"
+	if ctx.Err() != nil || s.agentR == nil {
+		return fallback
+	}
+	recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), nodeRecoveryTimeout)
+	defer cancel()
+	res, err := s.R.Run(recoveryCtx, "systemctl is-active --quiet "+nodeUnitName, nil)
+	if err != nil || res.Code != 0 {
+		return fallback
+	}
+	reach := shellQuote(binPath) + " agent reach " + shellQuote(wantAddr.String())
+	res, err = s.R.Run(recoveryCtx, reach, nil)
+	if err != nil || res.Code != 0 {
+		return fallback
+	}
+	res, err = s.agentR.Run(recoveryCtx, reach, nil)
+	if err != nil {
+		return fallback
+	}
+	switch res.Code {
+	case 1:
+		return fmt.Sprintf("kedgr-node runs and listens on %s, but %s cannot reach it: allow %d/tcp from %s to %s", wantAddr, s.Opts.AgentServer, wantAddr.Port(), s.Opts.AgentServer, wantAddr.Addr())
+	case 0:
+		return fmt.Sprintf("kedgr-node runs and %s reaches %s, but the agent does not list this server as current", s.Opts.AgentServer, wantAddr)
+	default:
+		return fallback
+	}
+}
+
 func nodeStep(ctx context.Context, s *Session) (string, string, error) {
 	addr, err := netip.ParseAddr(s.nodeAPIAddr())
 	if err != nil {
@@ -439,7 +470,7 @@ func nodeStep(ctx context.Context, s *Session) (string, string, error) {
 		if up {
 			return StatusOK, "kedgr-node is current", nil
 		}
-		return "", "", errors.New("kedgr-node did not come up")
+		return "", "", errors.New(nodeFailureMessage(ctx, s, wantAddr))
 	}
 
 	if s.DryRun {
@@ -525,23 +556,34 @@ func nodeStep(ctx context.Context, s *Session) (string, string, error) {
 		return "", "", err
 	}
 	if !up {
+		message := nodeFailureMessage(ctx, s, wantAddr)
+		diagnosed := message != "kedgr-node did not come up"
 		// 6. Rollback after a binary upgrade, or stop unit on first install (keeping registration).
 		recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), nodeRecoveryTimeout)
 		defer cancel()
 		if binaryChanged && hadPrevBinary {
+			if !diagnosed {
+				message = "the new kedgr node did not come up"
+			}
 			res, err := s.R.Run(recoveryCtx, nodeRollbackScript(), nil)
 			if err != nil || res.Code != 0 {
-				return "", "", errors.New("the new kedgr node did not come up; restoring and restarting the previous one could not be confirmed")
+				return "", "", errors.New(message + "; restoring and restarting the previous one could not be confirmed")
 			}
-			return "", "", errors.New("the new kedgr node did not come up; the previous one was put back")
+			if diagnosed {
+				return "", "", errors.New(message + "; the previous kedgr node was put back")
+			}
+			return "", "", errors.New(message + "; the previous one was put back")
 		}
 		if !hadPrevBinary {
 			res, err := s.R.Run(recoveryCtx, "systemctl stop "+nodeUnitName+" 2>&1", nil)
 			if err != nil || res.Code != 0 {
-				return "", "", errors.New("kedgr-node did not come up; stopping it could not be confirmed")
+				return "", "", errors.New(message + "; stopping it could not be confirmed")
+			}
+			if diagnosed {
+				message += "; kedgr-node was stopped"
 			}
 		}
-		return "", "", errors.New("kedgr-node did not come up")
+		return "", "", errors.New(message)
 	}
 
 	switch {
