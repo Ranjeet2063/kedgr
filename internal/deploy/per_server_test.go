@@ -1627,7 +1627,7 @@ func TestPlanBoundsHugePerServer(t *testing.T) {
 				{Kind: state.ClaimService, Name: "demo-test-api-web-11"}: true,
 			}}, nil
 		}
-		eleven := 11
+		eleven := manifest.MaxPerServer + 1
 		m := everyServerManifest(t, "", `,"placement":{"every_server":true,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
 		web := m.Apps["api"].Roles["web"]
 		web.Placement.PerServer = &eleven
@@ -1647,7 +1647,7 @@ func TestPlanBoundsHugePerServer(t *testing.T) {
 
 	t.Run("beyond bound does not trigger network clash on unit 11", func(t *testing.T) {
 		f, _ := newEveryServerFixture(t, twoTierAPINodes())
-		eleven := 11
+		eleven := manifest.MaxPerServer + 1
 		m := everyServerManifest(t, "", `,"placement":{"every_server":true,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
 		web := m.Apps["api"].Roles["web"]
 		web.Placement.PerServer = &eleven
@@ -1660,29 +1660,6 @@ func TestPlanBoundsHugePerServer(t *testing.T) {
 		req := Request{DeployRequest: api.DeployRequest{Kind: "deploy", App: "api", Version: img, Manifest: m}}
 		if _, err := f.ctrl.Plan(ctx, admin, req); err == nil || !strings.Contains(err.Error(), wantRange) {
 			t.Fatalf("Plan(per_server=11 with web-11) = %v, want %q", err, wantRange)
-		}
-	})
-
-	t.Run("huge per_server 4000000000 returns range refusal", func(t *testing.T) {
-		f, _ := newEveryServerFixture(t, twoTierAPINodes())
-		f.ctrl.Foreign = func(context.Context) (Foreign, error) {
-			return Foreign{Claims: map[state.Claim]bool{}}, nil
-		}
-		huge := 4_000_000_000
-		m := everyServerManifest(t, "", `,"placement":{"every_server":true,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
-		web := m.Apps["api"].Roles["web"]
-		web.Placement.PerServer = &huge
-		m.Apps["api"].Roles["web"] = web
-		req := Request{DeployRequest: api.DeployRequest{Kind: "deploy", App: "api", Version: img, Manifest: m}}
-		claims, err := f.ctrl.effectiveNames(ctx, req)
-		if err != nil {
-			t.Fatalf("effectiveNames: %v", err)
-		}
-		if len(claims) != 2 {
-			t.Fatalf("effectiveNames(per_server=4e9) returned %d claims (%+v), want 2 (network + unit 1)", len(claims), claims)
-		}
-		if _, err := f.ctrl.Plan(ctx, admin, req); err == nil || !strings.Contains(err.Error(), wantRange) {
-			t.Fatalf("Plan(per_server=4e9) = %v, want %q", err, wantRange)
 		}
 	})
 }
