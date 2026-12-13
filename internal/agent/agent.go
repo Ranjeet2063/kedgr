@@ -683,6 +683,13 @@ func (rt *routeRuntime) handleDoctor(call routeCall) {
 			checks = append(checks, check)
 		}
 		cancelServers()
+		// Own deadline: a stalled kedgr-node hello can consume the servers budget; the version
+		// check only needs the manager's local node list.
+		versionsCtx, cancelVersions := context.WithTimeout(r.Context(), doctorVersionsTimeout)
+		if check, ok := dockerVersionsDoctorCheck(versionsCtx, e); ok {
+			checks = append(checks, check)
+		}
+		cancelVersions()
 	}
 	if c.clusterChecks != nil {
 		checks = append(checks, c.clusterChecks(r.Context())...)

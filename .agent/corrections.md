@@ -485,3 +485,12 @@
 - Proven: Original name-based reads and an inspect-by-name mutation accept or query a replacement service while the old service's healthy tasks remain visible. Skipping the fresh spec comparison also fails.
 - Existing violations: All targetForSpec callers now supply the expected ID; no baseline.
 - Follow-up: Creation resumption after replacement removal remains deferred to issue #512.
+
+## 2026-12-13: Preserve Docker build JSON in the probe
+
+- Rule: In the Docker build probe, emit JSON through fixed-format printf because sh echo can interpret JSON backslashes and change the decoded bytes.
+- Level: 2. The shell command remains editable; tests detect a change to its emission format and bytes.
+- Enforced by: TestProbeScript, TestProbePreservesDockerBuildJSON and TestParseFactsDockerBuild/platform_backslash.
+- Proven: The original echo and an echo-restoration mutation fail the script assertion and the real sh byte comparison; the parser refuses the decoded literal backslash as required by the platform grammar.
+- Existing violations: 1 fixed, 0 baselined in the Docker build probe.
+- Follow-up: none.

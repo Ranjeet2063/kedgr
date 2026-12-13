@@ -118,8 +118,12 @@ func nodeClusterStep(ctx context.Context, s *Session) (string, string, error) {
 // nodePreflightStep verifies TCP reachability from the joining server to the agent server's Swarm ports
 // (2377 and 7946) and checks that the joining server's underlay MTU is at least the overlay MTU + 50.
 func nodePreflightStep(ctx context.Context, s *Session) (string, string, error) {
+	note, err := s.checkSameDockerBuild(ctx)
+	if err != nil {
+		return "", "", err
+	}
 	if s.DryRun && !s.binary.installed {
-		return StatusSkipped, "would check reachability and MTU once the binary is installed", nil
+		return StatusSkipped, "would check reachability and MTU once the binary is installed" + note, nil
 	}
 	agentAddr := s.Opts.AgentAddress
 	helper := shellQuote(s.helperBin())
@@ -144,7 +148,45 @@ func nodePreflightStep(ctx context.Context, s *Session) (string, string, error) 
 	if underlayMTU < overlayMTU+overlayMTUHeadroom {
 		return "", "", fmt.Errorf("the underlay MTU %d is below the overlay's %d + %d", underlayMTU, overlayMTU, overlayMTUHeadroom)
 	}
-	return StatusOK, fmt.Sprintf("%s and %s reachable; MTU OK", net.JoinHostPort(agentAddr, "2377"), net.JoinHostPort(agentAddr, "7946")), nil
+	return StatusOK, fmt.Sprintf("%s and %s reachable; MTU OK", net.JoinHostPort(agentAddr, "2377"), net.JoinHostPort(agentAddr, "7946")) + note, nil
+}
+
+// checkSameDockerBuild refuses a different or unreadable build before a join.
+// Members keep receiving node upgrades and report the difference in their step detail.
+func (s *Session) checkSameDockerBuild(ctx context.Context) (note string, err error) {
+	f, err := s.facts(ctx)
+	if err != nil {
+		return "", err
+	}
+	if s.DryRun && (!f.Docker || !f.DockerActive) {
+		return "", nil
+	}
+	_, af, err := s.ensureAgentProbe(ctx)
+	if err != nil {
+		return "", err
+	}
+	member := f.SwarmState == "active"
+	own, ownOK := f.DockerBuild()
+	theirs, agentOK := af.DockerBuild()
+	if !ownOK {
+		if member {
+			return "; this server's Docker build could not be read", nil
+		}
+		return "", errors.New("could not read this server's Docker build")
+	}
+	if !agentOK {
+		if member {
+			return "; the Docker build of " + s.Opts.AgentServer + " could not be read", nil
+		}
+		return "", fmt.Errorf("could not read the Docker build of %s", s.Opts.AgentServer)
+	}
+	if own == theirs {
+		return "", nil
+	}
+	if member {
+		return fmt.Sprintf("; Docker differs from %s's (%s here, %s there)", s.Opts.AgentServer, own, theirs), nil
+	}
+	return "", fmt.Errorf("this server runs Docker %s and %s runs Docker %s: install the same Docker build on both, then run setup again", own, s.Opts.AgentServer, theirs)
 }
 
 func readOverlayMTU(ctx context.Context, r Runner, network string) (int, error) {

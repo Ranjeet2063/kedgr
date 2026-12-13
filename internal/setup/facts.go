@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/netip"
 	"path"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,11 +22,13 @@ type Facts struct {
 	Curl         bool
 	Wget         bool
 
-	Docker              bool
-	DockerVersion       string // the Engine's version, from the daemon; empty when the daemon is not running
-	DockerClientVersion string // the docker client's version, which needs no daemon
-	DockerActive        bool
-	DockerEnabled       bool
+	Docker                       bool
+	DockerCommit, DockerPlatform string
+	DockerBuildRead              bool
+	DockerVersion                string // the Engine's version, from the daemon; empty when the daemon is not running
+	DockerClientVersion          string // the docker client's version, which needs no daemon
+	DockerActive                 bool
+	DockerEnabled                bool
 
 	SwarmState   string // the Swarm's local node state: inactive, active, pending, error or locked; empty when unknown
 	SwarmManager bool
@@ -74,6 +78,7 @@ if [ -n "$d" ]; then
     t=
     command -v timeout >/dev/null 2>&1 && t="timeout 30"
     echo "docker_version=$($t docker version --format '{{.Server.Version}}' 2>/dev/null)"
+    printf 'docker_build=%%s\n' "$($t docker version --format '{{json .Server.GitCommit}} {{json .Server.Platform.Name}}' 2>/dev/null)"
     swarm=$($t docker info --format '{{.Swarm.LocalNodeState}} {{.Swarm.ControlAvailable}}' 2>/dev/null)
     echo "swarm=$swarm"
     if [ "$swarm" = "active true" ]; then
@@ -174,6 +179,8 @@ func ParseFacts(out string) *Facts {
 			f.Docker = value != ""
 		case "docker_version":
 			f.DockerVersion = value
+		case "docker_build":
+			f.DockerCommit, f.DockerPlatform, f.DockerBuildRead = parseDockerBuild(value)
 		case "docker_client_version":
 			f.DockerClientVersion = value
 		case "docker_active":
@@ -228,6 +235,47 @@ func ParseFacts(out string) *Facts {
 		}
 	}
 	return f
+}
+
+// DockerBuild identifies the Docker a daemon runs, as its /version reports it.
+type DockerBuild struct{ Version, Commit, Platform string }
+
+var dockerBuildPart = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z.+~:_-]{0,79}$`)
+var dockerPlatform = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z .()+_-]{0,79}$`)
+
+func parseDockerBuild(value string) (string, string, bool) {
+	decoder := json.NewDecoder(strings.NewReader(value))
+	var commit, platform *string
+	var extra any
+	if decoder.Decode(&commit) != nil || commit == nil || decoder.Decode(&platform) != nil || platform == nil || decoder.Decode(&extra) != io.EOF {
+		return "", "", false
+	}
+	if (*commit != "" && !dockerBuildPart.MatchString(*commit)) || (*platform != "" && !dockerPlatform.MatchString(*platform)) {
+		return "", "", false
+	}
+	return *commit, *platform, true
+}
+
+// DockerBuild is the build the probe read. ok requires a valid version and build line.
+func (f *Facts) DockerBuild() (DockerBuild, bool) {
+	if !f.DockerBuildRead || !dockerBuildPart.MatchString(f.DockerVersion) {
+		return DockerBuild{}, false
+	}
+	return DockerBuild{f.DockerVersion, f.DockerCommit, f.DockerPlatform}, true
+}
+
+// String describes the build, leaving out empty commit and platform parts.
+func (b DockerBuild) String() string {
+	parts := []string{}
+	for _, part := range []string{b.Commit, b.Platform} {
+		if part != "" {
+			parts = append(parts, part)
+		}
+	}
+	if len(parts) == 0 {
+		return b.Version
+	}
+	return b.Version + " (" + strings.Join(parts, ", ") + ")"
 }
 
 func parseSubnets(value string) []netip.Prefix {

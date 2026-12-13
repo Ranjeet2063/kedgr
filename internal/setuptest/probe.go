@@ -12,6 +12,7 @@ func NewProbeFacts(network string) ProbeFacts {
 	return ProbeFacts{
 		"os": {"Linux"}, "arch": {"x86_64"}, "systemd": {"yes"}, "addr": {"172.31.250.10/24"},
 		"curl": {"/usr/bin/curl"}, "wget": {""}, "docker": {"/usr/bin/docker"},
+		"docker_build":   {`"6a43e3d" "Docker Engine - Community"`},
 		"docker_version": {"29.9.3"}, "docker_client_version": {"29.9.3"}, "docker_active": {"active"}, "docker_enabled": {"enabled"},
 		"swarm": {"active true"}, "network": {`overlay swarm true ` + network + ` [{"Subnet":"10.253.0.0/24"}]`},
 		"ingress_subnets": {`[{"Subnet":"10.254.0.0/24"}]`}, "ingress_error": {""}, "network_error": {""},
@@ -22,7 +23,7 @@ func NewProbeFacts(network string) ProbeFacts {
 
 // NoDocker sets the facts a host reports before Docker is installed.
 func (p ProbeFacts) NoDocker() ProbeFacts {
-	for _, key := range []string{"docker", "docker_client_version", "docker_active", "docker_enabled", "docker_version", "swarm", "network", "ingress_subnets"} {
+	for _, key := range []string{"docker", "docker_client_version", "docker_active", "docker_enabled", "docker_version", "docker_build", "swarm", "network", "ingress_subnets"} {
 		p[key] = []string{""}
 	}
 	return p

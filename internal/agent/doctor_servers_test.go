@@ -296,9 +296,9 @@ func TestDoctorServersCheckUsesFreshBoundedContext(t *testing.T) {
 		wantBudget := readTimeout +
 			max(doctorIngressTimeout+doctorComposeTimeout, credentialDoctorTimeout) +
 			doctorPeerTimeout + driftTimeout + doctorLogTimeout +
-			hostDoctorTimeout + 5*time.Second + doctorResponseMargin
+			hostDoctorTimeout + doctorServersTimeout + doctorVersionsTimeout + doctorResponseMargin
 		if DoctorRequestTimeout < wantBudget {
-			t.Fatalf("DoctorRequestTimeout = %s, want >= %s to include servers check", DoctorRequestTimeout, wantBudget)
+			t.Fatalf("DoctorRequestTimeout = %s, want >= %s to include servers and docker_versions checks", DoctorRequestTimeout, wantBudget)
 		}
 	})
 }

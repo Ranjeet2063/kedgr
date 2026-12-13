@@ -23,10 +23,10 @@ const (
 
 // clusterCheckServer returns the server name that api.ClusterCheckState.Server reports for a persisted cluster
 // check: the remote server name for server:<name> and disk:<server>:<mount>, empty for cluster-wide checks
-// (telegram, webhook, swarm_managers), and agentServer for checks of the agent's own server.
+// (telegram, webhook, swarm_managers, docker_versions), and agentServer for checks of the agent's own server.
 func clusterCheckServer(name, agentServer string) string {
 	switch name {
-	case "telegram", "webhook", "swarm_managers":
+	case "telegram", "webhook", "swarm_managers", dockerVersionsCheck:
 		return ""
 	}
 	if srv, ok := strings.CutPrefix(name, "server:"); ok && srv != "" {
@@ -43,9 +43,10 @@ func clusterCheckServer(name, agentServer string) string {
 	return agentServer
 }
 
-// clusterMultiServerChecks builds the cluster-level checks for Swarm managers, each registered remote server's
-// kedgr node, and each remote server's disk mounts. It returns ok=false when Swarm node inventory cannot be
-// read so the monitor treats the rebuild as incomplete and keeps its last successful check set.
+// clusterMultiServerChecks builds the cluster-level checks for Swarm managers, Docker versions across ready
+// nodes, each registered remote server's kedgr node, and each remote server's disk mounts. It returns ok=false
+// when Swarm node inventory cannot be read so the monitor treats the rebuild as incomplete and keeps its last
+// successful check set.
 func (c *Cluster) clusterMultiServerChecks(ctx context.Context) ([]monitor.Check, bool) {
 	if c.shared.Engine == nil {
 		return nil, true
@@ -57,6 +58,11 @@ func (c *Cluster) clusterMultiServerChecks(ctx context.Context) ([]monitor.Check
 	hs := c.shared.Engine.Hosts()
 	if hs == nil {
 		return out, true
+	}
+	if cl := c.shared.Engine.Cluster(); cl != nil {
+		if host, err := agentHost(c.shared.Engine); err == nil {
+			out = append(out, dockerVersionsCheckOf(cl, host, hs.AgentServer()))
+		}
 	}
 	dctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()

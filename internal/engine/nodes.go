@@ -13,6 +13,7 @@ import (
 type Node struct {
 	ID, Hostname, Role, Availability, State, Addr string
 	ManagerReachability                           string
+	EngineVersion                                 string // Description.Engine.EngineVersion; "" when the node list gives none
 	Labels                                        map[string]string
 }
 
@@ -20,8 +21,11 @@ type Node struct {
 // demoted still reports a manager status for a while.
 type node struct {
 	ID          string
-	Description struct{ Hostname string }
-	Spec        struct {
+	Description struct {
+		Hostname string
+		Engine   struct{ EngineVersion string }
+	}
+	Spec struct {
 		Role, Availability string
 		Labels             map[string]string
 	}
@@ -41,7 +45,7 @@ func (e *manager) Nodes(ctx context.Context) ([]Node, error) {
 		if n.ManagerStatus != nil {
 			reach = n.ManagerStatus.Reachability
 		}
-		out = append(out, Node{ID: n.ID, Hostname: n.Description.Hostname, Role: n.Spec.Role, Availability: n.Spec.Availability, State: n.Status.State, Addr: n.Status.Addr, ManagerReachability: reach, Labels: n.Spec.Labels})
+		out = append(out, Node{ID: n.ID, Hostname: n.Description.Hostname, Role: n.Spec.Role, Availability: n.Spec.Availability, State: n.Status.State, Addr: n.Status.Addr, ManagerReachability: reach, EngineVersion: n.Description.Engine.EngineVersion, Labels: n.Spec.Labels})
 	}
 	return out, nil
 }
