@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"kedgr/internal/engine"
 	"kedgr/internal/monitor"
@@ -57,8 +59,10 @@ type overlayCheckFake struct {
 	assignAddr map[string]string
 	failCreate error
 	failStart  error
-	waitExit   int
-	waitErr    error
+	waitExit       int
+	waitErr        error
+	importDeadline time.Time
+	importBounded  bool
 }
 
 func newOverlayCheckFake() *overlayCheckFake {
@@ -103,7 +107,8 @@ func (f *overlayCheckFake) InspectImage(_ context.Context, ref string) (engine.I
 
 func (f *overlayCheckFake) ImportImage(ctx context.Context, repo, tag string, _ []string, _ []byte) error {
 	f.record("ImportImage:" + repo + ":" + tag)
-	if _, ok := ctx.Deadline(); !ok {
+	f.importDeadline, f.importBounded = ctx.Deadline()
+	if !f.importBounded {
 		return errors.New("Docker stream requires a deadline")
 	}
 	f.images[repo+":"+tag] = fmt.Sprintf("sha256:%060x", len(f.images)+1)
@@ -523,4 +528,42 @@ func TestOverlayCheckStopRemovesOwnedContainersAndIsIdempotent(t *testing.T) {
 	if err := OverlayCheckStop(context.Background(), f); err != nil {
 		t.Fatalf("second OverlayCheckStop: %v", err)
 	}
+}
+
+func TestEnsureHelperImageDeadline(t *testing.T) {
+	withOverlayCheckBinary(t)
+
+	t.Run("unbounded context gets fallback deadline", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newOverlayCheckFake()
+			start := time.Now()
+			if _, err := OverlayCheckListen(context.Background(), f, "lab-net"); err != nil {
+				t.Fatalf("OverlayCheckListen: %v", err)
+			}
+			if !f.importBounded {
+				t.Fatal("ImportImage received an unbounded context")
+			}
+			if got := f.importDeadline.Sub(start); got != helperImportTimeout {
+				t.Fatalf("ImportImage deadline = +%v, want +%v", got, helperImportTimeout)
+			}
+		})
+	})
+
+	t.Run("longer caller deadline is preserved", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newOverlayCheckFake()
+			start := time.Now()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+			if _, err := OverlayCheckListen(ctx, f, "lab-net"); err != nil {
+				t.Fatalf("OverlayCheckListen: %v", err)
+			}
+			if !f.importBounded {
+				t.Fatal("ImportImage received an unbounded context")
+			}
+			if got := f.importDeadline.Sub(start); got != 5*time.Minute {
+				t.Fatalf("ImportImage deadline = +%v, want +5m0s", got)
+			}
+		})
+	})
 }

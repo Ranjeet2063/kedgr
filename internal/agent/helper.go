@@ -442,10 +442,13 @@ func ensureHelperImage(ctx context.Context, host helperImageHost, bin helperBina
 	if err != nil {
 		return "", engine.Image{}, helperUnavailable("image archive failed")
 	}
-	importCtx, cancel := context.WithTimeout(ctx, helperImportTimeout)
-	err = host.ImportImage(importCtx, helperRepo, bin.tag(), helperChanges, archive)
-	cancel()
-	if err != nil {
+	importCtx := ctx
+	if _, bounded := ctx.Deadline(); !bounded {
+		var cancel context.CancelFunc
+		importCtx, cancel = context.WithTimeout(ctx, helperImportTimeout)
+		defer cancel()
+	}
+	if err = host.ImportImage(importCtx, helperRepo, bin.tag(), helperChanges, archive); err != nil {
 		return "", engine.Image{}, helperUnavailable("image import failed")
 	}
 	img, err = host.InspectImage(ctx, ref)
