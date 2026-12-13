@@ -486,22 +486,60 @@ func TestNetworkStepStopsListenerWhenListenFails(t *testing.T) {
 }
 
 func TestNetworkStepBoundsStalledDialToTimeout(t *testing.T) {
+	const (
+		wantCouldNotRun = "could not run the traffic check on pg"
+		wantNoTraffic   = "no traffic crosses p5net between this server and pg: allow ESP (IP protocol 50) and 4789/udp between the servers; the server joined the Swarm but has no labels yet, so only roles without a server or labels can be placed on it"
+	)
 	for _, tc := range []struct {
-		name string
-		fn   func(context.Context) (setup.Result, error)
+		name       string
+		failRotate bool
+		want       string
+		makeFn     func() func(context.Context) (setup.Result, error)
 	}{
 		{
 			name: "stalled dial cancelled at 30s",
-			fn: func(ctx context.Context) (setup.Result, error) {
-				<-ctx.Done()
-				return setup.Result{}, ctx.Err()
+			want: wantCouldNotRun,
+			makeFn: func() func(context.Context) (setup.Result, error) {
+				return func(ctx context.Context) (setup.Result, error) {
+					<-ctx.Done()
+					return setup.Result{}, ctx.Err()
+				}
+			},
+		},
+		{
+			name:       "stalled dial with pending rotation keeps rotation suffix",
+			failRotate: true,
+			want:       wantCouldNotRun + "; a join token rotation is pending",
+			makeFn: func() func(context.Context) (setup.Result, error) {
+				return func(ctx context.Context) (setup.Result, error) {
+					<-ctx.Done()
+					return setup.Result{}, ctx.Err()
+				}
 			},
 		},
 		{
 			name: "late success after deadline is rejected",
-			fn: func(ctx context.Context) (setup.Result, error) {
-				<-ctx.Done()
-				return setup.Result{Code: 0}, nil
+			want: wantCouldNotRun,
+			makeFn: func() func(context.Context) (setup.Result, error) {
+				return func(ctx context.Context) (setup.Result, error) {
+					<-ctx.Done()
+					return setup.Result{Code: 0}, nil
+				}
+			},
+		},
+		{
+			name: "one exit 1 followed by stalled dial reports no traffic",
+			want: wantNoTraffic,
+			makeFn: func() func(context.Context) (setup.Result, error) {
+				calls := 0
+				return func(ctx context.Context) (setup.Result, error) {
+					calls++
+					if calls == 1 {
+						return setup.Result{Code: 1}, nil
+					}
+					<-ctx.Done()
+					return setup.Result{}, ctx.Err()
+				}
 			},
 		},
 	} {
@@ -509,7 +547,8 @@ func TestNetworkStepBoundsStalledDialToTimeout(t *testing.T) {
 			t.Setenv("KEDGR_SHOP_P5_TOKEN", testNodeAdminTok)
 			synctest.Test(t, func(t *testing.T) {
 				dir, mgr, box, _, _ := newNetworkCheckCluster(t, false)
-				mgr.dialRun = tc.fn
+				mgr.fake.failRotate = tc.failRotate
+				mgr.dialRun = tc.makeFn()
 				// Parent timeout > 30s ensures an unbounded dial fails cleanly instead of hanging.
 				parentCtx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 				defer cancel()
@@ -528,9 +567,8 @@ func TestNetworkStepBoundsStalledDialToTimeout(t *testing.T) {
 					t.Fatalf("decode report: %v\n%s", err, out)
 				}
 				last := report.Steps[len(report.Steps)-1]
-				want := "no traffic crosses p5net between this server and pg: allow ESP (IP protocol 50) and 4789/udp between the servers; the server joined the Swarm but has no labels yet, so only roles without a server or labels can be placed on it"
-				if last.Step != "network" || last.Status != setup.StatusFailed || last.Detail != want {
-					t.Fatalf("last step = %+v\nwant failed network %q", last, want)
+				if last.Step != "network" || last.Status != setup.StatusFailed || last.Detail != tc.want {
+					t.Fatalf("last step = %+v\nwant failed network %q", last, tc.want)
 				}
 				if box.stopCalls != 1 {
 					t.Fatalf("stopCalls = %d, want 1", box.stopCalls)

@@ -72,19 +72,26 @@ func nodeNetworkStep(ctx context.Context, s *Session) (status, detail string, er
 	dialCtx, cancelDial := context.WithTimeout(ctx, overlayCheckTimeout)
 	defer cancelDial()
 	deadline, _ := dialCtx.Deadline()
+	var sawNoAnswer bool
+	timeoutErr := func() error {
+		if sawNoAnswer {
+			return overlayNoTrafficError(s)
+		}
+		return fmt.Errorf("could not run the traffic check on %s", s.Opts.AgentServer)
+	}
 	for {
 		if dialCtx.Err() != nil {
 			if ctx.Err() != nil {
 				return "", "", ctx.Err()
 			}
-			return "", "", overlayNoTrafficError(s)
+			return "", "", timeoutErr()
 		}
 		res, dialErr := s.agentR.Run(dialCtx, dialScript, nil)
 		if ctx.Err() != nil {
 			return "", "", ctx.Err()
 		}
 		if dialCtx.Err() != nil {
-			return "", "", overlayNoTrafficError(s)
+			return "", "", timeoutErr()
 		}
 		if dialErr != nil {
 			return "", "", preserveTransport(dialErr, fmt.Sprintf("could not run the traffic check on %s", s.Opts.AgentServer))
@@ -97,6 +104,7 @@ func nodeNetworkStep(ctx context.Context, s *Session) (status, detail string, er
 			}
 			return StatusOK, okDetail, nil
 		case 1:
+			sawNoAnswer = true
 		case 2, 127:
 			return "", "", errors.New("the agent's server runs a kedgr without the traffic check; set up the agent's server first")
 		default:
@@ -104,7 +112,7 @@ func nodeNetworkStep(ctx context.Context, s *Session) (status, detail string, er
 		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			return "", "", overlayNoTrafficError(s)
+			return "", "", timeoutErr()
 		}
 		wait := min(overlayCheckInterval, remaining)
 		timer := time.NewTimer(wait)
@@ -114,7 +122,7 @@ func nodeNetworkStep(ctx context.Context, s *Session) (status, detail string, er
 			if ctx.Err() != nil {
 				return "", "", ctx.Err()
 			}
-			return "", "", overlayNoTrafficError(s)
+			return "", "", timeoutErr()
 		case <-timer.C:
 		}
 	}
