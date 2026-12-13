@@ -19,10 +19,20 @@ import (
 const overlayCheckUsage = "usage: kedgr agent overlay-check listen NETWORK | dial NETWORK ADDRESS | stop"
 
 var (
-	newOverlayCheckHost = localOverlayCheckHost
-	overlayCheckListen  = agent.OverlayCheckListen
-	overlayCheckDial    = agent.OverlayCheckDial
-	overlayCheckStop    = agent.OverlayCheckStop
+	newOverlayCheckHost     = localOverlayCheckHost
+	overlayCheckListen      = agent.OverlayCheckListen
+	overlayCheckDial        = agent.OverlayCheckDial
+	overlayCheckStop        = agent.OverlayCheckStop
+	overlayCheckGOOS        = runtime.GOOS
+	overlayCheckEuid        = os.Geteuid
+	overlayCheckAgentConfig = "/etc/kedgr/agent.json"
+	overlayCheckNodeConfig  = "/etc/kedgr/node.json"
+	overlayCheckLoadAgent   = agent.LoadFile
+	overlayCheckResolve     = agent.ResolveLocal
+	openOverlayCheckHost    = func(ctx context.Context, socket string) (agent.OverlayCheckHost, error) {
+		eng := engine.New(socket, "local", nil)
+		return eng.Hosts().Host(ctx, "local")
+	}
 )
 
 func parseOverlayCheckArgs(args []string) (action, network string, peer netip.Addr, ok bool) {
@@ -98,26 +108,47 @@ func runOverlayCheck(args []string, out, errout io.Writer) (code int) {
 }
 
 func localOverlayCheckHost(ctx context.Context, errout io.Writer) (agent.OverlayCheckHost, bool) {
-	if runtime.GOOS != "linux" {
+	if overlayCheckGOOS != "linux" {
 		fmt.Fprintln(errout, "overlay-check runs on the server")
 		return nil, false
 	}
-	if os.Geteuid() != 0 {
+	if overlayCheckEuid() != 0 {
 		fmt.Fprintln(errout, "overlay-check: must run as root")
 		return nil, false
 	}
-	socket := node.DefaultDockerSocket
-	if f, err := agent.LoadFile("/etc/kedgr/agent.json"); err == nil && f.ValidateResolved(agent.ResolveLocal) == nil && f.DockerSocket != "" {
-		socket = f.DockerSocket
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		fmt.Fprintln(errout, "overlay-check: cannot load the installed agent configuration")
+	socket, err := resolveOverlayCheckSocket(overlayCheckAgentConfig, overlayCheckNodeConfig, overlayCheckLoadAgent, overlayCheckResolve)
+	if err != nil {
+		fmt.Fprintln(errout, err)
 		return nil, false
 	}
-	eng := engine.New(socket, "local", nil)
-	host, err := eng.Hosts().Host(ctx, "local")
+	host, err := openOverlayCheckHost(ctx, socket)
 	if err != nil {
 		fmt.Fprintln(errout, "overlay-check: cannot reach Docker")
 		return nil, false
 	}
 	return host, true
+}
+
+func resolveOverlayCheckSocket(agentPath, nodePath string, loadAgent func(string) (agent.File, error), resolve agent.Resolve) (string, error) {
+	f, err := loadAgent(agentPath)
+	if err == nil {
+		if err := f.ValidateResolved(resolve); err != nil {
+			return "", errors.New("overlay-check: cannot load the installed agent configuration")
+		}
+		if f.DockerSocket != "" {
+			return f.DockerSocket, nil
+		}
+		return node.DefaultDockerSocket, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", errors.New("overlay-check: cannot load the installed agent configuration")
+	}
+	nf, err := node.LoadFile(nodePath)
+	if err == nil {
+		return nf.DockerSocket, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", errors.New("overlay-check: cannot load the installed node configuration")
+	}
+	return node.DefaultDockerSocket, nil
 }

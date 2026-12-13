@@ -4,11 +4,16 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"kedgr/internal/agent"
+	"kedgr/internal/node"
 )
 
 func TestOverlayCheckArgs(t *testing.T) {
@@ -160,6 +165,148 @@ func TestOverlayCheckExitCodes(t *testing.T) {
 		}
 		if code := Run([]string{"agent", "overlay-check", "stop"}, &out, &diag); code != 3 || out.Len() != 0 || diag.Len() == 0 {
 			t.Fatalf("stop err: exit %d, stdout %q, stderr %q", code, out.String(), diag.String())
+		}
+	})
+}
+
+func TestOverlayCheckSocketResolution(t *testing.T) {
+	prevGOOS := overlayCheckGOOS
+	prevEuid := overlayCheckEuid
+	prevAgent := overlayCheckAgentConfig
+	prevNode := overlayCheckNodeConfig
+	prevLoad := overlayCheckLoadAgent
+	prevResolve := overlayCheckResolve
+	prevOpen := openOverlayCheckHost
+	prevStop := overlayCheckStop
+	t.Cleanup(func() {
+		overlayCheckGOOS = prevGOOS
+		overlayCheckEuid = prevEuid
+		overlayCheckAgentConfig = prevAgent
+		overlayCheckNodeConfig = prevNode
+		overlayCheckLoadAgent = prevLoad
+		overlayCheckResolve = prevResolve
+		openOverlayCheckHost = prevOpen
+		overlayCheckStop = prevStop
+	})
+	overlayCheckGOOS = "linux"
+	overlayCheckEuid = func() int { return 0 }
+	overlayCheckLoadAgent = agent.LoadFileForCLI
+	overlayCheckStop = func(context.Context, agent.OverlayCheckHost) error { return nil }
+
+	identityResolve := func(p string) (string, error) { return p, nil }
+	agentBody := func(socket string) []byte {
+		return []byte(fmt.Sprintf(`{"listen":"127.0.0.1:7710","docker_socket":%q,"cluster":{"state_dir":"/var/lib/kedgr/cluster/state","key_file":"/var/lib/kedgr/cluster/key"},"environments":[{"project":"demo","environment":"lab","state_dir":"/var/lib/kedgr/state","key_file":"/var/lib/kedgr/key","tokens":[{"digest":%q,"scope":"read"}]}]}`,
+			socket, agent.Digest("bty.demo.lab."+strings.Repeat("a", 64))))
+	}
+	nodeBody := func(socket string) []byte {
+		return []byte(fmt.Sprintf(`{"listen":"10.0.0.5:7711","docker_socket":%q,"token_digest":%q}`, socket, strings.Repeat("a", 64)))
+	}
+
+	t.Run("node.json-only custom socket is used", func(t *testing.T) {
+		dir := t.TempDir()
+		overlayCheckAgentConfig = filepath.Join(dir, "absent-agent.json")
+		overlayCheckNodeConfig = filepath.Join(dir, "node.json")
+		if err := os.WriteFile(overlayCheckNodeConfig, nodeBody("/run/custom-node.sock"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		overlayCheckResolve = identityResolve
+		var gotSocket string
+		openOverlayCheckHost = func(_ context.Context, socket string) (agent.OverlayCheckHost, error) {
+			gotSocket = socket
+			return nil, nil
+		}
+		var out, diag bytes.Buffer
+		if code := Run([]string{"agent", "overlay-check", "stop"}, &out, &diag); code != 0 || diag.Len() != 0 {
+			t.Fatalf("exit %d, stderr %q", code, diag.String())
+		}
+		if gotSocket != "/run/custom-node.sock" {
+			t.Fatalf("socket = %q, want /run/custom-node.sock", gotSocket)
+		}
+	})
+
+	t.Run("agent.json failed ValidateResolved exits 3", func(t *testing.T) {
+		dir := t.TempDir()
+		overlayCheckAgentConfig = filepath.Join(dir, "agent.json")
+		overlayCheckNodeConfig = filepath.Join(dir, "absent-node.json")
+		if err := os.WriteFile(overlayCheckAgentConfig, agentBody("/run/agent.sock"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		resolveCalls := 0
+		overlayCheckResolve = func(string) (string, error) {
+			resolveCalls++
+			return "", errors.New("resolved path mismatch")
+		}
+		opened := 0
+		openOverlayCheckHost = func(_ context.Context, _ string) (agent.OverlayCheckHost, error) {
+			opened++
+			return nil, nil
+		}
+		var out, diag bytes.Buffer
+		if code := Run([]string{"agent", "overlay-check", "stop"}, &out, &diag); code != 3 || out.Len() != 0 || diag.Len() == 0 || opened != 0 || resolveCalls == 0 {
+			t.Fatalf("exit %d, stdout %q, stderr %q, opened %d, resolveCalls %d", code, out.String(), diag.String(), opened, resolveCalls)
+		}
+	})
+
+	t.Run("agent.json valid custom socket takes precedence over node.json", func(t *testing.T) {
+		dir := t.TempDir()
+		overlayCheckAgentConfig = filepath.Join(dir, "agent.json")
+		overlayCheckNodeConfig = filepath.Join(dir, "node.json")
+		if err := os.WriteFile(overlayCheckAgentConfig, agentBody("/run/agent.sock"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(overlayCheckNodeConfig, nodeBody("/run/node.sock"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		overlayCheckResolve = identityResolve
+		var gotSocket string
+		openOverlayCheckHost = func(_ context.Context, socket string) (agent.OverlayCheckHost, error) {
+			gotSocket = socket
+			return nil, nil
+		}
+		var out, diag bytes.Buffer
+		if code := Run([]string{"agent", "overlay-check", "stop"}, &out, &diag); code != 0 || diag.Len() != 0 {
+			t.Fatalf("exit %d, stderr %q", code, diag.String())
+		}
+		if gotSocket != "/run/agent.sock" {
+			t.Fatalf("socket = %q, want /run/agent.sock", gotSocket)
+		}
+	})
+
+	t.Run("fresh server gets default socket", func(t *testing.T) {
+		dir := t.TempDir()
+		overlayCheckAgentConfig = filepath.Join(dir, "absent-agent.json")
+		overlayCheckNodeConfig = filepath.Join(dir, "absent-node.json")
+		overlayCheckResolve = identityResolve
+		var gotSocket string
+		openOverlayCheckHost = func(_ context.Context, socket string) (agent.OverlayCheckHost, error) {
+			gotSocket = socket
+			return nil, nil
+		}
+		var out, diag bytes.Buffer
+		if code := Run([]string{"agent", "overlay-check", "stop"}, &out, &diag); code != 0 || diag.Len() != 0 {
+			t.Fatalf("exit %d, stderr %q", code, diag.String())
+		}
+		if gotSocket != node.DefaultDockerSocket {
+			t.Fatalf("socket = %q, want %q", gotSocket, node.DefaultDockerSocket)
+		}
+	})
+
+	t.Run("malformed node.json exits 3", func(t *testing.T) {
+		dir := t.TempDir()
+		overlayCheckAgentConfig = filepath.Join(dir, "absent-agent.json")
+		overlayCheckNodeConfig = filepath.Join(dir, "node.json")
+		if err := os.WriteFile(overlayCheckNodeConfig, []byte("{bad"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		overlayCheckResolve = identityResolve
+		opened := 0
+		openOverlayCheckHost = func(_ context.Context, _ string) (agent.OverlayCheckHost, error) {
+			opened++
+			return nil, nil
+		}
+		var out, diag bytes.Buffer
+		if code := Run([]string{"agent", "overlay-check", "stop"}, &out, &diag); code != 3 || opened != 0 {
+			t.Fatalf("exit %d, stderr %q, opened %d", code, diag.String(), opened)
 		}
 	})
 }
