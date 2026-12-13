@@ -17,6 +17,7 @@ import (
 	"kedgr/internal/agent"
 	"kedgr/internal/agentclient"
 	"kedgr/internal/credstore"
+	"kedgr/internal/engine"
 	"kedgr/internal/keywrap"
 )
 
@@ -665,7 +666,7 @@ func swarmStep(ctx context.Context, s *Session) (string, string, error) {
 
 // networkCreateScript creates the shared network: an overlay network that containers of the apps can attach to.
 func networkCreateScript(name string) string {
-	return "docker network create --driver overlay --attachable " + shellQuote(name) + " 2>&1"
+	return "docker network create --driver overlay --attachable --opt encrypted " + shellQuote(name) + " 2>&1"
 }
 
 func networkStep(ctx context.Context, s *Session) (string, string, error) {
@@ -698,6 +699,9 @@ func networkStep(ctx context.Context, s *Session) (string, string, error) {
 		if err := checkSharedNetwork(name, f); err != nil {
 			return "", "", err
 		}
+		if f.NetworkEncryption() == engine.NotEncrypted {
+			return StatusOK, name + " (attachable overlay, not encrypted)", nil
+		}
 		return StatusOK, name + " (attachable overlay)", nil
 	}
 	if s.DryRun {
@@ -719,6 +723,9 @@ func networkStep(ctx context.Context, s *Session) (string, string, error) {
 	}
 	if err := checkSharedNetwork(name, f); err != nil {
 		return "", "", err
+	}
+	if f.NetworkEncryption() != engine.Encrypted {
+		return "", "", fmt.Errorf("network %s was created but is not encrypted", name)
 	}
 	return StatusChanged, "created network " + name, nil
 }

@@ -70,3 +70,31 @@ func TestProbePreservesDockerBuildJSON(t *testing.T) {
 		t.Fatal("platform grammar accepted a literal backslash")
 	}
 }
+
+func TestProbePreservesNetworkOptionsJSON(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires sh")
+	}
+	const optionsJSON = `{"encrypted":"","other":"back\\slash"}`
+	var optionsLine string
+	for _, line := range strings.Split(fmt.Sprintf(probeScript, shellQuote("p5net")), "\n") {
+		if strings.Contains(line, "network_options=") {
+			optionsLine = line
+			break
+		}
+	}
+	if optionsLine == "" {
+		t.Fatal("network options query missing")
+	}
+	cmd := exec.Command("sh", "-c", "docker() { printf '%s\\n' "+shellQuote(optionsJSON)+"; }; t=; "+optionsLine)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("options probe: %v: %s", err, out)
+	}
+	if want := "network_options=" + optionsJSON + "\n"; string(out) != want {
+		t.Fatalf("options probe output=%q want %q", out, want)
+	}
+	if got := ParseFacts(string(out)).NetworkOptions["other"]; got != `back\slash` {
+		t.Fatalf("option=%q", got)
+	}
+}

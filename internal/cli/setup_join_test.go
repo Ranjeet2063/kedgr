@@ -598,12 +598,51 @@ func TestJoinStepRefusals(t *testing.T) {
 		{
 			name: "preflight refuses low underlay MTU",
 			setup: func(mgr, box *joinFakeHost, _ *joinClusterFake) {
+				mgr.base.probe += "\nnetwork_options={\"com.docker.network.driver.overlay.vxlanid_list\":\"4097\"}\n"
 				mgr.overlayMTU = "1450"
 				box.mtu = "1400"
 			},
 			step: "preflight",
 			want: "the underlay MTU 1400 is below the overlay's 1450 + 50",
 		},
+		{
+			name: "preflight refuses plain underlay without VXLAN headroom",
+			setup: func(mgr, box *joinFakeHost, _ *joinClusterFake) {
+				mgr.base.probe += "\nnetwork_options={\"com.docker.network.driver.overlay.vxlanid_list\":\"4097\"}\n"
+				mgr.overlayMTU = "1450"
+				box.mtu = "1499"
+			},
+			step: "preflight",
+			want: "the underlay MTU 1499 is below the overlay's 1450 + 50",
+		},
+		{
+			name: "preflight refuses an invalid encrypted MTU option",
+			setup: func(mgr, _ *joinFakeHost, _ *joinClusterFake) {
+				mgr.base.probe += "\nnetwork_options={\"encrypted\":\"\",\"com.docker.network.driver.mtu\":\"bad\"}\n"
+			},
+			step: "preflight",
+			want: "could not read the overlay network's MTU",
+		},
+
+		{
+			name: "preflight refuses an encrypted network larger than the underlay",
+			setup: func(mgr, box *joinFakeHost, _ *joinClusterFake) {
+				mgr.base.probe += "\nnetwork_options={\"encrypted\":\"\",\"com.docker.network.driver.mtu\":\"9000\"}\n"
+				mgr.overlayMTU = "9000"
+				box.mtu = "1500"
+			},
+			step: "preflight",
+			want: "the underlay MTU 1500 is below the 9000 bytes the encrypted network p5net is sized for",
+		},
+		{
+			name: "preflight refuses when it cannot tell",
+			setup: func(mgr, _ *joinFakeHost, _ *joinClusterFake) {
+				mgr.base.probe += "\nnetwork_options=\n"
+			},
+			step: "preflight",
+			want: "could not tell whether network p5net is encrypted",
+		},
+
 		{
 			name: "placement refuses unpinned Anywhere data app",
 			setup: func(mgr, _ *joinFakeHost, _ *joinClusterFake) {
@@ -1141,5 +1180,64 @@ func testJoinedServerDockerBuild(t *testing.T, unreadable bool) {
 			}
 			t.Fatal("no preflight step")
 		})
+	}
+}
+
+func TestJoinPassesADefaultEncryptedNetworkOnAStandardUnderlay(t *testing.T) {
+	testJoinEncryptedUnderlay(t, "", "1500")
+}
+
+func TestJoinPassesAJumboEncryptedNetworkOnAJumboUnderlay(t *testing.T) {
+	testJoinEncryptedUnderlay(t, "9000", "9000")
+}
+
+func testJoinEncryptedUnderlay(t *testing.T, budget, underlay string) {
+	t.Helper()
+	const overlay = `servers:
+  pg:
+    ssh: ops@pg
+    address: 172.31.250.10
+    agent: true
+  api1:
+    ssh: ops@api1
+    address: 172.31.250.11
+`
+	dir := writeClusterManifest(t, overlay)
+	const nodeID = "nodeapi100000000000000001"
+	fake := newJoinClusterFake(t, nodeID)
+	mgr := &joinFakeHost{base: installedManagerBox(t, "ops@pg", "172.31.250.10"), isManager: true, fake: fake, nodeID: "nodepg0000000000000000001"}
+	box := &joinFakeHost{base: inactiveFreshBox(t, "ops@api1", "172.31.250.11"), fake: fake, nodeID: nodeID, mtu: underlay}
+	options := `{"encrypted":""}`
+	if budget != "" {
+		options = `{"encrypted":"","com.docker.network.driver.mtu":"` + budget + `"}`
+	}
+	mgr.base.probe += "\nnetwork_options=" + options + "\n"
+	mgr.overlayMTU = budget
+	rec := withRecordedRunners(t, map[string]setup.Runner{"ops@pg": mgr, "ops@api1": box})
+	t.Setenv("KEDGR_SHOP_P5_TOKEN", testNodeAdminTok)
+	code, out, errout := runSetupCmd("-e", "p5", "--server", "api1", "--manifest-dir", dir, "--json")
+	if code != 0 || errout != "" {
+		t.Fatalf("exit %d stderr=%q stdout=%s", code, errout, out)
+	}
+	var report setupReport
+	if err := json.Unmarshal([]byte(out), &report); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, step := range report.Steps {
+		if step.Step == "preflight" {
+			found = true
+			if step.Status != setup.StatusOK {
+				t.Fatalf("preflight=%+v", step)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("no preflight step")
+	}
+	for _, script := range rec["ops@pg"].scripts {
+		if strings.Contains(script, `{{index .Options "com.docker.network.driver.mtu"}}`) {
+			t.Fatal("encrypted preflight queried the plain overlay MTU")
+		}
 	}
 }
