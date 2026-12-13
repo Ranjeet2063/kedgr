@@ -2,11 +2,13 @@ package manifest
 
 import (
 	"fmt"
+	"net"
 	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
 
+	"kedgr/internal/listenaddr"
 	"kedgr/internal/schedule"
 	"kedgr/internal/scope"
 	"kedgr/internal/sshhost"
@@ -68,6 +70,18 @@ func (m *Manifest) check(submitted bool) Problems {
 		} else if submitted && len(m.Servers) >= 2 {
 			p.add(path+".address", "%s.address: required in a cluster of several servers", path)
 		}
+		if srv.KedgrAddress != "" {
+			addr, err := netip.ParseAddr(srv.KedgrAddress)
+			u := addr.Unmap()
+			if err != nil || addr.Zone() != "" || u.IsUnspecified() || u.IsLoopback() || !listenaddr.Private(net.IP(u.AsSlice())) {
+				p.add(path+".kedgr_address", "%s.kedgr_address: use one private or VPN IP address of the server, such as 100.64.0.5", path)
+			} else if other := m.serverHoldingAddress(name, u); other != "" {
+				p.add(path+".kedgr_address", "%s.kedgr_address: %s is also an address of server %s", path, u.String(), other)
+			}
+			if srv.Address == "" {
+				p.add(path+".kedgr_address", "%s.kedgr_address: set %s.address too; Docker Swarm keeps using it", path, path)
+			}
+		}
 		if srv.Agent {
 			agents++
 		}
@@ -110,6 +124,29 @@ func (m *Manifest) check(submitted bool) Problems {
 	checkAliases(&p, m.Aliases)
 	m.checkMonitoring(&p)
 	return p
+}
+
+// serverHoldingAddress is the first other server (by name) whose address or kedgr_address equals addr.
+func (m *Manifest) serverHoldingAddress(name string, addr netip.Addr) string {
+	for _, other := range sortedKeys(m.Servers) {
+		if other == name {
+			continue
+		}
+		srv := m.Servers[other]
+		for _, s := range []string{srv.Address, srv.KedgrAddress} {
+			if s == "" {
+				continue
+			}
+			a, err := netip.ParseAddr(s)
+			if err != nil {
+				continue
+			}
+			if a.Unmap() == addr {
+				return other
+			}
+		}
+	}
+	return ""
 }
 
 func (m *Manifest) checkIngress(p *Problems) {

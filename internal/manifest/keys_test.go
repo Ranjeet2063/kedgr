@@ -152,6 +152,7 @@ servers:
   pg:
     ssh: ops@deploy.example.com
     address: 10.0.0.5
+    kedgr_address: 100.64.0.5
     agent: true
     labels:
       tier: db
@@ -531,6 +532,7 @@ var companions = map[string][]string{
 	"apps.<name>.env":               {"secrets"},
 	"apps.<name>.env.secret":        {"secrets"},
 	"servers":                       {"apps.<name>.placement", "apps.<name>.roles.<role>.placement", "ingress.cloudflare.placement"},
+	"servers.<name>.address":        {"servers.<name>.kedgr_address"},
 }
 
 // TestRequiredKeysAgreeWithValidate removes each key from the full manifest. A manifest without a required key is refused,
