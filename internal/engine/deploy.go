@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -1216,6 +1217,8 @@ type ContainerDetail struct {
 	Ports        map[string][]PortBinding
 	// Networks maps each network the container is attached to by name to its ID.
 	Networks map[string]string
+	// Addresses maps each network the container is attached to by name to its IPv4 address on it.
+	Addresses map[string]string
 }
 
 // InspectContainerDetail returns the settings of a container that the agent's own containers are checked against.
@@ -1240,20 +1243,30 @@ func (e *daemon) InspectContainerDetail(ctx context.Context, id string) (Contain
 		}
 		NetworkSettings struct {
 			Ports    map[string][]PortBinding
-			Networks map[string]struct{ NetworkID string }
+			Networks map[string]struct {
+				NetworkID string
+				IPAddress string
+			}
 		}
 	}
 	if err = e.jsonRequest(ctx, "GET", "/containers/"+p+"/json", nil, nil, &x); err != nil {
 		return ContainerDetail{}, err
 	}
 	networks := make(map[string]string, len(x.NetworkSettings.Networks))
+	var addresses map[string]string
 	for name, n := range x.NetworkSettings.Networks {
 		networks[name] = n.NetworkID
+		if addr, err := netip.ParseAddr(n.IPAddress); err == nil && addr.Is4() && !addr.IsUnspecified() {
+			if addresses == nil {
+				addresses = make(map[string]string)
+			}
+			addresses[name] = addr.String()
+		}
 	}
 	return ContainerDetail{
 		ID: x.ID, ImageID: x.Image, User: x.Config.User, Labels: x.Config.Labels, Running: x.State.Running,
 		ReadonlyRootfs: x.HostConfig.ReadonlyRootfs, CapDrop: x.HostConfig.CapDrop, SecurityOpt: x.HostConfig.SecurityOpt,
 		Memory: x.HostConfig.Memory, RestartPolicy: x.HostConfig.RestartPolicy.Name, PortBindings: x.HostConfig.PortBindings,
-		Ports: x.NetworkSettings.Ports, Networks: networks,
+		Ports: x.NetworkSettings.Ports, Networks: networks, Addresses: addresses,
 	}, nil
 }
