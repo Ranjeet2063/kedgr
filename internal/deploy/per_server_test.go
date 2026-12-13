@@ -1685,3 +1685,51 @@ func TestPlanBoundsHugePerServer(t *testing.T) {
 		}
 	})
 }
+
+func TestLoweringPerServerRefusesSurplusUnitOwnedByAnotherApp(t *testing.T) {
+	ctx := context.Background()
+	f, e := newEveryServerFixture(t, twoTierAPINodes())
+	m2 := everyServerManifest(t, "", `,"placement":{"every_server":true,"per_server":2,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
+	m1 := everyServerManifest(t, "", `,"placement":{"every_server":true,"per_server":1,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
+	img1 := "ghcr.io/acme/api@sha256:" + strings.Repeat("1", 64)
+	img2 := "ghcr.io/acme/api@sha256:" + strings.Repeat("2", 64)
+
+	if op := f.deploy("dep-1", "api", img1, m2); op.State != "succeeded" {
+		t.Fatalf("initial deploy state=%s err=%q", op.State, op.Err)
+	}
+	// Relabel unit 2's live service to name another app while keeping its name and ID.
+	s2, err := e.InspectService(ctx, "demo-test-api-web-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var spec map[string]any
+	if err := json.Unmarshal(s2.Spec, &spec); err != nil {
+		t.Fatal(err)
+	}
+	spec["Labels"].(map[string]any)["kedgr.app"] = "other"
+	raw, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.loggedEngine.UpdateService(ctx, s2.ID, s2.Version, raw, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	e.calls.reset()
+	op := f.deploy("dep-2", "api", img2, m1)
+	if op.State != "failed" || op.Err != "bound service ownership changed" {
+		t.Fatalf("lowering deploy state=%s err=%q, want failed \"bound service ownership changed\"", op.State, op.Err)
+	}
+	for _, call := range e.calls.all() {
+		if strings.HasPrefix(call, "service update ") || strings.HasPrefix(call, "service create ") || strings.HasPrefix(call, "service delete ") {
+			t.Errorf("service mutated before refusal: %s", call)
+		}
+	}
+	bindings, err := f.store.Bindings(ctx, "api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bindings) != 2 || bindings[0].Unit != 1 || bindings[1].Unit != 2 {
+		t.Fatalf("bindings = %+v, want both unit 1 and unit 2 kept", bindings)
+	}
+}

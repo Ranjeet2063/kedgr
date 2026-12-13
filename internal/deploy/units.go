@@ -42,6 +42,10 @@ func (c *Controller) surplusUnits(ctx context.Context, d *deployRun, bindings []
 			d.outcome.Err = "bound service unavailable"
 			return nil, false
 		}
+		if !ownedBinding(live.Spec, d.prepared.Request.Manifest.Project, c.Environment, b) {
+			d.outcome.Err = "bound service ownership changed"
+			return nil, false
+		}
 	}
 	return surplus, true
 }
