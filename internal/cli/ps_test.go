@@ -169,6 +169,155 @@ func TestPSMarksEveryServerRoles(t *testing.T) {
 	}
 }
 
+func TestPsShowsPerServer(t *testing.T) {
+	managed := true
+	four := uint64(4)
+	two := uint64(2)
+	apps := []api.App{
+		{
+			Managed:    &managed,
+			AppKey:     "api",
+			DockerName: "demo-prod-api-web",
+			Ref:        api.AppRef{Kind: "image", Name: "api"},
+			Roles: []api.Role{{
+				Name:        "web",
+				DockerName:  "demo-prod-api-web",
+				Desired:     &four,
+				Running:     4,
+				EveryServer: true,
+				PerServer:   2,
+				Replicas: []api.Replica{
+					{State: "running", Health: "healthy", Image: "ghcr.io/acme/api:v1", Server: "a2"},
+					{State: "running", Health: "healthy", Image: "ghcr.io/acme/api:v1", Server: "a3"},
+					{State: "running", Health: "healthy", Image: "ghcr.io/acme/api:v1", Server: "a2"},
+					{State: "running", Health: "healthy", Image: "ghcr.io/acme/api:v1", Server: "a3"},
+				},
+			}},
+		},
+		{
+			Managed:    &managed,
+			AppKey:     "short",
+			DockerName: "demo-prod-short-web",
+			Ref:        api.AppRef{Kind: "image", Name: "short"},
+			Roles: []api.Role{{
+				Name:        "web",
+				DockerName:  "demo-prod-short-web",
+				Desired:     &four,
+				Running:     2,
+				EveryServer: true,
+				PerServer:   2,
+				Replicas: []api.Replica{
+					{State: "running", Health: "healthy", Image: "ghcr.io/acme/short:v1", Server: "a2"},
+					{State: "running", Health: "healthy", Image: "ghcr.io/acme/short:v1", Server: "a3"},
+				},
+			}},
+		},
+		{
+			Managed:    &managed,
+			AppKey:     "one",
+			DockerName: "demo-prod-one-web",
+			Ref:        api.AppRef{Kind: "image", Name: "one"},
+			Roles: []api.Role{{
+				Name:        "web",
+				DockerName:  "demo-prod-one-web",
+				Desired:     &two,
+				Running:     2,
+				EveryServer: true,
+				Replicas: []api.Replica{
+					{State: "running", Health: "healthy", Image: "ghcr.io/acme/one:v1", Server: "a2"},
+					{State: "running", Health: "healthy", Image: "ghcr.io/acme/one:v1", Server: "a3"},
+				},
+			}},
+		},
+		{
+			Managed:    &managed,
+			AppKey:     "one-explicit",
+			DockerName: "demo-prod-one-explicit-web",
+			Ref:        api.AppRef{Kind: "image", Name: "one-explicit"},
+			Roles: []api.Role{{
+				Name:        "web",
+				DockerName:  "demo-prod-one-explicit-web",
+				Desired:     &two,
+				Running:     2,
+				EveryServer: true,
+				PerServer:   1,
+				Replicas: []api.Replica{
+					{State: "running", Health: "healthy", Image: "ghcr.io/acme/one:v1", Server: "a2"},
+					{State: "running", Health: "healthy", Image: "ghcr.io/acme/one:v1", Server: "a3"},
+				},
+			}},
+		},
+	}
+	payload, err := json.Marshal(apps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appPayload, err := json.Marshal(apps[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/apps/api") {
+			_, _ = w.Write(appPayload)
+			return
+		}
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+	cfg := ingressCLIConfig(t, srv.URL)
+
+	var textOut, errs bytes.Buffer
+	if code := Run([]string{"ps", "-e", "dev", "--config", cfg}, &textOut, &errs); code != 0 {
+		t.Fatalf("ps text exit %d: %s", code, &errs)
+	}
+	lines := map[string]string{}
+	for _, line := range strings.Split(textOut.String(), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) > 0 {
+			lines[fields[0]] = line
+		}
+	}
+	if !strings.Contains(lines["api"], "4/4 (2 per server)") {
+		t.Errorf("api line = %q, want 4/4 (2 per server)", lines["api"])
+	}
+	if !strings.Contains(lines["short"], "2/4 (2 per server)") {
+		t.Errorf("short line = %q, want 2/4 (2 per server)", lines["short"])
+	}
+	if !strings.Contains(lines["one"], "2/2 (one per server)") {
+		t.Errorf("one-unit line = %q, want 2/2 (one per server)", lines["one"])
+	}
+	if !strings.Contains(lines["one-explicit"], "2/2 (one per server)") || strings.Contains(lines["one-explicit"], "(1 per server)") {
+		t.Errorf("one-explicit line = %q, want 2/2 (one per server) without (1 per server)", lines["one-explicit"])
+	}
+
+	var jsonOut bytes.Buffer
+	errs.Reset()
+	if code := Run([]string{"ps", "-e", "dev", "--config", cfg, "--json"}, &jsonOut, &errs); code != 0 {
+		t.Fatalf("ps --json exit %d: %s", code, &errs)
+	}
+	var raw []map[string]any
+	if err := json.Unmarshal(jsonOut.Bytes(), &raw); err != nil {
+		t.Fatalf("unmarshal ps --json: %v\n%s", err, &jsonOut)
+	}
+	apiRole := raw[0]["roles"].([]any)[0].(map[string]any)
+	if apiRole["per_server"] != float64(2) {
+		t.Errorf("api role per_server = %v, want 2\n%s", apiRole["per_server"], &jsonOut)
+	}
+	oneRole := raw[2]["roles"].([]any)[0].(map[string]any)
+	if _, present := oneRole["per_server"]; present {
+		t.Errorf("one-unit role has unexpected per_server member:\n%s", &jsonOut)
+	}
+
+	var descOut bytes.Buffer
+	errs.Reset()
+	if code := Run([]string{"describe", "api", "-e", "dev", "--config", cfg}, &descOut, &errs); code != 0 {
+		t.Fatalf("describe exit %d: %s", code, &errs)
+	}
+	if !strings.Contains(descOut.String(), "per_server: 2") {
+		t.Errorf("describe text missing per_server: 2:\n%s", &descOut)
+	}
+}
+
 func TestPSWithV080Inventory(t *testing.T) {
 	body := `[{"ref":{"kind":"image","name":"old"},"roles":[{"name":"web"},{"name":"worker"}]},{"ref":{"kind":"swarm","name":"old-service"},"roles":[]},{"ref":{"kind":"compose","name":"old-project"},"roles":[]}]`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, body) }))

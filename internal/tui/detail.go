@@ -83,7 +83,10 @@ func (d *detailModel) content(st styles, now time.Time, w int) string {
 			rs = st.err
 		}
 		summary := fmt.Sprintf("%d/%d running", role.Running, desired)
-		if role.EveryServer {
+		switch {
+		case role.PerServer > 1:
+			summary += fmt.Sprintf(", %d per server", role.PerServer)
+		case role.EveryServer:
 			summary += ", one per server"
 		}
 		label := st.bold.Render(sanitize(role.Name)) + "  " + rs.Render(summary)
