@@ -130,6 +130,11 @@
   before the action it watches, and reads attributes such as the image from
   the event itself. A watcher started in the background can miss a one-shot
   event, and a live `docker inspect` fails once the container is gone.
+- `docker events --since` replays only the daemon's last 256 events, and
+  health-check exec events can fill that within a minute. To prove an event
+  did not happen, start a streaming watcher with `--since` before the action,
+  start a marker container after it, wait for the marker in the watcher's
+  output, then read the absence from that output. Scenario 112 does this.
 - Select alerts, webhooks and Telegram messages by text or kind before counting
   them. Host checks such as `public_ports` can send unrelated messages in CI.
   A failing scenario that stopped the agent leaves it stopped, so a new process
@@ -211,6 +216,11 @@
 - Prefer Compose or Docker's own output when predicting what it will do.
   When a prediction is unsure, treat it as unchanged so an unchanged deploy
   can proceed. Put this rule in the design before the first review.
+- Measure a claim about Swarm timing, such as when an update stops an old
+  task, with Kedgr's own update and restart settings, a health interval and
+  retry count that real apps use, and both an image that exits 0 on its stop
+  signal and one that is killed. A 1 s check with one retry made a failed
+  start-first release look as if it kept the old task (#563).
 - A plan must come out byte-identical when it is re-planned at approval time.
   Name services and image digests, never container ids.
   The gate asks a route for its plan out of band (`asPlan`), never by rewriting
@@ -223,6 +233,10 @@
   Blocking forbidigo checks request-body access and calls to `readBody` in
   agent production code; the shared decoder and approval gate have narrow
   exceptions.
+- A number from a request that sizes a loop, such as `per_server`, is bounded
+  by the accessor that reads it, so no caller depends on validation having run
+  first. Name checks run before `validateManifest`, and an `agent` token can
+  send any body, because the approval gate plans it before anyone approves.
 - Each manifest key is defined once, in `internal/manifest/keys.go`. The guide
   reference, `kedgr docs` and the JSON Schema are generated from it with
   `go generate`, and a test fails if they drift.
