@@ -61,7 +61,7 @@ func (a App) everyServer(r Role) bool {
 	return pl != nil && pl.EveryServer
 }
 
-// RoleUnits is how many Swarm services run role of app: per_server of an every_server image role, else 1.
+// RoleUnits is how many Swarm services run role of app: per_server of an every_server image role (1..MaxPerServer), else 1.
 func (m *Manifest) RoleUnits(app, role string) int {
 	a, ok := m.Apps[app]
 	if !ok || a.Kind != "image" {
@@ -79,7 +79,7 @@ func (a App) roleUnits(r Role) int {
 		return 1
 	}
 	pl := a.ownPlacement(r)
-	if pl != nil && pl.PerServer != nil && *pl.PerServer > 1 {
+	if pl != nil && pl.PerServer != nil && *pl.PerServer > 1 && *pl.PerServer <= MaxPerServer {
 		return *pl.PerServer
 	}
 	return 1

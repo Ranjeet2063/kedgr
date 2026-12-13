@@ -1611,3 +1611,77 @@ func TestRemoveDeletesEveryUnit(t *testing.T) {
 		}
 	}
 }
+
+func TestPlanBoundsHugePerServer(t *testing.T) {
+	ctx := context.Background()
+	admin := Actor{ID: "admin", Admin: true}
+	img := "ghcr.io/acme/api@sha256:" + strings.Repeat("1", 64)
+	const wantRange = "must be from 1 to 10"
+
+	t.Run("beyond bound does not claim unit 11", func(t *testing.T) {
+		f, _ := newEveryServerFixture(t, twoTierAPINodes())
+		f.ctrl.Foreign = func(context.Context) (Foreign, error) {
+			return Foreign{Claims: map[state.Claim]bool{
+				{Kind: state.ClaimService, Name: "demo-test-api-web-2"}:  true,
+				{Kind: state.ClaimService, Name: "demo-test-api-web-11"}: true,
+			}}, nil
+		}
+		eleven := 11
+		m := everyServerManifest(t, "", `,"placement":{"every_server":true,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
+		web := m.Apps["api"].Roles["web"]
+		web.Placement.PerServer = &eleven
+		m.Apps["api"].Roles["web"] = web
+		req := Request{DeployRequest: api.DeployRequest{Kind: "deploy", App: "api", Version: img, Manifest: m}}
+		claims, err := f.ctrl.effectiveNames(ctx, req)
+		if err != nil {
+			t.Fatalf("effectiveNames: %v", err)
+		}
+		if len(claims) != 2 {
+			t.Fatalf("effectiveNames(per_server=11) = %+v, want 2 (network + unit 1)", claims)
+		}
+		if _, err := f.ctrl.Plan(ctx, admin, req); err == nil || !strings.Contains(err.Error(), wantRange) {
+			t.Fatalf("Plan(per_server=11) = %v, want %q", err, wantRange)
+		}
+	})
+
+	t.Run("beyond bound does not trigger network clash on unit 11", func(t *testing.T) {
+		f, _ := newEveryServerFixture(t, twoTierAPINodes())
+		eleven := 11
+		m := everyServerManifest(t, "", `,"placement":{"every_server":true,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
+		web := m.Apps["api"].Roles["web"]
+		web.Placement.PerServer = &eleven
+		m.Apps["api"].Roles["web"] = web
+		m.Apps["api"].Roles["web-11"] = manifest.Role{
+			Command:   []string{"serve"},
+			Placement: &manifest.Placement{EveryServer: true, Labels: map[string]string{"tier": "api"}},
+			Health:    &manifest.Health{Test: []string{"CMD", "true"}},
+		}
+		req := Request{DeployRequest: api.DeployRequest{Kind: "deploy", App: "api", Version: img, Manifest: m}}
+		if _, err := f.ctrl.Plan(ctx, admin, req); err == nil || !strings.Contains(err.Error(), wantRange) {
+			t.Fatalf("Plan(per_server=11 with web-11) = %v, want %q", err, wantRange)
+		}
+	})
+
+	t.Run("huge per_server 4000000000 returns range refusal", func(t *testing.T) {
+		f, _ := newEveryServerFixture(t, twoTierAPINodes())
+		f.ctrl.Foreign = func(context.Context) (Foreign, error) {
+			return Foreign{Claims: map[state.Claim]bool{}}, nil
+		}
+		huge := 4_000_000_000
+		m := everyServerManifest(t, "", `,"placement":{"every_server":true,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
+		web := m.Apps["api"].Roles["web"]
+		web.Placement.PerServer = &huge
+		m.Apps["api"].Roles["web"] = web
+		req := Request{DeployRequest: api.DeployRequest{Kind: "deploy", App: "api", Version: img, Manifest: m}}
+		claims, err := f.ctrl.effectiveNames(ctx, req)
+		if err != nil {
+			t.Fatalf("effectiveNames: %v", err)
+		}
+		if len(claims) != 2 {
+			t.Fatalf("effectiveNames(per_server=4e9) returned %d claims (%+v), want 2 (network + unit 1)", len(claims), claims)
+		}
+		if _, err := f.ctrl.Plan(ctx, admin, req); err == nil || !strings.Contains(err.Error(), wantRange) {
+			t.Fatalf("Plan(per_server=4e9) = %v, want %q", err, wantRange)
+		}
+	})
+}

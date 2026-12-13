@@ -870,3 +870,40 @@ func TestPerServerNullIsRefused(t *testing.T) {
 		})
 	}
 }
+
+func TestRoleUnitsBoundsInvalidValues(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		perServer int
+		want      int
+	}{
+		{name: "zero", perServer: 0, want: 1},
+		{name: "negative", perServer: -1, want: 1},
+		{name: "one", perServer: 1, want: 1},
+		{name: "two", perServer: 2, want: 2},
+		{name: "max", perServer: MaxPerServer, want: MaxPerServer},
+		{name: "above max", perServer: MaxPerServer + 1, want: 1},
+		{name: "huge", perServer: 4_000_000_000, want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := tc.perServer
+			m := &Manifest{
+				Project: "demo",
+				Apps: map[string]App{
+					"api": {
+						Kind:  "image",
+						Image: "ghcr.io/acme/api",
+						Roles: map[string]Role{
+							"web": {
+								Placement: &Placement{EveryServer: true, PerServer: &n},
+							},
+						},
+					},
+				},
+			}
+			if got := m.RoleUnits("api", "web"); got != tc.want {
+				t.Errorf("RoleUnits(per_server=%d) = %d, want %d", tc.perServer, got, tc.want)
+			}
+		})
+	}
+}
