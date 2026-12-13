@@ -48,7 +48,7 @@ wait_for "s2 as a ready Swarm node" s2_ready || die "s2 did not become a ready n
 c9_net="$PROJECT-$ENVN-c9-$nonce"
 c9_a="$PROJECT-$ENVN-c9a-$nonce"
 c9_b="$PROJECT-$ENVN-c9b-$nonce"
-inside "$s1" docker network create --driver overlay --attachable "$c9_net" >/dev/null </dev/null || die "cannot create the C9 overlay"
+inside "$s1" docker network create --driver overlay --attachable --opt encrypted "$c9_net" >/dev/null </dev/null || die "cannot create the C9 overlay"
 inside "$s1" docker run -d --quiet --name "$c9_a" --network "$c9_net" "$web" >/dev/null </dev/null || die "cannot run the C9 container on s1"
 inside "$s2" docker run -d --quiet --name "$c9_b" --network "$c9_net" "$web" >/dev/null </dev/null || die "cannot run the C9 container on s2"
 addr_a=$(inside "$s1" docker inspect --format "{{(index .NetworkSettings.Networks \"$c9_net\").IPAddress}}" "$c9_a" </dev/null)
