@@ -302,7 +302,7 @@ create_environment_network() (
   flock -x "$lock" || return 1
   refuse_existing_fixture_name network "$name" || return 1
   printf 'network\t%s\n' "$name" >> "$E2E_ROOT/fixture-objects" || return 1
-  d network create --driver overlay --attachable --label "kedgr-e2e.fixture=$FIXTURE_ID" "$name" >/dev/null || return 1
+  d network create --driver overlay --attachable --opt encrypted --label "kedgr-e2e.fixture=$FIXTURE_ID" "$name" >/dev/null || return 1
 )
 
 # network_call bounds each Docker request by the same cleanup deadline.
