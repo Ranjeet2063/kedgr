@@ -6,7 +6,7 @@
 # Step 2 proves start-first health-before-die and sequential unit order across v2, v1 and restart without replacing services.
 # Step 3 raises to per_server: 3 (dry-run note, then deploy) keeping svc1/svc2 IDs.
 # Step 4 lowers to per_server: 1 and checks service remove events and die-after-healthy order.
-# Step 5 proves a failing health check rolls back without touching unit 2 and leaves both units healthy on v1.
+# Step 5 proves a failing health check pauses at the first failed start, keeps each server's unit-1 container running, leaves unit 2 untouched, and keeps both units healthy on v1.
 # Step 6 proves kedgr scale is refused with the new text and leaves both service versions unchanged.
 # Step 7 proves web-web answers over HTTP and tasks.web-web resolves to the exact four container addresses on the overlay.
 # Step 8 removes web and proves complete listing shows no service named $svc1*.
@@ -177,9 +177,10 @@ finish_event_watchers() {
 }
 
 write_per_server_manifest() {
-  local per_server=$1 health_mode=${2:-ok} timeout=${3:-} health_test deploy_block=""
+  local per_server=$1 health_mode=${2:-ok} timeout=${3:-} health_test deploy_block="" entrypoint_line=""
   if [ "$health_mode" = fail ]; then
     health_test='["CMD", "false"]'
+    entrypoint_line=$'        entrypoint: ["sh", "-c", "trap '\''exit 3'\'' TERM QUIT; tail -f /dev/null & wait"]\n'
   else
     health_test='["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/"]'
   fi
@@ -210,7 +211,7 @@ ${deploy_block}    placement:
         tier: api
     roles:
       web:
-        health:
+${entrypoint_line}        health:
           test: $health_test
           interval: 2s
           timeout: 2s
@@ -531,15 +532,19 @@ printf '%s\n' "$ps_text" >"$LOG/per-server-s4-ps.txt"
 expect_code "step 4: kedgr ps exits 0" 0 "$code" "$ps_text"
 expect_contains "step 4: kedgr ps shows 2/2 (one per server)" "$ps_text" "2/2 (one per server)"
 
-# Step 5: deploy per_server: 2 v1, then deploy v2 with a failing health check; prove rollback leaves unit 2
-# untouched and both units healthy on v1. Unit 1's own container IDs are not asserted because Swarm stops the
-# old task of the slot being updated under FailureAction=continue (fredimachado/kedgr#563).
+# Step 5: deploy per_server: 2 v1, then deploy v2 with a failing health check; prove Swarm pauses at the first
+# failed start so each server keeps its recorded unit-1 container, unit 2 stays untouched, and both units are healthy on v1.
 write_per_server_manifest 2
 out=$(cli deploy web --version "$WEB_V1_DIGEST" --manifest-dir "$mdir" </dev/null 2>&1); code=$?
 printf '%s\n' "$out" >"$LOG/per-server-s5-deploy-v1.out"
 expect_code "step 5: deploy per_server: 2 v1 succeeds" 0 "$code" "$out"
 [ "$code" -eq 0 ] || finish
 
+s5_c1_s2=$(one_container_id "$s2" "$svc1") || die "cannot record svc1 on s2 before step 5 failure"
+[ -n "$s5_c1_s2" ] || die "empty svc1 on s2 before step 5 failure"
+s5_c1_s3=$(one_container_id "$s3" "$svc1") || die "cannot record svc1 on s3 before step 5 failure"
+[ -n "$s5_c1_s3" ] || die "empty svc1 on s3 before step 5 failure"
+printf '  info step 5 before unit 1: s2=%s s3=%s\n' "$s5_c1_s2" "$s5_c1_s3"
 s5_c2_s2=$(one_container_id "$s2" "$svc2") || die "cannot record svc2 on s2 before step 5 failure"
 [ -n "$s5_c2_s2" ] || die "empty svc2 on s2 before step 5 failure"
 s5_c2_s3=$(one_container_id "$s3" "$svc2") || die "cannot record svc2 on s3 before step 5 failure"
@@ -551,6 +556,18 @@ s5_id2_before=$(service_id "$svc2") || die "cannot record svc2 ID before step 5 
 s5_ver2_before=$(service_version "$svc2") || die "cannot record svc2 version before step 5 failure"
 [ -n "$s5_ver2_before" ] || die "empty svc2 version before step 5 failure"
 
+failed_version_gone_on() {
+  local server=$1 target_svc=$2 ids id img
+  ids=$(complete_listing inside "$server" docker ps -q --no-trunc --filter "label=com.docker.swarm.service.name=$target_svc") || return 1
+  for id in $ids; do
+    img=$(complete_listing inside "$server" docker inspect --format '{{.Config.Image}}' "$id") || return 1
+    case "$img" in
+      *"$WEB_V2_DIGEST"*) return 1 ;;
+    esac
+  done
+  return 0
+}
+
 write_per_server_manifest 2 fail 25s
 start_event_watchers "s5"
 out=$(cli deploy web --version "$WEB_V2_DIGEST" --manifest-dir "$mdir" </dev/null 2>&1); code=$?
@@ -558,16 +575,38 @@ printf '%s\n' "$out" >"$LOG/per-server-s5-deploy-fail.out"
 expect_code "step 5: failing health check deploy exits 1" 1 "$code" "$out"
 expect_contains "step 5: failing deploy reports rolled_back state" "$out" "state: rolled_back"
 expect_contains "step 5: failing deploy reports rolled-back text" "$out" "error: rollout failed and was cleaned up"
+expect_contains "step 5: failing deploy gives up after 1 failed starts" "$out" "gave up after 1 failed starts"
+
+for srv in "$s2" "$s3"; do
+  if wait_for "step 5 ($srv): no container of the failed version runs" failed_version_gone_on "$srv" "$svc1"; then
+    pass "step 5 ($srv): no container of the failed version runs"
+  else
+    fail "step 5 ($srv): no container of the failed version runs" "timed out waiting for failed version to exit"
+  fi
+done
 
 if finish_event_watchers "step 5" "s5"; then
   for srv in "$s2" "$s3"; do
     events=$(cat "${watch_file_by_server[$srv]}") || die "cannot read watched events on $srv in step 5"
+    for recorded in "$s5_c1_s2" "$s5_c1_s3"; do
+      die_hit=$(awk -v id="$recorded" '$1 == "die" && $2 == id { print; exit }' <<<"$events")
+      expect_eq "step 5 ($srv): no die event for recorded unit-1 container $recorded" "" "$die_hit"
+    done
     for recorded in "$s5_c2_s2" "$s5_c2_s3"; do
       die_hit=$(awk -v id="$recorded" '$1 == "die" && $2 == id { print; exit }' <<<"$events")
       expect_eq "step 5 ($srv): no die event for recorded unit-2 container $recorded" "" "$die_hit"
     done
   done
 fi
+
+s5_c1_s2_after=$(one_container_id "$s2" "$svc1") || { fail "step 5: svc1 on s2 running after rollback" "expected 1 running container"; s5_c1_s2_after=""; }
+[ -n "$s5_c1_s2_after" ] || fail "step 5: svc1 on s2 running after rollback" "empty container ID"
+expect_eq "step 5: svc1 on s2 still runs recorded ID" "$s5_c1_s2" "$s5_c1_s2_after"
+
+s5_c1_s3_after=$(one_container_id "$s3" "$svc1") || { fail "step 5: svc1 on s3 running after rollback" "expected 1 running container"; s5_c1_s3_after=""; }
+[ -n "$s5_c1_s3_after" ] || fail "step 5: svc1 on s3 running after rollback" "empty container ID"
+expect_eq "step 5: svc1 on s3 still runs recorded ID" "$s5_c1_s3" "$s5_c1_s3_after"
+printf '  info step 5 after unit 1: s2=%s s3=%s\n' "$s5_c1_s2_after" "$s5_c1_s3_after"
 
 s5_c2_s2_after=$(one_container_id "$s2" "$svc2") || { fail "step 5: svc2 on s2 running after rollback" "expected 1 running container"; s5_c2_s2_after=""; }
 [ -n "$s5_c2_s2_after" ] || fail "step 5: svc2 on s2 running after rollback" "empty container ID"
