@@ -156,7 +156,7 @@ expect_eq "doctor docker_versions is ok on 3 servers" true \
 # Wait for the cluster monitor to store docker_versions (first run), then prove its server field is empty.
 docker_versions_row() {
   cli checks --cluster --json </dev/null 2>/dev/null |
-    jq -e '.[] | select(.name == "docker_versions" and (.server // "") == "")' >/dev/null
+    jq -e '.[] | select(.name == "docker_versions" and .server == "")' >/dev/null
 }
 wait_for "checks --cluster lists docker_versions with empty server" docker_versions_row ||
   die "checks --cluster did not list docker_versions with an empty server: $(cli checks --cluster --json </dev/null 2>&1)"
