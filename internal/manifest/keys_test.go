@@ -368,10 +368,12 @@ var everyServerManifest = strings.NewReplacer(
       labels:
         tier: worker
       every_server: true
+      per_server: 2
     roles:
       worker:
         placement:
           every_server: true
+          per_server: 2
 `,
 	`    replicas: 1
     placement:
