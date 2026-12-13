@@ -785,7 +785,7 @@ func TestPlanOfAnEveryServerRoleIgnoresNodeCount(t *testing.T) {
 }
 
 func TestScaleRefusesAnEveryServerRole(t *testing.T) {
-	const want = "the role runs on every matching server; change its placement in the manifest instead"
+	const want = "the role runs on every matching server; set placement.per_server in the manifest to change how many run on each server"
 	ctx := context.Background()
 	admin := Actor{ID: "admin", Admin: true}
 	img := "ghcr.io/acme/api@sha256:" + strings.Repeat("1", 64)
@@ -843,7 +843,7 @@ func TestScaleRefusesAnEveryServerRole(t *testing.T) {
 }
 
 func TestScaleKeepsRoleDiagnostics(t *testing.T) {
-	const want = "the role runs on every matching server; change its placement in the manifest instead"
+	const want = "the role runs on every matching server; set placement.per_server in the manifest to change how many run on each server"
 	ctx := context.Background()
 	admin := Actor{ID: "admin", Admin: true}
 	img := "ghcr.io/acme/api@sha256:" + strings.Repeat("1", 64)
