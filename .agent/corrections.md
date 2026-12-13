@@ -530,3 +530,12 @@
 - Proven: Dropping the network note, moving it after the Docker-build note, and changing the plain MTU comparison to refuse equality each fail the test.
 - Existing violations: 1 test coverage gap fixed, 0 baselined; production behavior already met the contract.
 - Follow-up: none.
+
+## 2026-12-13: Require complete packet captures before proving absence
+
+- Rule: In scenario 115, require final tcpdump statistics with zero kernel drops and equal captured/received counts before asserting packet absence or size, because lost packets cannot prove either.
+- Level: 1. The shared cap_stop refuses an incomplete capture before returning it to any of the three assertion blocks.
+- Enforced by: cap_stop in test/e2e/scenarios/115-encrypted-network.sh; the committed scenario runs through the real capture path.
+- Proven: A fixture accepted unequal counts before the guard and was rejected after it. Drop, missing-summary, missing-field and duplicate-summary fixtures were rejected; complete and singular-packet summaries passed.
+- Existing violations: 1 shared helper fixed, covering all 3 capture sites; 0 baselined. No other pcap capture helper was found in test/e2e.
+- Follow-up: none.

@@ -159,10 +159,22 @@ cap_seen_reply() {
   [ -n "$packets" ]
 }
 cap_stop() {
+  local summary="$LOG/encrypted-network-$capture_name-capture.log"
   wait_for "captured reply from api1" cap_seen_reply || die "capture missed the reply"
   inside "$pg_box" sh -c 'kill -INT "$(cat "$1")"' sh "$capture_pidfile" </dev/null || die "cannot stop tcpdump"
   wait "$capture_bg" || die "tcpdump failed"
   capture_bg=
+  if ! awk '
+    /^[0-9]+ packets? captured$/ {captured=$1; nc++}
+    /^[0-9]+ packets? received by filter$/ {received=$1; nr++}
+    /^[0-9]+ packets? dropped by kernel$/ {dropped=$1; nd++}
+    END {exit !(nc == 1 && nr == 1 && nd == 1 && dropped == 0 && captured == received)}
+  ' "$summary"; then
+    cat "$summary" >&2
+    die "capture $capture_name has missing statistics or packet loss"
+  fi
+  printf 'capture %s summary:\n' "$capture_name"
+  cat "$summary" || die "cannot read capture summary"
   inside "$pg_box" cat "$capture_file" </dev/null >"$LOG/encrypted-network-$capture_name.pcap" || die "cannot save capture"
 }
 
