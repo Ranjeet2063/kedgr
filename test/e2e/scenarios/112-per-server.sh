@@ -6,7 +6,7 @@
 # Step 2 proves start-first health-before-die and sequential unit order across v2, v1 and restart without replacing services.
 # Step 3 raises to per_server: 3 (dry-run note, then deploy) keeping svc1/svc2 IDs.
 # Step 4 lowers to per_server: 1 and checks service remove events and die-after-healthy order.
-# Step 5 proves a failing health check rolls back without killing any of the four running containers or changing svc2's spec.
+# Step 5 proves a failing health check rolls back without touching unit 2 and leaves both units healthy on v1.
 # Step 6 proves kedgr scale is refused with the new text and leaves both service versions unchanged.
 # Step 7 proves web-web answers over HTTP and tasks.web-web resolves to the exact four container addresses on the overlay.
 # Step 8 removes web and proves complete listing shows no service named $svc1*.
@@ -21,11 +21,27 @@ TWO_SERVERS_NAME="per-server"
 export HOME="$FS_HOME"
 . "$(dirname "$0")/../every-server-swarm.sh"
 
+declare -a watch_pids=()
+declare -a created_markers=()
+declare -A watch_pid_by_server=()
+declare -A watch_file_by_server=()
+declare -A watch_err_by_server=()
+watch_t0=""
+
 probe_ctr=""
 probe_ctr_created=0
 per_server_cleanup() {
-  local rc=$?
+  local rc=$? pid entry srv ctr
   trap - EXIT
+  for pid in "${watch_pids[@]}"; do
+    kill "$pid" >/dev/null 2>&1 || :
+    wait "$pid" >/dev/null 2>&1 || :
+  done
+  for entry in "${created_markers[@]}"; do
+    srv=${entry%%|*}
+    ctr=${entry#*|}
+    inside "$srv" docker rm -f "$ctr" >/dev/null 2>&1 </dev/null || :
+  done
   if [ "$probe_ctr_created" -eq 1 ] && [ -n "$probe_ctr" ]; then
     inside "$s2" docker rm -f "$probe_ctr" >/dev/null 2>&1 </dev/null || :
   fi
@@ -58,12 +74,101 @@ one_healthy_container_id() {
   printf '%s' "$ids"
 }
 
+# stop_one_watcher PID: stops one background docker events watcher and reaps it.
+stop_one_watcher() {
+  local pid=$1
+  [ -n "$pid" ] || return 0
+  kill "$pid" >/dev/null 2>&1 || :
+  wait "$pid" >/dev/null 2>&1 || :
+}
+
+# start_event_watchers TAG: starts streaming container-event watchers on s2 and s3 from a timestamp taken before
+# the action, so long event windows never lose events to Docker's 256-event replay buffer.
+start_event_watchers() {
+  local tag=$1 server evfile errfile pid
+  watch_t0=$(date -u +'%Y-%m-%dT%H:%M:%S.%NZ')
+  watch_pid_by_server=()
+  watch_file_by_server=()
+  watch_err_by_server=()
+  for server in "$s2" "$s3"; do
+    evfile="$LOG/per-server-${tag}-${server}.events"
+    errfile="$private/watch-${tag}-${server}.err"
+    : >"$evfile" || die "cannot create $evfile"
+    : >"$errfile" || die "cannot create $errfile"
+    inside "$server" docker events --since "$watch_t0" --filter type=container \
+      --format '{{.Action}} {{.Actor.ID}} {{or (index .Actor.Attributes "com.docker.swarm.service.name") (index .Actor.Attributes "name")}}' \
+      >"$evfile" 2>"$errfile" </dev/null &
+    pid=$!
+    watch_pid_by_server[$server]=$pid
+    watch_file_by_server[$server]=$evfile
+    watch_err_by_server[$server]=$errfile
+    watch_pids+=("$pid")
+  done
+}
+
+# finish_event_watchers LABEL TAG: emits one throwaway marker container on each server, waits for its die event in
+# the server's watcher file (proving the stream covered the whole window), then stops the watcher and checks stderr.
+finish_event_watchers() {
+  local label=$1 tag=$2 server srv_tag pid evfile errfile mark existing marker_line ok=0
+  for server in "$s2" "$s3"; do
+    if [ "$server" = "$s2" ]; then srv_tag="s2"; else srv_tag="s3"; fi
+    pid=${watch_pid_by_server[$server]:-}
+    evfile=${watch_file_by_server[$server]:-}
+    errfile=${watch_err_by_server[$server]:-}
+    mark="$PROJECT-$ENVN-mark-${tag}-${srv_tag}-${nonce}"
+
+    existing=$(complete_listing inside "$server" docker ps -aq --no-trunc --filter "name=^/${mark}\$") || {
+      stop_one_watcher "$pid"
+      fail "$label ($server): list containers before marker $mark" "listing failed"
+      ok=1
+      continue
+    }
+    if [ -n "$existing" ]; then
+      stop_one_watcher "$pid"
+      fail "$label ($server): marker container $mark does not pre-exist" "already exists: $existing"
+      ok=1
+      continue
+    fi
+
+    created_markers+=("$server|$mark")
+    if ! inside "$server" docker run --name "$mark" --entrypoint true "$REG/e2e/web@$WEB_V1_DIGEST" >/dev/null </dev/null; then
+      inside "$server" docker rm -f "$mark" >/dev/null 2>&1 </dev/null || :
+      stop_one_watcher "$pid"
+      fail "$label ($server): emit marker container $mark" "docker run failed"
+      ok=1
+      continue
+    fi
+    inside "$server" docker rm -f "$mark" >/dev/null 2>&1 </dev/null || :
+
+    marker_seen() { grep -Eq "^die [0-9a-f]+ ${mark}$" "$evfile"; }
+    if wait_for "$label ($server) marker $mark" marker_seen; then
+      marker_line=$(grep -m1 -E "^die [0-9a-f]+ ${mark}$" "$evfile")
+      stop_one_watcher "$pid"
+      if [ -s "$errfile" ]; then
+        fail "$label ($server): watcher closed cleanly without stderr" "$(cat "$errfile")"
+        ok=1
+      else
+        pass "$label ($server): watcher closed by marker ($marker_line)"
+      fi
+    else
+      stop_one_watcher "$pid"
+      fail "$label ($server): watcher saw marker $mark" "marker never appeared in $evfile"
+      detail_block "$(cat "$evfile" "$errfile" 2>/dev/null)"
+      ok=1
+    fi
+  done
+  return "$ok"
+}
+
 write_per_server_manifest() {
-  local per_server=$1 health_mode=${2:-ok} health_test
+  local per_server=$1 health_mode=${2:-ok} timeout=${3:-} health_test deploy_block=""
   if [ "$health_mode" = fail ]; then
     health_test='["CMD", "false"]'
   else
     health_test='["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/"]'
+  fi
+  if [ -n "$timeout" ]; then
+    deploy_block=$(printf '    deploy:\n      deploy_timeout: %s' "$timeout")$'\n'
   fi
   cat >"$mdir/kedgr.yml" <<YML
 project: $PROJECT
@@ -82,7 +187,7 @@ apps:
   web:
     kind: image
     image: $REG/e2e/web
-    placement:
+${deploy_block}    placement:
       every_server: true
       per_server: $per_server
       labels:
@@ -107,7 +212,7 @@ check_units_start_first() {
   local -a svcs
   read -r -a svcs <<<"$svcs_str"
   local -A old_ids=()
-  local svc server cid since until out code tag ev_code events
+  local svc server cid out code tag evfile events
   local start_count new_id start_line healthy_line die_line after_id prev_healthy_line prev_svc
 
   for svc in "${svcs[@]}"; do
@@ -118,21 +223,20 @@ check_units_start_first() {
     done
   done
 
-  since=$(date -u +'%Y-%m-%dT%H:%M:%S.%NZ')
-  out=$("$@" </dev/null 2>&1); code=$?
-  until=$(date -u +'%Y-%m-%dT%H:%M:%S.%NZ')
   tag=$(printf '%s' "$label" | tr ' /:' '---')
+  start_event_watchers "$tag"
+  out=$("$@" </dev/null 2>&1); code=$?
   printf '%s\n' "$out" >"$LOG/per-server-${tag}.out"
+  if ! finish_event_watchers "$label" "$tag"; then
+    expect_code "$label: action exits 0" 0 "$code" "$out"
+    return
+  fi
   expect_code "$label: action exits 0" 0 "$code" "$out"
   [ "$code" -eq 0 ] || return
 
   for server in "$s2" "$s3"; do
-    events=$(complete_listing inside "$server" docker events --since "$since" --until "$until" \
-      --filter type=container \
-      --format '{{.Action}} {{.Actor.ID}} {{index .Actor.Attributes "com.docker.swarm.service.name"}}'); ev_code=$?
-    printf '%s\n' "$events" >"$LOG/per-server-${tag}-${server}.events"
-    expect_code "$label ($server): list container events" 0 "$ev_code" "$events"
-    [ "$ev_code" -eq 0 ] || continue
+    evfile=${watch_file_by_server[$server]}
+    events=$(cat "$evfile") || { fail "$label ($server): read watched events" "cannot read $evfile"; continue; }
 
     prev_healthy_line=""
     prev_svc=""
@@ -325,7 +429,7 @@ printf '%s\n' "$ps_text" >"$LOG/per-server-s3-ps.txt"
 expect_code "step 3: kedgr ps exits 0" 0 "$code" "$ps_text"
 expect_contains "step 3: kedgr ps shows 6/6 (3 per server)" "$ps_text" "6/6 (3 per server)"
 
-# Step 4: set per_server: 1, deploy v1.
+# Step 4: set per_server: 1, deploy v1; wait for surplus containers to stop before closing watchers.
 id1_s4_before=$(service_id "$svc1") || die "cannot read svc1 ID before step 4"
 [ -n "$id1_s4_before" ] || die "empty svc1 ID before step 4"
 old_s1_s2=$(one_container_id "$s2" "$svc1") || die "cannot record svc1 container on s2 before step 4"
@@ -338,41 +442,60 @@ old_s3_s3=$(one_container_id "$s3" "$svc3") || die "cannot record svc3 container
 [ -n "$old_s3_s3" ] || die "empty svc3 container on s3 before step 4"
 
 write_per_server_manifest 1
-s4_since=$(date -u +'%Y-%m-%dT%H:%M:%S.%NZ')
+start_event_watchers "s4"
+s4_since=$watch_t0
 out=$(cli deploy web --version "$WEB_V1_DIGEST" --manifest-dir "$mdir" </dev/null 2>&1); code=$?
 s4_until=$(date -u +'%Y-%m-%dT%H:%M:%S.%NZ')
 printf '%s\n' "$out" >"$LOG/per-server-s4-deploy.out"
 expect_code "step 4: deploy per_server: 1 v1 succeeds" 0 "$code" "$out"
-[ "$code" -eq 0 ] || finish
+if [ "$code" -ne 0 ]; then
+  finish_event_watchers "step 4" "s4" || :
+  finish
+fi
+
+surplus_containers_gone() {
+  local srv s cids
+  for srv in "$s2" "$s3"; do
+    for s in "$svc2" "$svc3"; do
+      cids=$(complete_listing inside "$srv" docker ps -q --filter "label=com.docker.swarm.service.name=$s") || return 1
+      [ -z "$cids" ] || return 1
+    done
+  done
+  return 0
+}
+if wait_for "step 4 surplus containers stopped on s2 and s3" surplus_containers_gone; then
+  pass "step 4: surplus containers of svc2 and svc3 stopped on s2 and s3"
+else
+  fail "step 4: surplus containers of svc2 and svc3 stopped on s2 and s3" "timed out waiting for surplus containers to stop"
+fi
+
+if finish_event_watchers "step 4" "s4"; then
+  for srv in "$s2" "$s3"; do
+    if [ "$srv" = "$s2" ]; then old_s1=$old_s1_s2; old_s3=$old_s3_s2; else old_s1=$old_s1_s3; old_s3=$old_s3_s3; fi
+    events=$(cat "${watch_file_by_server[$srv]}") || die "cannot read watched events on $srv in step 4"
+    new_s1=$(awk -v s="$svc1" '$1 == "start" && NF == 3 && $3 == s { print $2; exit }' <<<"$events")
+    if [ -z "$new_s1" ] || [ "$new_s1" = "$old_s1" ]; then
+      fail "step 4 ($srv): new svc1 container started" "old='$old_s1' new='$new_s1'"
+      detail_block "$events"
+      continue
+    fi
+    healthy_s1_line=$(awk -v target="health_status: healthy $new_s1 $svc1" '$0 == target { print NR; exit }' <<<"$events")
+    die_s3_line=$(awk -v target="die $old_s3 $svc3" '$0 == target { print NR; exit }' <<<"$events")
+    if [ -n "$healthy_s1_line" ] && [ -n "$die_s3_line" ] && [ "$healthy_s1_line" -lt "$die_s3_line" ]; then
+      pass "step 4 ($srv): svc1 healthy($new_s1)@$healthy_s1_line before svc3 die($old_s3)@$die_s3_line"
+    else
+      fail "step 4 ($srv): svc3 die after svc1 healthy" \
+        "healthy_s1='${healthy_s1_line:-missing}' die_s3='${die_s3_line:-missing}' new_s1=$new_s1 old_s3=$old_s3"
+      detail_block "$events"
+    fi
+  done
+fi
 
 rm_events=$(complete_listing inside "$s1" docker events --since "$s4_since" --until "$s4_until" \
   --filter type=service --filter event=remove --format '{{index .Actor.Attributes "name"}}') || die "cannot list service remove events in step 4"
 printf '%s\n' "$rm_events" >"$LOG/per-server-s4-service-remove.events"
 rm_sorted=$(printf '%s\n' "$rm_events" | awk 'NF' | sort)
 expect_eq "step 4: service remove events name exactly svc2 and svc3" "$(printf '%s\n%s' "$svc2" "$svc3")" "$rm_sorted"
-
-for srv in "$s2" "$s3"; do
-  if [ "$srv" = "$s2" ]; then old_s1=$old_s1_s2; old_s3=$old_s3_s2; else old_s1=$old_s1_s3; old_s3=$old_s3_s3; fi
-  events=$(complete_listing inside "$srv" docker events --since "$s4_since" --until "$s4_until" \
-    --filter type=container \
-    --format '{{.Action}} {{.Actor.ID}} {{index .Actor.Attributes "com.docker.swarm.service.name"}}') || die "cannot list container events on $srv in step 4"
-  printf '%s\n' "$events" >"$LOG/per-server-s4-${srv}.events"
-  new_s1=$(awk -v s="$svc1" '$1 == "start" && NF == 3 && $3 == s { print $2; exit }' <<<"$events")
-  if [ -z "$new_s1" ] || [ "$new_s1" = "$old_s1" ]; then
-    fail "step 4 ($srv): new svc1 container started" "old='$old_s1' new='$new_s1'"
-    detail_block "$events"
-    continue
-  fi
-  healthy_s1_line=$(awk -v target="health_status: healthy $new_s1 $svc1" '$0 == target { print NR; exit }' <<<"$events")
-  die_s3_line=$(awk -v target="die $old_s3 $svc3" '$0 == target { print NR; exit }' <<<"$events")
-  if [ -n "$healthy_s1_line" ] && [ -n "$die_s3_line" ] && [ "$healthy_s1_line" -lt "$die_s3_line" ]; then
-    pass "step 4 ($srv): svc1 healthy($new_s1)@$healthy_s1_line before svc3 die($old_s3)@$die_s3_line"
-  else
-    fail "step 4 ($srv): svc3 die after svc1 healthy" \
-      "healthy_s1='${healthy_s1_line:-missing}' die_s3='${die_s3_line:-missing}' new_s1=$new_s1 old_s3=$old_s3"
-    detail_block "$events"
-  fi
-done
 
 svcs_s4=$(list_web_services) || die "cannot list web services after step 4"
 expect_eq "step 4: services are exactly svc1" "$svc1" "$svcs_s4"
@@ -385,17 +508,15 @@ printf '%s\n' "$ps_text" >"$LOG/per-server-s4-ps.txt"
 expect_code "step 4: kedgr ps exits 0" 0 "$code" "$ps_text"
 expect_contains "step 4: kedgr ps shows 2/2 (one per server)" "$ps_text" "2/2 (one per server)"
 
-# Step 5: deploy per_server: 2 v1, then deploy v2 with a failing health check; prove rollback keeps all 4 containers alive.
+# Step 5: deploy per_server: 2 v1, then deploy v2 with a failing health check; prove rollback leaves unit 2
+# untouched and both units healthy on v1. Unit 1's own container IDs are not asserted because Swarm stops the
+# old task of the slot being updated under FailureAction=continue (fredimachado/kedgr#563).
 write_per_server_manifest 2
 out=$(cli deploy web --version "$WEB_V1_DIGEST" --manifest-dir "$mdir" </dev/null 2>&1); code=$?
 printf '%s\n' "$out" >"$LOG/per-server-s5-deploy-v1.out"
 expect_code "step 5: deploy per_server: 2 v1 succeeds" 0 "$code" "$out"
 [ "$code" -eq 0 ] || finish
 
-s5_c1_s2=$(one_container_id "$s2" "$svc1") || die "cannot record svc1 on s2 before step 5 failure"
-[ -n "$s5_c1_s2" ] || die "empty svc1 on s2 before step 5 failure"
-s5_c1_s3=$(one_container_id "$s3" "$svc1") || die "cannot record svc1 on s3 before step 5 failure"
-[ -n "$s5_c1_s3" ] || die "empty svc1 on s3 before step 5 failure"
 s5_c2_s2=$(one_container_id "$s2" "$svc2") || die "cannot record svc2 on s2 before step 5 failure"
 [ -n "$s5_c2_s2" ] || die "empty svc2 on s2 before step 5 failure"
 s5_c2_s3=$(one_container_id "$s3" "$svc2") || die "cannot record svc2 on s3 before step 5 failure"
@@ -407,34 +528,40 @@ s5_id2_before=$(service_id "$svc2") || die "cannot record svc2 ID before step 5 
 s5_ver2_before=$(service_version "$svc2") || die "cannot record svc2 version before step 5 failure"
 [ -n "$s5_ver2_before" ] || die "empty svc2 version before step 5 failure"
 
-write_per_server_manifest 2 fail
-s5_since=$(date -u +'%Y-%m-%dT%H:%M:%S.%NZ')
+write_per_server_manifest 2 fail 25s
+start_event_watchers "s5"
 out=$(cli deploy web --version "$WEB_V2_DIGEST" --manifest-dir "$mdir" </dev/null 2>&1); code=$?
-s5_until=$(date -u +'%Y-%m-%dT%H:%M:%S.%NZ')
 printf '%s\n' "$out" >"$LOG/per-server-s5-deploy-fail.out"
 expect_code "step 5: failing health check deploy exits 1" 1 "$code" "$out"
-expect_contains "step 5: failing deploy reports rolled_back" "$out" "state: rolled_back"
+expect_contains "step 5: failing deploy reports rolled_back state" "$out" "state: rolled_back"
+expect_contains "step 5: failing deploy reports rolled-back text" "$out" "error: rollout failed and was cleaned up"
 
-for srv in "$s2" "$s3"; do
-  events=$(complete_listing inside "$srv" docker events --since "$s5_since" --until "$s5_until" \
-    --filter type=container \
-    --format '{{.Action}} {{.Actor.ID}} {{index .Actor.Attributes "com.docker.swarm.service.name"}}') || die "cannot list container events on $srv in step 5"
-  printf '%s\n' "$events" >"$LOG/per-server-s5-${srv}.events"
-  for recorded in "$s5_c1_s2" "$s5_c1_s3" "$s5_c2_s2" "$s5_c2_s3"; do
-    die_hit=$(awk -v id="$recorded" '$1 == "die" && $2 == id { print; exit }' <<<"$events")
-    expect_eq "step 5 ($srv): no die event for recorded container $recorded" "" "$die_hit"
+if finish_event_watchers "step 5" "s5"; then
+  for srv in "$s2" "$s3"; do
+    events=$(cat "${watch_file_by_server[$srv]}") || die "cannot read watched events on $srv in step 5"
+    for recorded in "$s5_c2_s2" "$s5_c2_s3"; do
+      die_hit=$(awk -v id="$recorded" '$1 == "die" && $2 == id { print; exit }' <<<"$events")
+      expect_eq "step 5 ($srv): no die event for recorded unit-2 container $recorded" "" "$die_hit"
+    done
   done
-done
+fi
 
-expect_eq "step 5: svc1 on s2 still runs recorded ID" "$s5_c1_s2" "$(one_container_id "$s2" "$svc1" || true)"
-expect_eq "step 5: svc1 on s3 still runs recorded ID" "$s5_c1_s3" "$(one_container_id "$s3" "$svc1" || true)"
-expect_eq "step 5: svc2 on s2 still runs recorded ID" "$s5_c2_s2" "$(one_container_id "$s2" "$svc2" || true)"
-expect_eq "step 5: svc2 on s3 still runs recorded ID" "$s5_c2_s3" "$(one_container_id "$s3" "$svc2" || true)"
+s5_c2_s2_after=$(one_container_id "$s2" "$svc2") || { fail "step 5: svc2 on s2 running after rollback" "expected 1 running container"; s5_c2_s2_after=""; }
+[ -n "$s5_c2_s2_after" ] || fail "step 5: svc2 on s2 running after rollback" "empty container ID"
+expect_eq "step 5: svc2 on s2 still runs recorded ID" "$s5_c2_s2" "$s5_c2_s2_after"
+
+s5_c2_s3_after=$(one_container_id "$s3" "$svc2") || { fail "step 5: svc2 on s3 running after rollback" "expected 1 running container"; s5_c2_s3_after=""; }
+[ -n "$s5_c2_s3_after" ] || fail "step 5: svc2 on s3 running after rollback" "empty container ID"
+expect_eq "step 5: svc2 on s3 still runs recorded ID" "$s5_c2_s3" "$s5_c2_s3_after"
 
 for s in "$svc1" "$svc2"; do
   spec=$(complete_listing inside "$s1" docker service inspect --format '{{json .Spec}}' "$s") || die "cannot inspect $s spec after step 5"
   expect_contains "step 5: $s spec holds v1 digest" "$spec" "$WEB_V1_DIGEST"
   expect_not_contains "step 5: $s spec does not hold v2 digest" "$spec" "$WEB_V2_DIGEST"
+  for srv in "$s2" "$s3"; do
+    cid=$(one_healthy_container_id "$srv" "$s") || { fail "step 5: one healthy container for $s on $srv after rollback" "missing or unhealthy"; continue; }
+    pass "step 5: one healthy container for $s on $srv after rollback ($cid)"
+  done
 done
 s5_id1_after=$(service_id "$svc1") || die "cannot read svc1 ID after step 5"
 [ -n "$s5_id1_after" ] || die "empty svc1 ID after step 5"
