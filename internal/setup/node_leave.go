@@ -21,6 +21,48 @@ const (
 	leaveDownInterval = 1 * time.Second
 )
 
+// resolveLeaveNode asks the agent's server for this server's node, matching a registration made under its Kedgr
+// address or, when that differs, its Swarm address.
+func (s *Session) resolveLeaveNode(ctx context.Context) (swarmjoin.NodeResolveReply, error) {
+	reply, err := resolveManagerNode(ctx, s.agentR, s.Opts.Server, s.nodeAPIAddr())
+	if err != nil {
+		return swarmjoin.NodeResolveReply{}, err
+	}
+	if s.swarmAddr() == s.nodeAPIAddr() {
+		return reply, nil
+	}
+	other, err := resolveManagerNode(ctx, s.agentR, s.Opts.Server, s.swarmAddr())
+	if err != nil {
+		return swarmjoin.NodeResolveReply{}, err
+	}
+	return mergeNodeResolve(reply, other), nil
+}
+
+// mergeNodeResolve is the union of two replies by node ID: Registered and InSwarm are or-ed; the result is ambiguous
+// when either is, or when it holds more than one match.
+func mergeNodeResolve(a, b swarmjoin.NodeResolveReply) swarmjoin.NodeResolveReply {
+	out := swarmjoin.NodeResolveReply{Matches: []swarmjoin.NodeResolveMatch{}, Ambiguous: a.Ambiguous || b.Ambiguous}
+	seen := make(map[string]int)
+	for _, reply := range []swarmjoin.NodeResolveReply{a, b} {
+		for _, match := range reply.Matches {
+			if i, ok := seen[match.NodeID]; ok {
+				prev := out.Matches[i]
+				if !prev.InSwarm && match.InSwarm {
+					out.Matches[i] = match
+				}
+				out.Matches[i].InSwarm = prev.InSwarm || match.InSwarm
+				out.Matches[i].Registered = prev.Registered || match.Registered
+				out.Matches[i].Agent = prev.Agent || match.Agent
+				continue
+			}
+			seen[match.NodeID] = len(out.Matches)
+			out.Matches = append(out.Matches, match)
+		}
+	}
+	out.Ambiguous = out.Ambiguous || len(out.Matches) > 1
+	return out
+}
+
 // LeaveSteps are the steps of kedgr setup -e ENV --server NAME --leave for a non-agent server.
 func LeaveSteps() []Step {
 	return []Step{
@@ -73,7 +115,7 @@ func leaveClusterStep(ctx context.Context, s *Session) (string, string, error) {
 		if err != nil {
 			return "", "", preserveTransport(err, "could not read this server's Swarm node ID")
 		}
-		reply, err := resolveManagerNode(ctx, s.agentR, s.Opts.Server, s.nodeAdvertiseAddr())
+		reply, err := s.resolveLeaveNode(ctx)
 		if err != nil {
 			return "", "", err
 		}
@@ -104,7 +146,7 @@ func leaveClusterStep(ctx context.Context, s *Session) (string, string, error) {
 		return status, detail, nil
 
 	case "inactive":
-		reply, err := resolveManagerNode(ctx, s.agentR, s.Opts.Server, s.nodeAdvertiseAddr())
+		reply, err := s.resolveLeaveNode(ctx)
 		if err != nil {
 			return "", "", err
 		}
@@ -337,7 +379,7 @@ func waitForVerifiedNodeDown(ctx context.Context, s *Session) (bool, error) {
 func waitForVerifiedNodeDownWithMessage(ctx context.Context, s *Session, timeoutMsg string) (bool, error) {
 	deadline := time.Now().Add(leaveDownTimeout)
 	for {
-		reply, err := resolveManagerNode(ctx, s.agentR, s.Opts.Server, s.nodeAdvertiseAddr())
+		reply, err := s.resolveLeaveNode(ctx)
 		if err != nil {
 			return false, err
 		}

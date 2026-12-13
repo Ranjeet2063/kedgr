@@ -28,7 +28,23 @@ const (
 	pendingRotationSuffix = "; a join token rotation is pending"
 )
 
-func (s *Session) nodeAdvertiseAddr() string {
+// swarmAddr is the address Swarm advertises for this server: SwarmIP, else ListenIP, else DefaultListenIP; "" when none.
+func (s *Session) swarmAddr() string {
+	ip := s.Opts.SwarmIP
+	if ip == nil {
+		ip = s.Opts.ListenIP
+	}
+	if ip == nil {
+		ip = s.Opts.DefaultListenIP
+	}
+	if ip == nil {
+		return ""
+	}
+	return ip.String()
+}
+
+// nodeAPIAddr is the address this server's Kedgr API uses: DefaultListenIP, else ListenIP; "" when none.
+func (s *Session) nodeAPIAddr() string {
 	ip := s.Opts.DefaultListenIP
 	if ip == nil {
 		ip = s.Opts.ListenIP
@@ -141,7 +157,7 @@ func nodePreflightStep(ctx context.Context, s *Session) (string, string, error) 
 	if err != nil {
 		return "", "", err
 	}
-	underlayMTU, err := readUnderlayMTU(ctx, s.R, s.helperBin(), s.nodeAdvertiseAddr())
+	underlayMTU, err := readUnderlayMTU(ctx, s.R, s.helperBin(), s.swarmAddr())
 	if err != nil {
 		return "", "", err
 	}
@@ -317,7 +333,7 @@ func readAppliedPlacements(ctx context.Context, r Runner, id scope.ID, stateDir 
 // nodeSwarmStep joins the server to the cluster's Swarm, relaying only an RSA-OAEP-wrapped join token
 // between the agent server's join-token helper and the joining server's swarm-join helper.
 func nodeSwarmStep(ctx context.Context, s *Session) (string, string, error) {
-	advertise := s.nodeAdvertiseAddr()
+	advertise := s.swarmAddr()
 	role := s.joinRole()
 	if s.freshDocker {
 		s.Log.Would(shellQuote(s.helperBin()) + " agent join-key")
@@ -557,7 +573,7 @@ func nodeLabelStep(ctx context.Context, s *Session) (string, string, error) {
 	if s.Opts.Server == "" {
 		return StatusSkipped, "no manifest server name", nil
 	}
-	addr := s.nodeAdvertiseAddr()
+	addr := s.swarmAddr()
 	if addr == "" {
 		return "", "", errors.New("could not determine the server address for node labeling")
 	}

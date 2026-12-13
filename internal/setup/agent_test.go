@@ -26,6 +26,7 @@ import (
 	"kedgr/internal/dialtest"
 	"kedgr/internal/keywrap"
 	"kedgr/internal/setuptest"
+	"kedgr/internal/swarmjoin"
 )
 
 // call is one script the fake server received, with what arrived on its standard input.
@@ -57,6 +58,7 @@ type agentFake struct {
 	handoff          []byte       // what kedgr agent handoff-state prints
 
 	calls    []call
+	changes  []string
 	restarts int
 }
 
@@ -68,6 +70,9 @@ func (f *agentFake) Run(ctx context.Context, script string, stdin io.Reader) (Re
 		in, _ = io.ReadAll(stdin)
 	}
 	f.calls = append(f.calls, call{script, in})
+	if agentChange(script) {
+		f.changes = append(f.changes, script)
+	}
 	hash := func(b []byte) string { sum := sha256.Sum256(b); return hex.EncodeToString(sum[:]) }
 	switch {
 	case strings.HasPrefix(script, "# read handoff state"):
@@ -923,6 +928,36 @@ func TestConfigOwnerAndModeAreRepairedInPlace(t *testing.T) {
 
 func TestResolveListen(t *testing.T) {
 	exe := elfFile(t, emX86)
+	t.Run("first install listens on kedgr_address", func(t *testing.T) {
+		f := freshAgentServer(t)
+		s := agentSession(t, f, exe, false, func(o *Options) {
+			o.ListenIP, o.ListenPort = nil, 0
+			o.DefaultListenIP = net.ParseIP("100.64.0.5")
+			o.SwarmIP = net.ParseIP("10.0.0.5")
+		})
+		if err := s.resolveListen(t.Context(), nil); err != nil {
+			t.Fatal(err)
+		}
+		if got := s.Opts.listen(); got != "100.64.0.5:7710" {
+			t.Fatalf("listen = %q", got)
+		}
+	})
+	t.Run("refuses an agent on address when kedgr_address is set", func(t *testing.T) {
+		f := setUpAgent(t, exe)
+		s := agentSession(t, f, exe, false, func(o *Options) {
+			o.ListenIP, o.ListenPort = nil, 0
+			o.DefaultListenIP = net.ParseIP("100.64.0.5")
+			o.SwarmIP = net.ParseIP(listenIP)
+		})
+		err := s.resolveListen(t.Context(), nil)
+		want := "the agent listens on " + listenIP + ":7710, not on the manifest's kedgr_address 100.64.0.5: setup does not move the agent; see \"Move the agent API to kedgr_address\" in the user guide"
+		if err == nil || err.Error() != want {
+			t.Fatalf("got %v, want %s", err, want)
+		}
+		if len(f.changes) != 0 {
+			t.Fatalf("server changed before refusal: %q", f.changes)
+		}
+	})
 	t.Run("defaults from the manifest address", func(t *testing.T) {
 		f := freshAgentServer(t)
 		s := agentSession(t, f, exe, false, func(o *Options) {
@@ -971,7 +1006,7 @@ func TestResolveListen(t *testing.T) {
 			o.DefaultListenIP = net.ParseIP("10.0.0.6")
 		})
 		err := s.resolveListen(context.Background(), nil)
-		want := "the agent listens on " + listenIP + ":7710, not on the manifest's address 10.0.0.6: correct the server's address in the manifest"
+		want := "the agent listens on " + listenIP + ":7710, not on the manifest's address 10.0.0.6: correct the server's address in the manifest, or set kedgr_address when the agent listens on another address than Docker Swarm uses"
 		if err == nil || err.Error() != want {
 			t.Fatalf("got %v", err)
 		}
@@ -997,6 +1032,30 @@ func TestResolveListen(t *testing.T) {
 			t.Fatalf("got %+v", got)
 		}
 	})
+}
+
+func TestLabelUsesTheSwarmAddress(t *testing.T) {
+	var got swarmjoin.LabelRequest
+	r := &funcRunner{run: func(script string, stdin io.Reader) Result {
+		if script != shellQuote(binPath)+" agent node-label" {
+			t.Fatalf("unexpected script %q", script)
+		}
+		if err := json.NewDecoder(stdin).Decode(&got); err != nil {
+			t.Fatal(err)
+		}
+		return Result{Stdout: []byte(`{"labels":["kedgr.server=pg"]}`)}
+	}}
+	s := &Session{R: r, F: &Facts{}, Opts: Options{
+		Server: "pg", ListenIP: net.ParseIP("100.64.0.5"),
+		DefaultListenIP: net.ParseIP("100.64.0.5"), SwarmIP: net.ParseIP("10.0.0.5"),
+	}}
+	status, _, err := labelStep(t.Context(), s)
+	if err != nil || status != StatusOK {
+		t.Fatalf("status=%q error=%v", status, err)
+	}
+	if got.Address != "10.0.0.5" || got.Server != "pg" {
+		t.Fatalf("label request = %+v", got)
+	}
 }
 
 func TestListenRules(t *testing.T) {

@@ -24,6 +24,7 @@ official script" step runs for real. Docker and Swarm run nested inside it.
 ./fakeserver.sh build                 # image berthy-fakeserver:debian12
 ./fakeserver.sh start NAME [IP]       # create/start; waits for systemd and sshd
 ./fakeserver.sh ip NAME
+./fakeserver.sh second-address NAME  # attach a second bridge and print its address
 ./fakeserver.sh ssh NAME CMD...       # ssh as ops through the fixture ssh config
 ./fakeserver.sh exec NAME CMD...      # docker exec, bypassing ssh
 ./fakeserver.sh install-docker NAME   # run get.docker.com inside, enable docker
@@ -36,6 +37,14 @@ official script" step runs for real. Docker and Swarm run nested inside it.
 subnet is used (`172.31.250.0/24`, gateway `.1`, network `berthy-fakeservers`);
 a restarted server keeps its address. Override with `FS_SUBNET`, `FS_GATEWAY`,
 `FS_NETWORK`, `FS_IMAGE`.
+
+`second-address NAME` hot-attaches the server to a second labelled bridge and
+prints its IP. It keeps the host number of the first address: `172.31.250.N`
+gets `172.31.251.N`. Repeating the command returns the same address. The bridge
+defaults to `$FS_NETWORK-b` (or `berthy-fakeservers-b`) and `172.31.251.0/24`;
+override these with `FS_NETWORK2` and `FS_SUBNET2`. `FS_SUBNET2` must be a `/24`;
+other prefixes are refused before creating anything. The bridge is shared
+between fixture runs and is left in place on cleanup.
 
 Everything created is labelled `berthy.fakeserver=1`. `/var/lib/docker` and
 `/var/lib/containerd` of each server are the named volumes `NAME-docker` and

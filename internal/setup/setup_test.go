@@ -707,6 +707,34 @@ func TestCheckUsesAssignedAddressFromPrefix(t *testing.T) {
 	}
 }
 
+func TestCheckNeedsBothAddressesAssigned(t *testing.T) {
+	for _, tc := range []struct {
+		name, addrs, detail string
+		ok                  bool
+	}{
+		{"missing Swarm", "100.64.0.5", "10.0.0.5 is not assigned to this server: the manifest's address for it must be one of its addresses", false},
+		{"missing Kedgr", "10.0.0.5", "100.64.0.5 is not assigned to this server: the manifest's kedgr_address for it must be one of its addresses", false},
+		{"both present", "100.64.0.5\naddr=10.0.0.5", "linux amd64, systemd, 100.64.0.5 and 10.0.0.5 assigned", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newServer(probeWith(map[string]string{"addr": tc.addrs}))
+			s := newSession(t, f, false)
+			s.Opts.ListenIP, s.Opts.ListenPort = nil, 0
+			s.Opts.DefaultListenIP = net.ParseIP("100.64.0.5")
+			s.Opts.SwarmIP = net.ParseIP("10.0.0.5")
+			var got []StepResult
+			ok := Run(t.Context(), s, Steps()[:2], func(r StepResult) { got = append(got, r) })
+			last := lastResult(got)
+			if ok != tc.ok || last.Step != "check" || last.Detail != tc.detail {
+				t.Fatalf("got %+v ok=%v, want check detail %q ok=%v", got, ok, tc.detail, tc.ok)
+			}
+			if changes := f.changes(); len(changes) != 0 {
+				t.Fatalf("check changed the server: %q", changes)
+			}
+		})
+	}
+}
+
 func TestParseFactsOfMissingKeys(t *testing.T) {
 	for _, in := range []string{"", "\n\n", "swarm=\nnetwork=\ndocker_active=\n", "network=overlay\nswarm=active"} {
 		f := ParseFacts(in)

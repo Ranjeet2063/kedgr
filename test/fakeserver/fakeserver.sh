@@ -7,6 +7,8 @@ export DOCKER_HOST="${FS_DOCKER_HOST:-unix:///var/tmp/berthy-phase2/docker.sock}
 IMAGE="${FS_IMAGE:-berthy-fakeserver:debian12}"
 NETWORK="${FS_NETWORK:-berthy-fakeservers}"
 SUBNET="${FS_SUBNET:-172.31.250.0/24}"
+NETWORK2="${FS_NETWORK2:-$NETWORK-b}"
+SUBNET2="${FS_SUBNET2:-172.31.251.0/24}"
 GATEWAY="${FS_GATEWAY:-172.31.250.1}"
 FS_HOME="${FS_HOME:-$HOME/berthy-e2e/p5/home}"
 LABEL="berthy.fakeserver=1"
@@ -193,6 +195,37 @@ cmd_start() {
 
 cmd_ip() { need_name "${1:-}"; exists "$1" || die "no such server: $1"; ip_of "$1"; }
 
+# An existing mismatch is fatal; only an inspection failure permits an attempted create.
+check_second_network() {
+  local network
+  network=$(d network inspect -f '{{.Driver}} {{index .Labels "berthy.fakeserver"}} {{range .IPAM.Config}}{{.Subnet}}{{end}}' "$NETWORK2" 2>/dev/null) || return 1
+  [[ "$network" == "bridge 1 $SUBNET2" ]] || die "network $NETWORK2 is not our bridge with subnet $SUBNET2"
+}
+
+cmd_second_address() {
+  local name="${1:-}" id first address current
+  need_name "$name"
+  [[ "$SUBNET2" == */24 ]] || die "FS_SUBNET2 must be a /24 subnet"
+  id=$(need_cid "$name") || die "cannot find server $name"
+  first=$(ip_of "$name") || die "cannot read $name's first address"
+  [[ "$first" == "${SUBNET%.*}."* && "${first##*.}" =~ ^[0-9]+$ ]] ||
+    die "$name has no first address in $SUBNET"
+  address="${SUBNET2%.*}.${first##*.}"
+  if ! check_second_network; then
+    d network create --driver bridge --subnet "$SUBNET2" --gateway "${SUBNET2%.*}.1" \
+      --label "$LABEL" "$NETWORK2" >/dev/null || check_second_network || die "cannot create network $NETWORK2"
+  fi
+  current=$(d container inspect -f "{{with index .NetworkSettings.Networks \"$NETWORK2\"}}{{.IPAddress}}{{end}}" "$id") ||
+    die "cannot read $name's second address"
+  if [[ -z "$current" ]]; then
+    d network connect --ip "$address" "$NETWORK2" "$id" || die "cannot connect $name to $NETWORK2"
+    current=$(d container inspect -f "{{(index .NetworkSettings.Networks \"$NETWORK2\").IPAddress}}" "$id") ||
+      die "cannot read $name's attached address"
+  fi
+  [[ "$current" == "$address" ]] || die "$name has second address $current, expected $address"
+  printf '%s\n' "$address"
+}
+
 cmd_ssh() {
   local name="${1:-}"; need_name "$name"; shift
   [[ $# -gt 0 ]] || set -- true
@@ -269,7 +302,7 @@ usage() {
   sed -n '2,3p' "$0" | sed 's/^# \{0,1\}//'
   cat <<U
 usage: $0 build | start NAME [IP] | ip NAME | ssh NAME CMD... | exec NAME CMD...
-          | install-docker NAME | stop NAME | rm NAME | rm-all
+          | second-address NAME | install-docker NAME | stop NAME | rm NAME | rm-all
 U
   exit 2
 }
@@ -282,6 +315,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     build) cmd_build "$@" ;;
     start) cmd_start "$@" ;;
     ip) cmd_ip "$@" ;;
+    second-address) cmd_second_address "$@" ;;
     ssh) cmd_ssh "$@" ;;
     exec) cmd_exec "$@" ;;
     install-docker) cmd_install_docker "$@" ;;

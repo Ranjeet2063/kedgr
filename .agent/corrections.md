@@ -494,3 +494,30 @@
 - Proven: The original echo and an echo-restoration mutation fail the script assertion and the real sh byte comparison; the parser refuses the decoded literal backslash as required by the platform grammar.
 - Existing violations: 1 fixed, 0 baselined in the Docker build probe.
 - Follow-up: none.
+
+## 2026-12-13: Observe setup refusal side effects
+
+- Rule: In setup refusal tests, assert the absence of changing calls instead of the count or spelling of read-only calls, because harmless probe rewrites must not fail the test.
+- Level: 2. Shell side effects need fixture observations; a type cannot distinguish arbitrary runner scripts.
+- Enforced by: agentFake.changes and TestResolveListen/refuses_an_agent_on_address_when_kedgr_address_is_set, using the existing agentChange classifier.
+- Proven: An extra read-only call failed the old assertion and passes the replacement. Swarm init and agent config write mutations before the exact M-A4 refusal each fail the replacement assertion.
+- Existing violations: 1 fixed, 0 baselined. Other setup refusal tests already inspect changing scripts.
+- Follow-up: none.
+
+## 2026-12-13: Share setup address assignment decisions
+
+- Rule: In agent and node setup, decide address assignment order and diagnostics in one function, because duplicated decisions can name different manifest keys after a later edit.
+- Level: 1. Both setup paths delegate the assignment decision to one function; existing tests check its observable messages.
+- Enforced by: checkAssignedAddresses, called with the effective API IP, optional Swarm IP and diagnostic source by checkStep and nodeCheckStep.
+- Proven: The existing agent and node tests pass unchanged before and after extraction. Treating manifest addresses as explicit listen addresses fails both paths; treating an explicit listen address as a manifest address fails its diagnostic test.
+- Existing violations: 2 decision copies consolidated into 1, 0 baselined.
+- Follow-up: none.
+
+## 2026-12-13: Validate a second bridge after losing creation
+
+- Rule: In second-address, re-inspect after a failed shared bridge create and use the existing-network validation, because another fixture run may have created the bridge first. Refuse non-/24 FS_SUBNET2 values before any Docker call, because the address mapping preserves the first address's host number.
+- Level: 2. A deterministic Docker fake covers creation races and side-effect-free subnet refusal; both checks run in CI.
+- Enforced by: check_second_network and test/e2e/tests/fakeserver-address.sh.
+- Proven: Before the fix, the valid create-race loser failed and a /16 reached network creation. The corrected suite passes fresh, existing, valid race, invalid driver/label/subnet, missing winner, and invalid prefix cases.
+- Existing violations: 2 fixed, 0 baselined.
+- Follow-up: The same first-network ensure_network creation race is outside this fix's scope and remains unchanged.

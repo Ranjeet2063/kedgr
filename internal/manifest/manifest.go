@@ -73,11 +73,20 @@ type Manifest struct {
 }
 
 type Server struct {
-	SSH     string            `json:"ssh,omitempty" yaml:"ssh,omitempty"`
-	Address string            `json:"address,omitempty" yaml:"address,omitempty"` // optional with one server, required with several: the server's private or VPN IP
-	Agent   bool              `json:"agent,omitempty" yaml:"agent,omitempty"`
-	Manager bool              `json:"manager,omitempty" yaml:"manager,omitempty"`
-	Labels  map[string]string `json:"labels,omitempty" yaml:"labels,omitempty"`
+	SSH          string            `json:"ssh,omitempty" yaml:"ssh,omitempty"`
+	Address      string            `json:"address,omitempty" yaml:"address,omitempty"` // optional with one server, required with several: the server's private or VPN IP
+	KedgrAddress string            `json:"kedgr_address,omitempty" yaml:"kedgr_address,omitempty"`
+	Agent        bool              `json:"agent,omitempty" yaml:"agent,omitempty"`
+	Manager      bool              `json:"manager,omitempty" yaml:"manager,omitempty"`
+	Labels       map[string]string `json:"labels,omitempty" yaml:"labels,omitempty"`
+}
+
+// KedgrAPIAddress is the address Kedgr's own API uses on this server: kedgr_address, else address.
+func (s Server) KedgrAPIAddress() string {
+	if s.KedgrAddress != "" {
+		return s.KedgrAddress
+	}
+	return s.Address
 }
 
 type Ingress struct {

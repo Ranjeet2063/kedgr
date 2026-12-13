@@ -91,13 +91,25 @@ type setupTarget struct {
 	server          string
 	host            string
 	local           bool
-	defaultListenIP net.IP
+	defaultListenIP net.IP // the Kedgr address
+	swarmIP         net.IP // nil unless kedgr_address differs from address
 	labels          map[string]string
 	isNode          bool // a server other than the agent's in a multi-server cluster
 	manager         bool
 	agentServer     string
 	agentHost       string
-	agentAddress    string
+	agentAddress    string // the agent server's Swarm address
+}
+
+// serverAddrs are a manifest server's two addresses: kedgr is KedgrAPIAddress(); swarm is address when a different
+// kedgr_address is set, else nil.
+func serverAddrs(srv manifest.Server) (kedgr, swarm net.IP) {
+	kedgr = net.ParseIP(srv.KedgrAPIAddress())
+	address := net.ParseIP(srv.Address)
+	if srv.KedgrAddress != "" && !kedgr.Equal(address) {
+		swarm = address
+	}
+	return kedgr, swarm
 }
 
 // clusterAgentServer returns the manifest key of the agent: true entry in a multi-server cluster (two or more servers),
@@ -128,12 +140,12 @@ func setupTargets(f setupFlags, m *manifest.Manifest) []setupTarget {
 		return m.Servers[name].Labels
 	}
 	if f.local || f.hostGiven || f.remove || f.clusterSecretGiven {
-		return []setupTarget{{server: f.agentServer, host: f.host, local: f.local, defaultListenIP: f.defaultListenIP, labels: serverLabels(f.agentServer)}}
+		return []setupTarget{{server: f.agentServer, host: f.host, local: f.local, defaultListenIP: f.defaultListenIP, swarmIP: f.swarmIP, labels: serverLabels(f.agentServer)}}
 	}
 	agentName := clusterAgentServer(m)
 	if f.serverGiven {
 		isNode := agentName != "" && f.agentServer != agentName
-		t := setupTarget{server: f.agentServer, host: f.host, defaultListenIP: f.defaultListenIP, labels: serverLabels(f.agentServer), isNode: isNode}
+		t := setupTarget{server: f.agentServer, host: f.host, defaultListenIP: f.defaultListenIP, swarmIP: f.swarmIP, labels: serverLabels(f.agentServer), isNode: isNode}
 		if isNode {
 			agentSrv := m.Servers[agentName]
 			t.manager = m.Servers[f.agentServer].Manager
@@ -145,10 +157,12 @@ func setupTargets(f setupFlags, m *manifest.Manifest) []setupTarget {
 	}
 	if agentName != "" {
 		agentSrv := m.Servers[agentName]
+		kedgr, swarm := serverAddrs(agentSrv)
 		targets := []setupTarget{{
 			server:          agentName,
 			host:            agentSrv.SSH,
-			defaultListenIP: net.ParseIP(agentSrv.Address),
+			defaultListenIP: kedgr,
+			swarmIP:         swarm,
 			labels:          agentSrv.Labels,
 		}}
 		for _, n := range slices.Sorted(maps.Keys(m.Servers)) {
@@ -156,10 +170,12 @@ func setupTargets(f setupFlags, m *manifest.Manifest) []setupTarget {
 				continue
 			}
 			srv := m.Servers[n]
+			kedgr, swarm := serverAddrs(srv)
 			targets = append(targets, setupTarget{
 				server:          n,
 				host:            srv.SSH,
-				defaultListenIP: net.ParseIP(srv.Address),
+				defaultListenIP: kedgr,
+				swarmIP:         swarm,
 				labels:          srv.Labels,
 				isNode:          true,
 				manager:         srv.Manager,
@@ -170,7 +186,7 @@ func setupTargets(f setupFlags, m *manifest.Manifest) []setupTarget {
 		}
 		return targets
 	}
-	return []setupTarget{{server: f.agentServer, host: f.host, defaultListenIP: f.defaultListenIP, labels: serverLabels(f.agentServer)}}
+	return []setupTarget{{server: f.agentServer, host: f.host, defaultListenIP: f.defaultListenIP, swarmIP: f.swarmIP, labels: serverLabels(f.agentServer)}}
 }
 
 // runSetup runs "setup": it connects to a server over ssh, or runs on it, and gets it ready for the agent. Exit 0 means every
@@ -270,7 +286,7 @@ func runSetupWithContext(ctx context.Context, args []string, out, errout io.Writ
 func runSetupTarget(ctx context.Context, f setupFlags, from setupFrom, target setupTarget, agentSession *setup.Session, progress *progressLine, indent string, words bool, out, errout io.Writer) (setupReport, *setup.Session) {
 	var preflightErr error
 	var steps []setup.Step
-	opts := setup.Options{Local: target.local, Env: f.env, Project: from.project, CLIConfig: f.config}
+	opts := setup.Options{Local: target.local, Env: f.env, Project: from.project, CLIConfig: f.config, SwarmIP: target.swarmIP}
 	switch {
 	case f.remove:
 		steps = setup.RemovalSteps(f.purge)
@@ -472,7 +488,7 @@ type setupFlags struct {
 	remove, purge, leave                                        bool
 	envFromVariable, keyFileGiven, dirGiven                     bool
 	hostGiven, serverGiven                                      bool
-	listenIP, defaultListenIP                                   net.IP
+	listenIP, defaultListenIP, swarmIP                          net.IP
 	listenPort                                                  int
 	server, clusterSecret                                       string
 	agentServer                                                 string // the manifest's key of the target, from setupDestination
@@ -649,9 +665,7 @@ func parseSetupFlags(args []string, errout io.Writer, fset *flag.FlagSet, opts *
 			return usage("%v", err)
 		}
 		f.host, f.agentServer = dest.SSH, name
-		if dest.Address != "" {
-			f.defaultListenIP = net.ParseIP(dest.Address)
-		}
+		f.defaultListenIP, f.swarmIP = serverAddrs(dest)
 	}
 	if f.leave {
 		agentName := clusterAgentServer(from.manifest)

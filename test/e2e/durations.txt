@@ -100,3 +100,4 @@
 110-replica-uptime 78
 111-every-server-role 210
 112-per-server 330
+113-kedgr-address 140
