@@ -11,7 +11,7 @@ export FS_OWNER=address-test
 
 # The create loser sees the winner's network on its next inspect, without racing real processes.
 # The sourced command functions invoke this replacement Docker wrapper indirectly.
-# shellcheck disable=SC2317
+# shellcheck disable=SC2317,SC2329
 d() {
   printf '%s\n' "$*" >>"$case_dir/calls"
   case "$1 $2" in
