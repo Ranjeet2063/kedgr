@@ -101,8 +101,11 @@ func (f *overlayCheckFake) InspectImage(_ context.Context, ref string) (engine.I
 	return engine.Image{ID: id}, nil
 }
 
-func (f *overlayCheckFake) ImportImage(_ context.Context, repo, tag string, _ []string, _ []byte) error {
+func (f *overlayCheckFake) ImportImage(ctx context.Context, repo, tag string, _ []string, _ []byte) error {
 	f.record("ImportImage:" + repo + ":" + tag)
+	if _, ok := ctx.Deadline(); !ok {
+		return errors.New("Docker stream requires a deadline")
+	}
 	f.images[repo+":"+tag] = fmt.Sprintf("sha256:%060x", len(f.images)+1)
 	return nil
 }
@@ -171,8 +174,11 @@ func (f *overlayCheckFake) InspectContainerDetail(_ context.Context, ref string)
 	}, nil
 }
 
-func (f *overlayCheckFake) WaitContainer(_ context.Context, id string) (int, error) {
+func (f *overlayCheckFake) WaitContainer(ctx context.Context, id string) (int, error) {
 	f.record("WaitContainer:" + id)
+	if _, ok := ctx.Deadline(); !ok {
+		return 0, errors.New("Docker stream requires a deadline")
+	}
 	c, err := f.get(id)
 	if err != nil {
 		return 0, err

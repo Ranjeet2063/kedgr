@@ -39,6 +39,8 @@ const (
 	helperEvery = time.Minute
 	// helperTimeout bounds one run that changes Docker.
 	helperTimeout = 15 * time.Second
+	// helperImportTimeout bounds importing the helper binary image when the caller has no shorter deadline.
+	helperImportTimeout = 60 * time.Second
 	// helperStopSeconds is how long a helper container may take to stop before it is killed. The helper keeps no state.
 	helperStopSeconds = 1
 	// helperSlack is how much longer than a probe's own timeout the agent waits for the helper to answer.
@@ -440,7 +442,10 @@ func ensureHelperImage(ctx context.Context, host helperImageHost, bin helperBina
 	if err != nil {
 		return "", engine.Image{}, helperUnavailable("image archive failed")
 	}
-	if err = host.ImportImage(ctx, helperRepo, bin.tag(), helperChanges, archive); err != nil {
+	importCtx, cancel := context.WithTimeout(ctx, helperImportTimeout)
+	err = host.ImportImage(importCtx, helperRepo, bin.tag(), helperChanges, archive)
+	cancel()
+	if err != nil {
 		return "", engine.Image{}, helperUnavailable("image import failed")
 	}
 	img, err = host.InspectImage(ctx, ref)
