@@ -392,6 +392,9 @@ id1_s3_before=$(service_id "$svc1") || die "cannot read svc1 ID before step 3"
 [ -n "$id1_s3_before" ] || die "empty svc1 ID before step 3"
 id2_s3_before=$(service_id "$svc2") || die "cannot read svc2 ID before step 3"
 [ -n "$id2_s3_before" ] || die "empty svc2 ID before step 3"
+hist_s3_before=$(cli history web --json </dev/null) || die "cannot read web history before step 3 dry-run"
+[ -n "$hist_s3_before" ] || die "empty web history before step 3 dry-run"
+hist_s3_before=$(jq -cS '.' <<<"$hist_s3_before") || die "invalid web history JSON before step 3 dry-run"
 
 write_per_server_manifest 3
 out=$(cli deploy web --dry-run --version "$WEB_V2_DIGEST" --manifest-dir "$mdir" </dev/null 2>&1); code=$?
@@ -401,6 +404,10 @@ expect_contains "step 3: dry-run notes adding svc3" "$out" "role web: per_server
 
 svcs_s3_dry=$(list_web_services) || die "cannot list web services after step 3 dry-run"
 expect_eq "step 3: dry-run creates no new service" "$(printf '%s\n%s' "$svc1" "$svc2")" "$svcs_s3_dry"
+hist_s3_after=$(cli history web --json </dev/null) || die "cannot read web history after step 3 dry-run"
+[ -n "$hist_s3_after" ] || die "empty web history after step 3 dry-run"
+hist_s3_after=$(jq -cS '.' <<<"$hist_s3_after") || die "invalid web history JSON after step 3 dry-run"
+expect_eq "step 3: dry-run records no operation in history" "$hist_s3_before" "$hist_s3_after"
 
 out=$(cli deploy web --version "$WEB_V2_DIGEST" --manifest-dir "$mdir" </dev/null 2>&1); code=$?
 printf '%s\n' "$out" >"$LOG/per-server-s3-deploy.out"
