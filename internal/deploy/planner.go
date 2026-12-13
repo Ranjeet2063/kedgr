@@ -490,14 +490,19 @@ func (c *Controller) checkNetworkNames(ctx context.Context, req Request) error {
 		m.Apps[req.App] = app
 	}
 	m.Ingress = nil
-	names := map[string]string{}
+	names := map[string][]string{}
+	boundUnits := map[unitKey]bool{}
 	if c.Store != nil {
 		bindings, err := c.Store.Bindings(ctx, "")
 		if err != nil {
 			return err
 		}
 		for _, b := range bindings {
-			names[b.App+"/"+b.Role] = b.Name
+			key := b.App + "/" + b.Role
+			names[key] = append(names[key], b.Name)
+			if b.App == req.App {
+				boundUnits[unitKey{b.Role, b.Unit}] = true
+			}
 			app := m.Apps[b.App]
 			app.Kind = "image"
 			app.Roles = maps.Clone(app.Roles)
@@ -513,16 +518,22 @@ func (c *Controller) checkNetworkNames(ctx context.Context, req Request) error {
 	if req.Adopt {
 		for role, r := range m.Apps[req.App].Roles {
 			if r.Service != "" {
-				names[req.App+"/"+role] = r.Service
+				names[req.App+"/"+role] = []string{r.Service}
+			}
+		}
+	} else if app, ok := m.Apps[req.App]; ok {
+		for _, role := range sortedKeys(app.Roles) {
+			want := m.RoleUnits(req.App, role)
+			key := req.App + "/" + role
+			for unit := 1; unit <= want; unit++ {
+				if !boundUnits[unitKey{role, unit}] {
+					names[key] = append(names[key], m.UnitServiceName(c.Environment, req.App, role, unit))
+				}
 			}
 		}
 	}
 	problems := m.NetworkNameProblems(c.Environment, func(app, role string) ([]string, bool) {
-		var services []string
-		if name := names[app+"/"+role]; name != "" {
-			services = []string{name}
-		}
-		return services, app == req.App && !req.Adopt
+		return names[app+"/"+role], app == req.App && !req.Adopt
 	}, req.App)
 	if len(problems) != 0 {
 		return Refusal(problems[0].Message)
