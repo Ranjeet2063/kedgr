@@ -54,8 +54,8 @@ func (c *Controller) verifyDeploy(ctx context.Context, opID, network string, app
 		role := w.intent.Role
 		port := app.Roles[role].Port
 		// A role scaled to zero has no task to answer.
-		if c.Reacher != nil && port > 0 && w.replicas > 0 && !failed[role] {
-			if !c.verifyNetwork(ctx, opID, network, role, w.intent.Name, port, w.last) {
+		if c.Reacher != nil && port > 0 && w.replicas > 0 {
+			if !c.verifyNetwork(ctx, opID, network, role, w.intent.Name, port, w.last && !failed[role]) {
 				failed[role] = true
 			}
 		}

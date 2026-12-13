@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1731,5 +1732,43 @@ func TestLoweringPerServerRefusesSurplusUnitOwnedByAnotherApp(t *testing.T) {
 	}
 	if len(bindings) != 2 || bindings[0].Unit != 1 || bindings[1].Unit != 2 {
 		t.Fatalf("bindings = %+v, want both unit 1 and unit 2 kept", bindings)
+	}
+}
+
+type perUnitReacher struct {
+	mu    sync.Mutex
+	calls []string
+	errBy map[string]error
+}
+
+func (r *perUnitReacher) Reach(_ context.Context, network, host string, port int) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.calls = append(r.calls, fmt.Sprintf("%s %s:%d", network, host, port))
+	return r.errBy[host]
+}
+
+func (r *perUnitReacher) Get(context.Context, string, string, int, string, int) error { return nil }
+
+func TestVerifyDeployProbesEveryUnitAfterFirstUnitFailure(t *testing.T) {
+	f, _ := newEveryServerFixture(t, twoTierAPINodes())
+	r := &perUnitReacher{
+		errBy: map[string]error{"demo-test-api-web": errors.New("connection refused")},
+	}
+	f.ctrl.Reacher = r
+	m := everyServerManifest(t, "", `,"port":8080,"placement":{"every_server":true,"per_server":2,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
+	img := "ghcr.io/acme/api@sha256:" + strings.Repeat("1", 64)
+
+	op := f.deploy("dep-1", "api", img, m)
+	if op.State != "succeeded" {
+		t.Fatalf("deploy state=%s err=%q", op.State, op.Err)
+	}
+	wantCalls := []string{"overlay demo-test-api-web:8080", "overlay demo-test-api-web-2:8080"}
+	if !slices.Equal(r.calls, wantCalls) {
+		t.Fatalf("reach calls = %q, want %q", r.calls, wantCalls)
+	}
+	got := verifyLines(t, f.store, op.ID)
+	if !slices.Equal(got, []string{warnNetwork}) {
+		t.Fatalf("verify events = %q, want only %q (no ok)", got, warnNetwork)
 	}
 }
