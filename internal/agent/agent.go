@@ -682,6 +682,9 @@ func (rt *routeRuntime) handleDoctor(call routeCall) {
 		if check, ok := serversDoctorCheck(serversCtx, e); ok {
 			checks = append(checks, check)
 		}
+		if check, ok := dockerVersionsDoctorCheck(serversCtx, e); ok {
+			checks = append(checks, check)
+		}
 		cancelServers()
 	}
 	if c.clusterChecks != nil {
