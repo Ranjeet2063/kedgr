@@ -493,6 +493,8 @@
 - Enforced by: TestProbeScript, TestProbePreservesDockerBuildJSON and TestParseFactsDockerBuild/platform_backslash.
 - Proven: The original echo and an echo-restoration mutation fail the script assertion and the real sh byte comparison; the parser refuses the decoded literal backslash as required by the platform grammar.
 - Existing violations: 1 fixed, 0 baselined in the Docker build probe.
+- Follow-up: none.
+
 ## 2026-12-13: Observe setup refusal side effects
 
 - Rule: In setup refusal tests, assert the absence of changing calls instead of the count or spelling of read-only calls, because harmless probe rewrites must not fail the test.
