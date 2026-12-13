@@ -354,16 +354,19 @@ func (w *Monitoring) serviceTarget(ctx context.Context, m manifest.Manifest, s m
 		if role == "" {
 			return "", errors.New("probe target unknown: role not named")
 		}
+		if m.RoleUnits(s.App, role) > 1 {
+			return s.App + "-" + role, nil
+		}
 		bindings, err := w.store.Bindings(ctx, s.App)
 		if err != nil {
 			return "", errors.New("probe target unknown: bindings unavailable")
 		}
 		for _, b := range bindings {
-			if b.Role == role {
+			if b.Role == role && b.Unit == 1 {
 				return b.Name, nil
 			}
 		}
-		// Not deployed yet: the name the deploy gives the role's Swarm service.
+		// Not deployed yet (or unit 1 unbound): the name the deploy gives unit 1's Swarm service.
 		return m.ServiceName(w.cfg.Environment, s.App, role), nil
 	case "compose":
 		if s.Role != "" {
@@ -525,7 +528,7 @@ func (w *Monitoring) taskFailures(ctx context.Context, now time.Time) (map[strin
 		if err != nil {
 			return nil, err
 		}
-		out[monitor.RoleKey(api.AppRef{Kind: "image", Name: b.App}, b.Role)] = engine.FailedTasksSince(tasks, since)
+		out[monitor.RoleKey(api.AppRef{Kind: "image", Name: b.App}, b.Role)] += engine.FailedTasksSince(tasks, since)
 	}
 	return out, nil
 }
