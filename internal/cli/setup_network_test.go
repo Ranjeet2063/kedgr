@@ -32,12 +32,16 @@ type networkCheckHost struct {
 	eventsMu     *sync.Mutex
 }
 
-func (h *networkCheckHost) logEvent(ev string) {
+func (h *networkCheckHost) logEvent(action string) {
 	if h.events == nil {
 		return
 	}
+	host := "box"
+	if h.isManager {
+		host = "mgr"
+	}
 	h.eventsMu.Lock()
-	*h.events = append(*h.events, ev)
+	*h.events = append(*h.events, host+":"+action)
 	h.eventsMu.Unlock()
 }
 
@@ -52,15 +56,15 @@ func (h *networkCheckHost) Run(ctx context.Context, script string, stdin io.Read
 	}
 	switch {
 	case strings.Contains(script, " agent swarm-join "):
-		h.logEvent("box:swarm-join")
+		h.logEvent("swarm-join")
 	case strings.Contains(script, " agent node-label"):
-		h.logEvent("mgr:node-label")
+		h.logEvent("node-label")
 	case strings.Contains(script, "docker node inspect -f '{{.Spec.Availability}}'"):
 		h.mu.Lock()
 		h.availCalls++
 		avail, code := h.availability, h.availCode
 		h.mu.Unlock()
-		h.logEvent("mgr:availability")
+		h.logEvent("availability")
 		if code != 0 {
 			return setup.Result{Code: code}, nil
 		}
@@ -72,10 +76,7 @@ func (h *networkCheckHost) Run(ctx context.Context, script string, stdin io.Read
 		h.mu.Lock()
 		addr, code := h.listenAddr, h.listenCode
 		h.mu.Unlock()
-		if addr == "" {
-			addr = "10.0.1.9"
-		}
-		h.logEvent("box:listen")
+		h.logEvent("listen")
 		if code != 0 {
 			return setup.Result{Code: code}, nil
 		}
@@ -91,7 +92,7 @@ func (h *networkCheckHost) Run(ctx context.Context, script string, stdin io.Read
 		fn := h.dialRun
 		h.mu.Unlock()
 		_, after, _ := strings.Cut(script, " agent overlay-check dial ")
-		h.logEvent("mgr:dial:" + strings.TrimSpace(after))
+		h.logEvent("dial:" + strings.TrimSpace(after))
 		if fn != nil {
 			return fn(ctx)
 		}
@@ -101,7 +102,7 @@ func (h *networkCheckHost) Run(ctx context.Context, script string, stdin io.Read
 		h.stopCalls++
 		code := h.stopCode
 		h.mu.Unlock()
-		h.logEvent("box:stop")
+		h.logEvent("stop")
 		return setup.Result{Code: code}, nil
 	}
 	return h.joinFakeHost.Run(ctx, script, bytes.NewReader(in))
@@ -141,7 +142,7 @@ func newNetworkCheckCluster(t *testing.T, member bool) (dir string, mgr, box *ne
 	}
 	var ev []string
 	var evMu sync.Mutex
-	mgr = &networkCheckHost{joinFakeHost: mgrBase, availability: "active", events: &ev, eventsMu: &evMu}
+	mgr = &networkCheckHost{joinFakeHost: mgrBase, availability: "active", listenAddr: "10.0.1.1", events: &ev, eventsMu: &evMu}
 	box = &networkCheckHost{joinFakeHost: boxBase, listenAddr: "10.0.1.9", events: &ev, eventsMu: &evMu}
 	rec = withRecordedRunners(t, map[string]setup.Runner{"ops@pg": mgr, "ops@api1": box})
 	t.Setenv("KEDGR_SHOP_P5_TOKEN", testNodeAdminTok)
