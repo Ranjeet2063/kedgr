@@ -117,9 +117,13 @@
 
 - `test/e2e/run.sh [--no-build] [--keep] [scenario...]` runs the scenarios
   against a real Swarm. A new user-facing feature gets a scenario. After editing
-  a scenario and before pushing, run `python3 test/e2e/tests/scenarios.py`:
-  `scenario-sleeps.tsv` pins reviewed sleeps by line number, so added lines shift
-  its entries.
+  a scenario, after a rebase, and before pushing, run
+  `python3 test/e2e/tests/scenarios.py`: `scenario-sleeps.tsv` pins reviewed
+  sleeps by line number, so added lines shift its entries, and a rebase without
+  a conflict can still leave two lines for one scenario in `durations.txt`.
+- Number a new scenario after checking the scenarios on open pull request
+  branches as well as on `main`. `scenarios.py` sees two scenarios with one
+  number only once both are on one branch.
 - Scenarios build names from `$PROJECT` and `$ENVN`, never a literal `e2e`, so
   two runs with their own names, registry and ports can share one daemon.
 - Refuse existing Docker fixture names and clean up only resources the current
@@ -142,6 +146,10 @@
 - In a scenario, prove absence from a successful listing (captured, exit
   checked, exact match), prove a refusal by its diagnostic text, and record the
   "before" value as exactly one ID before comparing it with "after".
+- Never inspect a container Swarm replaced to prove it stopped: Docker may
+  already have removed it, and the inspect fails with "no such object".
+  Prove it is gone by its exact absence from a successful listing of running
+  containers, and inspect only a container that listing shows (scenario 114).
 - Do not rely on `set -e` in a scenario: many scenarios run without it, and
   `die` inside `$(...)` exits only the subshell. Write `x=$(...) || die ...`.
   When the comparison needs a value, such as a service ID, also refuse an
