@@ -457,3 +457,24 @@ func TestNetworkStepFailsWhenCleanupFails(t *testing.T) {
 		t.Fatalf("last step = %+v, want failed network %q", last, want)
 	}
 }
+
+func TestNetworkStepStopsListenerWhenListenFails(t *testing.T) {
+	dir, _, box, _, _ := newNetworkCheckCluster(t, false)
+	box.listenCode = 3
+
+	code, out, errout := runSetupCmd("-e", "p5", "--server", "api1", "--manifest-dir", dir, "--json")
+	if code != 1 || errout != "" {
+		t.Fatalf("exit %d, stderr %q\nstdout:\n%s", code, errout, out)
+	}
+	var report setupReport
+	if err := json.Unmarshal([]byte(out), &report); err != nil {
+		t.Fatalf("decode report: %v\n%s", err, out)
+	}
+	last := report.Steps[len(report.Steps)-1]
+	if last.Step != "network" || last.Status != setup.StatusFailed {
+		t.Fatalf("last step = %+v, want failed network", last)
+	}
+	if box.stopCalls != 1 {
+		t.Fatalf("stopCalls = %d, want 1 after failed listen", box.stopCalls)
+	}
+}

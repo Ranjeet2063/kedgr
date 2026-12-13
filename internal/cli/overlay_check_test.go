@@ -310,3 +310,45 @@ func TestOverlayCheckSocketResolution(t *testing.T) {
 		}
 	})
 }
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("broken pipe") }
+
+func TestOverlayCheckListenCleansUpOnWriteFailure(t *testing.T) {
+	prevHost := newOverlayCheckHost
+	prevListen := overlayCheckListen
+	prevStop := overlayCheckStop
+	t.Cleanup(func() {
+		newOverlayCheckHost = prevHost
+		overlayCheckListen = prevListen
+		overlayCheckStop = prevStop
+	})
+
+	newOverlayCheckHost = func(context.Context, io.Writer) (agent.OverlayCheckHost, bool) {
+		return nil, true
+	}
+	listening := false
+	stopBounded := false
+	overlayCheckListen = func(context.Context, agent.OverlayCheckHost, string) (netip.Addr, error) {
+		listening = true
+		return netip.MustParseAddr("10.0.1.9"), nil
+	}
+	overlayCheckStop = func(ctx context.Context, _ agent.OverlayCheckHost) error {
+		_, stopBounded = ctx.Deadline()
+		listening = false
+		return nil
+	}
+
+	var diag bytes.Buffer
+	code := Run([]string{"agent", "overlay-check", "listen", "lab-net"}, failingWriter{}, &diag)
+	if code != 3 || !strings.Contains(diag.String(), "cannot write answer") {
+		t.Fatalf("exit %d, stderr %q", code, diag.String())
+	}
+	if listening {
+		t.Fatal("listener remained after stdout write failure")
+	}
+	if !stopBounded {
+		t.Fatal("cleanup stop context had no deadline")
+	}
+}

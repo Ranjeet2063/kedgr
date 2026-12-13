@@ -9,6 +9,7 @@ import (
 	"os"
 	"runtime"
 	"syscall"
+	"time"
 
 	"kedgr/internal/agent"
 	"kedgr/internal/dockername"
@@ -16,7 +17,10 @@ import (
 	"kedgr/internal/node"
 )
 
-const overlayCheckUsage = "usage: kedgr agent overlay-check listen NETWORK | dial NETWORK ADDRESS | stop"
+const (
+	overlayCheckUsage       = "usage: kedgr agent overlay-check listen NETWORK | dial NETWORK ADDRESS | stop"
+	overlayCheckStopTimeout = 15 * time.Second
+)
 
 var (
 	newOverlayCheckHost     = localOverlayCheckHost
@@ -83,6 +87,9 @@ func runOverlayCheck(args []string, out, errout io.Writer) (code int) {
 			return 3
 		}
 		if _, err := io.WriteString(out, addr.String()+"\n"); err != nil {
+			cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), overlayCheckStopTimeout)
+			_ = overlayCheckStop(cleanCtx, host) //nolint:errcheck // The failed stdout write already determines the result.
+			cancel()
 			fmt.Fprintln(errout, "overlay-check: cannot write answer")
 			return 3
 		}

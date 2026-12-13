@@ -40,6 +40,17 @@ func nodeNetworkStep(ctx context.Context, s *Session) (status, detail string, er
 	}
 
 	helper := shellQuote(s.helperBin())
+	stopScript := helper + " agent overlay-check stop"
+	defer func() {
+		stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), nodeRecoveryTimeout)
+		defer cancel()
+		res, stopErr := s.R.Run(stopCtx, stopScript, nil)
+		if err == nil && (stopErr != nil || res.Code != 0) {
+			status, detail = "", ""
+			err = preserveTransport(stopErr, "could not remove the traffic check's container on this server")
+		}
+	}()
+
 	listenRes, err := s.R.Run(ctx, helper+" agent overlay-check listen "+shellQuote(s.Opts.Network), nil)
 	if err != nil {
 		return "", "", preserveTransport(err, "could not start the traffic check on this server")
@@ -51,17 +62,6 @@ func nodeNetworkStep(ctx context.Context, s *Session) (status, detail string, er
 	if !ok {
 		return "", "", errors.New("could not read the traffic check's address on this server")
 	}
-
-	stopScript := helper + " agent overlay-check stop"
-	defer func() {
-		stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), nodeRecoveryTimeout)
-		defer cancel()
-		res, stopErr := s.R.Run(stopCtx, stopScript, nil)
-		if err == nil && (stopErr != nil || res.Code != 0) {
-			status, detail = "", ""
-			err = preserveTransport(stopErr, "could not remove the traffic check's container on this server")
-		}
-	}()
 
 	dialScript := shellQuote(binPath) + " agent overlay-check dial " + shellQuote(s.Opts.Network) + " " + shellQuote(addr.String())
 	deadline := time.Now().Add(overlayCheckTimeout)
