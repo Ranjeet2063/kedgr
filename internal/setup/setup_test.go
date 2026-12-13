@@ -733,6 +733,10 @@ func TestProbeScript(t *testing.T) {
 			t.Errorf("the probe contains %q", bad)
 		}
 	}
+	buildLine := `echo "docker_build=$($t docker version --format '{{json .Server.GitCommit}} {{json .Server.Platform.Name}}' 2>/dev/null)"`
+	if !strings.Contains(script, buildLine) || strings.Index(script, buildLine) < strings.Index(script, `[ "$active" = active ]`) {
+		t.Error("Docker build query missing or outside the active branch")
+	}
 	// Docker is asked only after systemd says it runs.
 	if strings.Index(script, "docker version") < strings.Index(script, `[ "$active" = active ]`) {
 		t.Errorf("docker is asked before its service is known to run")

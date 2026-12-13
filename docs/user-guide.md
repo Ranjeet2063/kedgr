@@ -280,7 +280,7 @@ The steps run in this order. Each one checks first and only acts when something 
 | --- | --- |
 | `connect` | Connects over SSH, or locally, and finds out whether it is root or can `sudo`. |
 | `check` | Confirms Linux with systemd, a supported CPU and an assigned listen address, and checks the desired configuration for conflicts. Before provisioning, live setup also refuses an unusable binary source, an unavailable required release, an invalid supplied key or an occupied listen address. |
-| `docker` | Confirms Docker Engine is installed (version 25 or newer), enabled at boot and running. Installs it with Docker's official script when it is missing (unless `--no-install-docker`), and starts it when it is stopped. A Docker you did not install is never upgraded or reconfigured. |
+| `docker` | Confirms Docker Engine is installed (version 25 or newer), enabled at boot and running. Installs it with Docker's official script when it is missing (unless `--no-install-docker`), and starts it when it is stopped. A Docker you did not install is never upgraded or reconfigured. Before a server joins the cluster, `preflight` requires its Docker build to match the agent server's. |
 | `swarm` | Turns on Swarm with your private address as the advertise address, with the management port on that address only. A server that already is a manager keeps its Swarm. A worker in another Swarm stops the run. |
 | `network` | Creates the attachable overlay network for this hosted environment (`todo-prod` by default, or the name in the manifest), unless it exists. An existing network that is not an attachable overlay stops the run. Setup also checks the ingress and shared overlay subnets against the host's assigned network prefixes. |
 | `user` | Creates the `kedgr` system user and adds it to the `docker` group. |
@@ -3913,7 +3913,7 @@ kedgr setup -e prod
 
 Setup runs the `agent: true` server first, then each remaining server in name order, stopping with exit 1 on the first failure. On each joining server, setup runs `connect`, `check`, `docker`, `user`, `binary`, `cluster`, `preflight`, `placement`, `swarm`, `label`, `rotate`, `node` and `verify`:
 
-- `preflight` checks that the joining server can reach `<agent address>:2377` and `<agent address>:7946` over TCP and that its underlay MTU is at least the overlay network's MTU plus 50 bytes (`the underlay MTU <N> is below the overlay's <M> + 50`).
+- `preflight` compares Docker's version, Git commit and platform name with the agent server's build before the Swarm join. A different build is refused with `this server runs Docker <own> and <agent server> runs Docker <theirs>: install the same Docker build on both, then run setup again`. An unreadable build is refused with `could not read this server's Docker build` or `could not read the Docker build of <agent server>`. A server already in the Swarm is not refused for a different or unreadable build; its step detail carries a note. It also checks that the joining server can reach `<agent address>:2377` and `<agent address>:7946` over TCP and that its underlay MTU is at least the overlay network's MTU plus 50 bytes (`the underlay MTU <N> is below the overlay's <M> + 50`).
 - `swarm` joins the server without ever printing or passing the Swarm join token in clear (it wraps the token for a one-run key pair on the joining server) and immediately rotates the Swarm join token right after the join attempt whether it succeeds or fails, keeping a pending rotation record if rotation fails.
 - `label` applies `kedgr.server=<name>` and `servers.<name>.labels` on the manager.
 - `rotate` confirms the join token rotation from `swarm` and finishes any pending rotation left by an earlier run.
@@ -3921,6 +3921,8 @@ Setup runs the `agent: true` server first, then each remaining server in name or
 - `verify` confirms that the agent sees the server in Swarm `ready` state with node protocol `current`, and prints its Swarm state, availability and node status. It does not check availability (a drained server still passes setup), so check the `Availability` column of `kedgr server list -e prod` to confirm the server will accept tasks.
 
 Pass `--server <name>` to set up or upgrade one server at a time. When targeting a non-agent server, setup refuses to put a node ahead of an older agent (`the agent runs an older node protocol; set up the agent's server first`), so upgrade the agent's server first when upgrading server by server. With `--json`, setup writes one JSON object per line (JSON Lines), each with `"server"` set to the manifest server name.
+
+Upgrade Docker on all servers together in one maintenance window. Hold Docker's packages so automatic updates cannot upgrade one server alone. Setup installs the newest Docker on a server that has none, so install the cluster's build first when the cluster runs an older one. `doctor` compares version numbers only and cannot detect two different builds with the same version number.
 
 Check the cluster once setup finishes:
 

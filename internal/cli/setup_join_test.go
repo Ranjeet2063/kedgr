@@ -548,6 +548,38 @@ func TestJoinStepRefusals(t *testing.T) {
 			want: "the agent's server is not set up; run setup for it first",
 		},
 		{
+			name: "preflight refuses another Docker version",
+			setup: func(mgr, box *joinFakeHost, _ *joinClusterFake) {
+				box.base.probe = strings.ReplaceAll(box.base.probe, `docker_version=29.9.3`, `docker_version=29.1.3`)
+			},
+			step: "preflight",
+			want: "this server runs Docker 29.1.3 (6a43e3d, Docker Engine - Community) and pg runs Docker 29.9.3 (6a43e3d, Docker Engine - Community): install the same Docker build on both, then run setup again",
+		},
+		{
+			name: "preflight refuses the same version from another build",
+			setup: func(mgr, box *joinFakeHost, _ *joinClusterFake) {
+				box.base.probe = strings.ReplaceAll(box.base.probe, `docker_build="6a43e3d" "Docker Engine - Community"`, `docker_build="29.9.3-0ubuntu1" ""`)
+			},
+			step: "preflight",
+			want: "this server runs Docker 29.9.3 (29.9.3-0ubuntu1) and pg runs Docker 29.9.3 (6a43e3d, Docker Engine - Community): install the same Docker build on both, then run setup again",
+		},
+		{
+			name: "preflight refuses an unreadable build",
+			setup: func(mgr, box *joinFakeHost, _ *joinClusterFake) {
+				box.base.probe = strings.ReplaceAll(box.base.probe, `docker_build=`, `ignored_build=`)
+			},
+			step: "preflight",
+			want: "could not read this server's Docker build",
+		},
+		{
+			name: "preflight refuses an unreadable agent build",
+			setup: func(mgr, box *joinFakeHost, _ *joinClusterFake) {
+				mgr.base.probe = strings.ReplaceAll(mgr.base.probe, `docker_build=`, `ignored_build=`)
+			},
+			step: "preflight",
+			want: "could not read the Docker build of pg",
+		},
+		{
 			name: "preflight refuses unreachable 2377",
 			setup: func(_, box *joinFakeHost, _ *joinClusterFake) {
 				box.reachFail = "172.31.250.10:2377"
@@ -632,7 +664,7 @@ func TestJoinStepRefusals(t *testing.T) {
 			mgr := &joinFakeHost{base: installedManagerBox(t, "ops@pg", "172.31.250.10"), isManager: true, fake: fake, nodeID: "nodepg0000000000000000001"}
 			box := &joinFakeHost{base: inactiveFreshBox(t, "ops@api1", "172.31.250.11"), isManager: false, fake: fake, nodeID: joinNodeID}
 			tc.setup(mgr, box, fake)
-			withRecordedRunners(t, map[string]setup.Runner{"ops@pg": mgr, "ops@api1": box})
+			rec := withRecordedRunners(t, map[string]setup.Runner{"ops@pg": mgr, "ops@api1": box})
 			t.Setenv("KEDGR_SHOP_P5_TOKEN", testNodeAdminTok)
 
 			code, out, errout := runSetupCmd("-e", "p5", "--server", "api1", "--manifest-dir", dir, "--json")
@@ -642,6 +674,13 @@ func TestJoinStepRefusals(t *testing.T) {
 			var report setupReport
 			if err := json.Unmarshal([]byte(out), &report); err != nil {
 				t.Fatalf("decode report: %v\n%s", err, out)
+			}
+			if tc.step == "preflight" {
+				for _, script := range rec["ops@api1"].scripts {
+					if strings.Contains(script, " agent swarm-join ") {
+						t.Fatalf("swarm-join sent after preflight refusal: %s", script)
+					}
+				}
 			}
 			last := report.Steps[len(report.Steps)-1]
 			if last.Step != tc.step || last.Status != setup.StatusFailed || last.Detail != tc.want {
@@ -1031,4 +1070,76 @@ func TestJoinSwarmStepImmediateRotation(t *testing.T) {
 			t.Fatal("pending worker rotation record was not cleared after successful join and rotation")
 		}
 	})
+}
+
+func TestJoinedServerWithAnotherDockerBuildIsNotRefused(t *testing.T) {
+	testJoinedServerDockerBuild(t, false)
+}
+
+func TestJoinedServerWithAnUnreadableDockerBuildIsNotRefused(t *testing.T) {
+	testJoinedServerDockerBuild(t, true)
+}
+
+func testJoinedServerDockerBuild(t *testing.T, unreadable bool) {
+	t.Helper()
+	for _, agentBuild := range []bool{false, true} {
+		name := "this server"
+		if agentBuild {
+			name = "agent server"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := writeClusterManifest(t, `servers:
+  pg:
+    ssh: ops@pg
+    address: 172.31.250.10
+    agent: true
+  api1:
+    ssh: ops@api1
+    address: 172.31.250.11
+`)
+			const nodeID = "nodeapi100000000000000001"
+			fake := newJoinClusterFake(t, nodeID)
+			fake.managerNodes[nodeID] = map[string]string{"kedgr.server": "api1"}
+			fake.nodeVersions[nodeID] = 3
+			mgr := &joinFakeHost{base: installedManagerBox(t, "ops@pg", "172.31.250.10"), isManager: true, fake: fake, nodeID: "nodepg0000000000000000001"}
+			box := &joinFakeHost{base: inactiveFreshBox(t, "ops@api1", "172.31.250.11"), fake: fake, nodeID: nodeID}
+			box.base.probe = strings.ReplaceAll(box.base.probe, "swarm=inactive false", "swarm=active false")
+			host := box
+			if agentBuild {
+				host = mgr
+			}
+			note := "; Docker differs from pg's (29.9.3 (29.9.3-0ubuntu1) here, 29.9.3 (6a43e3d, Docker Engine - Community) there)"
+			if agentBuild {
+				note = "; Docker differs from pg's (29.9.3 (6a43e3d, Docker Engine - Community) here, 29.9.3 (29.9.3-0ubuntu1) there)"
+			}
+			if unreadable {
+				host.base.probe = strings.ReplaceAll(host.base.probe, "docker_build=", "ignored_build=")
+				note = "; this server's Docker build could not be read"
+				if agentBuild {
+					note = "; the Docker build of pg could not be read"
+				}
+			} else {
+				host.base.probe = strings.ReplaceAll(host.base.probe, `docker_build="6a43e3d" "Docker Engine - Community"`, `docker_build="29.9.3-0ubuntu1" ""`)
+			}
+			withRecordedRunners(t, map[string]setup.Runner{"ops@pg": mgr, "ops@api1": box})
+			t.Setenv("KEDGR_SHOP_P5_TOKEN", testNodeAdminTok)
+			code, out, errout := runSetupCmd("-e", "p5", "--server", "api1", "--manifest-dir", dir, "--json")
+			if code != 0 || errout != "" {
+				t.Fatalf("exit %d, stderr %q, stdout %s", code, errout, out)
+			}
+			var report setupReport
+			if err := json.Unmarshal([]byte(out), &report); err != nil {
+				t.Fatal(err)
+			}
+			for _, step := range report.Steps {
+				if step.Step == "preflight" {
+					if step.Status != setup.StatusOK || !strings.HasSuffix(step.Detail, note) {
+						t.Fatalf("preflight = %+v, want ok ending %q", step, note)
+					}
+					return
+				}
+			}
+			t.Fatal("no preflight step")
+		})
+	}
 }
