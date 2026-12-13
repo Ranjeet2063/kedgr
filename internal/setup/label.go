@@ -102,14 +102,8 @@ func nodeCheckStep(ctx context.Context, s *Session) (string, string, error) {
 	if ip == nil {
 		return "", "", errors.New("this server has no address in the manifest")
 	}
-	if !addressAssigned(f, ip) {
-		if s.Opts.SwarmIP != nil {
-			return "", "", fmt.Errorf("%s is not assigned to this server: the manifest's kedgr_address for it must be one of its addresses", ip)
-		}
-		return "", "", fmt.Errorf("%s is not assigned to this server: the manifest's address for it must be one of its addresses", ip)
-	}
-	if s.Opts.SwarmIP != nil && !addressAssigned(f, s.Opts.SwarmIP) {
-		return "", "", fmt.Errorf("%s is not assigned to this server: the manifest's address for it must be one of its addresses", s.Opts.SwarmIP)
+	if err := checkAssignedAddresses(f, ip, s.Opts.SwarmIP, true); err != nil {
+		return "", "", err
 	}
 	s.binary, s.binaryErr = s.prepareBinary(ctx, f, arch)
 	if s.binaryErr != nil && !s.DryRun {

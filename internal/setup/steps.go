@@ -403,17 +403,8 @@ func checkStep(ctx context.Context, s *Session) (string, string, error) {
 	if err := s.checkResolvedPaths(ctx, cfg); err != nil {
 		return "", "", err
 	}
-	if !addressAssigned(f, s.Opts.ListenIP) {
-		if s.listenFromManifest {
-			if s.Opts.SwarmIP != nil {
-				return "", "", fmt.Errorf("%s is not assigned to this server: the manifest's kedgr_address for it must be one of its addresses", s.Opts.ListenIP)
-			}
-			return "", "", fmt.Errorf("%s is not assigned to this server: the manifest's address for it must be one of its addresses", s.Opts.ListenIP)
-		}
-		return "", "", fmt.Errorf("%s is not assigned to this server: --listen needs one of its addresses", s.Opts.ListenIP)
-	}
-	if s.Opts.SwarmIP != nil && !addressAssigned(f, s.Opts.SwarmIP) {
-		return "", "", fmt.Errorf("%s is not assigned to this server: the manifest's address for it must be one of its addresses", s.Opts.SwarmIP)
+	if err := checkAssignedAddresses(f, s.Opts.ListenIP, s.Opts.SwarmIP, s.listenFromManifest); err != nil {
+		return "", "", err
 	}
 	s.binary, s.binaryErr = s.prepareBinary(ctx, f, arch)
 	if s.binaryErr != nil && !s.DryRun {
@@ -435,6 +426,23 @@ func checkStep(ctx context.Context, s *Session) (string, string, error) {
 		assigned += " and " + s.Opts.SwarmIP.String()
 	}
 	return StatusOK, fmt.Sprintf("linux %s, systemd, %s assigned", arch, assigned), nil
+}
+
+// checkAssignedAddresses checks the API address before the Swarm address, naming the source of a missing API address.
+func checkAssignedAddresses(f *Facts, apiIP, swarmIP net.IP, apiFromManifest bool) error {
+	if !addressAssigned(f, apiIP) {
+		if apiFromManifest {
+			if swarmIP != nil {
+				return fmt.Errorf("%s is not assigned to this server: the manifest's kedgr_address for it must be one of its addresses", apiIP)
+			}
+			return fmt.Errorf("%s is not assigned to this server: the manifest's address for it must be one of its addresses", apiIP)
+		}
+		return fmt.Errorf("%s is not assigned to this server: --listen needs one of its addresses", apiIP)
+	}
+	if swarmIP != nil && !addressAssigned(f, swarmIP) {
+		return fmt.Errorf("%s is not assigned to this server: the manifest's address for it must be one of its addresses", swarmIP)
+	}
+	return nil
 }
 
 // addressAssigned reports whether ip is one of the server's addresses.

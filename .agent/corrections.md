@@ -501,3 +501,12 @@
 - Proven: An extra read-only call failed the old assertion and passes the replacement. Swarm init and agent config write mutations before the exact M-A4 refusal each fail the replacement assertion.
 - Existing violations: 1 fixed, 0 baselined. Other setup refusal tests already inspect changing scripts.
 - Follow-up: none.
+
+## 2026-12-13: Share setup address assignment decisions
+
+- Rule: In agent and node setup, decide address assignment order and diagnostics in one function, because duplicated decisions can name different manifest keys after a later edit.
+- Level: 1. Both setup paths delegate the assignment decision to one function; existing tests check its observable messages.
+- Enforced by: checkAssignedAddresses, called with the effective API IP, optional Swarm IP and diagnostic source by checkStep and nodeCheckStep.
+- Proven: The existing agent and node tests pass unchanged before and after extraction. Treating manifest addresses as explicit listen addresses fails both paths; treating an explicit listen address as a manifest address fails its diagnostic test.
+- Existing violations: 2 decision copies consolidated into 1, 0 baselined.
+- Follow-up: none.
