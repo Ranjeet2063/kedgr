@@ -75,8 +75,8 @@ func (s *Session) loadConfig(ctx context.Context, allowClusterUpgrade bool) (*ag
 }
 
 // resolveListen settles the address the agent listens on: --listen on a first run, the configuration's afterwards, or the
-// manifest's address:7710 when neither is set. A different --listen than the configuration's is refused, because setup does
-// not move the agent. A manifest address that is not the configuration's IP is refused so the overlay stays truthful.
+// manifest's Kedgr address:7710 when neither is set. A different --listen than the configuration's is refused, because setup
+// does not move the agent. A manifest Kedgr address that is not the configuration's IP is refused too.
 func (s *Session) resolveListen(ctx context.Context, f *Facts) error {
 	cfg, err := s.loadConfig(ctx, true)
 	if err != nil {
@@ -91,7 +91,10 @@ func (s *Session) resolveListen(ctx context.Context, f *Facts) error {
 			return fmt.Errorf("the agent listens on %s; setup does not move it", cfg.Listen)
 		}
 		if s.Opts.DefaultListenIP != nil && !s.Opts.DefaultListenIP.Equal(ip) {
-			return fmt.Errorf("the agent listens on %s, not on the manifest's address %s: correct the server's address in the manifest", cfg.Listen, s.Opts.DefaultListenIP)
+			if s.Opts.SwarmIP != nil {
+				return fmt.Errorf("the agent listens on %s, not on the manifest's kedgr_address %s: setup does not move the agent; see \"Move the agent API to kedgr_address\" in the user guide", cfg.Listen, s.Opts.DefaultListenIP)
+			}
+			return fmt.Errorf("the agent listens on %s, not on the manifest's address %s: correct the server's address in the manifest, or set kedgr_address when the agent listens on another address than Docker Swarm uses", cfg.Listen, s.Opts.DefaultListenIP)
 		}
 		s.Opts.ListenIP, s.Opts.ListenPort = ip, port
 		return nil

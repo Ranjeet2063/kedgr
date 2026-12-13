@@ -52,11 +52,13 @@ type Options struct {
 	Env         string
 	Project     string // the project of the manifest the CLI read; empty when the directory has none
 	Network     string // the shared overlay network
-	ListenIP    net.IP // the address the agent listens on and Swarm advertises; nil to keep the one the server's agent has
+	ListenIP    net.IP // the address the agent listens on; nil to keep the one the server's agent has
 	ListenPort  int
-	// DefaultListenIP is the manifest's address for the server being set up, or nil. A first install listens on
-	// DefaultListenIP:DefaultListenPort when --listen is not given.
+	// DefaultListenIP is the manifest's Kedgr address for the server being set up: kedgr_address, else address.
 	DefaultListenIP net.IP
+	// SwarmIP is the manifest's address when the server also sets a different kedgr_address: what Swarm advertises and
+	// listens on. Nil means Swarm uses the address it used before the key existed.
+	SwarmIP net.IP
 	// Server is the manifest's servers key of the server being set up when the target came from the manifest's servers,
 	// and empty otherwise. The config step writes it to agent.json's server.
 	Server string
@@ -401,17 +403,17 @@ func checkStep(ctx context.Context, s *Session) (string, string, error) {
 	if err := s.checkResolvedPaths(ctx, cfg); err != nil {
 		return "", "", err
 	}
-	assigned := false
-	for _, a := range f.Addrs {
-		if ip := net.ParseIP(a); ip != nil && ip.Equal(s.Opts.ListenIP) {
-			assigned = true
-		}
-	}
-	if !assigned {
+	if !addressAssigned(f, s.Opts.ListenIP) {
 		if s.listenFromManifest {
+			if s.Opts.SwarmIP != nil {
+				return "", "", fmt.Errorf("%s is not assigned to this server: the manifest's kedgr_address for it must be one of its addresses", s.Opts.ListenIP)
+			}
 			return "", "", fmt.Errorf("%s is not assigned to this server: the manifest's address for it must be one of its addresses", s.Opts.ListenIP)
 		}
 		return "", "", fmt.Errorf("%s is not assigned to this server: --listen needs one of its addresses", s.Opts.ListenIP)
+	}
+	if s.Opts.SwarmIP != nil && !addressAssigned(f, s.Opts.SwarmIP) {
+		return "", "", fmt.Errorf("%s is not assigned to this server: the manifest's address for it must be one of its addresses", s.Opts.SwarmIP)
 	}
 	s.binary, s.binaryErr = s.prepareBinary(ctx, f, arch)
 	if s.binaryErr != nil && !s.DryRun {
@@ -428,7 +430,21 @@ func checkStep(ctx context.Context, s *Session) (string, string, error) {
 			return "", "", err
 		}
 	}
-	return StatusOK, fmt.Sprintf("linux %s, systemd, %s assigned", arch, s.Opts.ListenIP), nil
+	assigned := s.Opts.ListenIP.String()
+	if s.Opts.SwarmIP != nil {
+		assigned += " and " + s.Opts.SwarmIP.String()
+	}
+	return StatusOK, fmt.Sprintf("linux %s, systemd, %s assigned", arch, assigned), nil
+}
+
+// addressAssigned reports whether ip is one of the server's addresses.
+func addressAssigned(f *Facts, ip net.IP) bool {
+	for _, a := range f.Addrs {
+		if parsed := net.ParseIP(a); parsed != nil && parsed.Equal(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 func orUnknown(s string) string {
@@ -592,7 +608,7 @@ func swarmInitScript(ip string) string {
 }
 
 func swarmStep(ctx context.Context, s *Session) (string, string, error) {
-	ip := s.Opts.ListenIP.String()
+	ip := s.swarmAddr()
 	advertise := fmt.Sprintf("would turn on Swarm advertising %s", ip)
 	script := swarmInitScript(ip)
 	if s.freshDocker {

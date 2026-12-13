@@ -10,6 +10,32 @@ import (
 	"testing"
 )
 
+func TestSwarmInitAdvertisesTheSwarmAddress(t *testing.T) {
+	testSwarmInitAddress(t, net.ParseIP("10.0.0.5"), "10.0.0.5")
+}
+
+func TestSwarmInitWithoutSwarmIPIsUnchanged(t *testing.T) {
+	testSwarmInitAddress(t, nil, listenIP)
+}
+
+func testSwarmInitAddress(t *testing.T, swarmIP net.IP, wantIP string) {
+	t.Helper()
+	f := newServer(probeWith(map[string]string{"swarm": "inactive false"}))
+	r := &sequenceServer{fakeServer: f, outputs: [][]string{setUpServer()}}
+	s := newSession(t, f, false).withRunner(r)
+	s.F = ParseFacts(strings.Join(f.probe, "\n"))
+	s.Opts.DefaultListenIP = net.ParseIP("100.64.0.5")
+	s.Opts.SwarmIP = swarmIP
+	status, _, err := swarmStep(t.Context(), s)
+	if err != nil || status != StatusChanged {
+		t.Fatalf("status=%q error=%v", status, err)
+	}
+	want := "docker swarm init --advertise-addr '" + wantIP + "' --listen-addr '" + wantIP + ":2377' >/dev/null"
+	if len(f.changes()) != 1 || f.changes()[0] != want {
+		t.Fatalf("swarm init = %q, want %q", f.changes(), want)
+	}
+}
+
 func TestSwarmInitScriptDiscardsStdoutKeepsStderr(t *testing.T) {
 	wantV4 := "docker swarm init --advertise-addr '172.31.250.10' --listen-addr '172.31.250.10:2377' >/dev/null"
 	if got := swarmInitScript("172.31.250.10"); got != wantV4 {

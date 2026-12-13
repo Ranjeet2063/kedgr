@@ -29,14 +29,10 @@ func labelStep(ctx context.Context, s *Session) (string, string, error) {
 	if s.Opts.Server == "" {
 		return StatusSkipped, "no manifest server name", nil
 	}
-	ip := s.Opts.ListenIP
-	if ip == nil {
-		ip = s.Opts.DefaultListenIP
-	}
-	if ip == nil {
+	addr := s.swarmAddr()
+	if addr == "" {
 		return "", "", errors.New("could not determine the server address for node labeling")
 	}
-	addr := ip.String()
 	f, err := s.facts(ctx)
 	if err != nil {
 		return "", "", err

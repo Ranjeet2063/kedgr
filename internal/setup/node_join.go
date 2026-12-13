@@ -28,7 +28,23 @@ const (
 	pendingRotationSuffix = "; a join token rotation is pending"
 )
 
-func (s *Session) nodeAdvertiseAddr() string {
+// swarmAddr is the address Swarm advertises for this server: SwarmIP, else ListenIP, else DefaultListenIP; "" when none.
+func (s *Session) swarmAddr() string {
+	ip := s.Opts.SwarmIP
+	if ip == nil {
+		ip = s.Opts.ListenIP
+	}
+	if ip == nil {
+		ip = s.Opts.DefaultListenIP
+	}
+	if ip == nil {
+		return ""
+	}
+	return ip.String()
+}
+
+// nodeAPIAddr is the address this server's Kedgr API uses: DefaultListenIP, else ListenIP; "" when none.
+func (s *Session) nodeAPIAddr() string {
 	ip := s.Opts.DefaultListenIP
 	if ip == nil {
 		ip = s.Opts.ListenIP
@@ -38,6 +54,8 @@ func (s *Session) nodeAdvertiseAddr() string {
 	}
 	return ip.String()
 }
+
+func (s *Session) nodeAdvertiseAddr() string { return s.nodeAPIAddr() }
 
 func (s *Session) joinRole() string {
 	if s.Opts.Manager {
