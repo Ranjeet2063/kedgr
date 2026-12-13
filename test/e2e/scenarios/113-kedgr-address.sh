@@ -148,8 +148,9 @@ pass "step 6: hand move and setup pg/api1 ok; CLI URL=$url; doctor exit 0; ps li
 cli remove web </dev/null >"$LOG/kedgr-address-remove.out" 2>&1 || { cat "$LOG/kedgr-address-remove.out" >&2; die "remove web failed"; }
 pass "step 7: remove web exit 0 after terminal event; api1 placement released"
 
-"$BIN" setup -e "$ENVN" --server api1 --leave --manifest-dir "$mdir" --config "$cfg" --json </dev/null \
+KEDGR_CONFIG="$cfg" "$BIN" setup -e "$ENVN" --server api1 --leave --manifest-dir "$mdir" --json </dev/null \
   >"$LOG/kedgr-address-leave.json" 2>"$LOG/kedgr-address-leave.stderr" || {
+    cat "$LOG/kedgr-address-leave.stderr" >&2
     jq -r '.steps[]? | select(.status == "failed") | "\(.step): \(.detail)"' "$LOG/kedgr-address-leave.json" >&2
     die "api1 leave failed"
   }
