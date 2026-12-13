@@ -17,13 +17,17 @@ import (
 
 type nodeDiagnosisRunner struct {
 	setup.Runner
-	box           *nodeFakeHost
-	events        *[]string
-	remote        bool
-	inactive      bool
-	code          int
-	err           error
-	contextErrors *[]string
+	box               *nodeFakeHost
+	events            *[]string
+	remote            bool
+	inactive          bool
+	code              int
+	err               error
+	contextErrors     *[]string
+	stderr            string
+	stdout            string
+	diagnosisAt       *time.Time
+	cancelOnDiagnosis context.CancelFunc
 }
 
 func (r *nodeDiagnosisRunner) Run(ctx context.Context, script string, stdin io.Reader) (setup.Result, error) {
@@ -41,14 +45,22 @@ func (r *nodeDiagnosisRunner) Run(ctx context.Context, script string, stdin io.R
 	case strings.Contains(script, "mv -f /usr/local/bin/kedgr.prev /usr/local/bin/kedgr"):
 		event = "rollback"
 	}
+	if event == "active" {
+		if r.diagnosisAt.IsZero() {
+			*r.diagnosisAt = time.Now()
+		}
+		if r.cancelOnDiagnosis != nil {
+			r.cancelOnDiagnosis()
+		}
+	}
 	if event != "" {
 		*r.events = append(*r.events, event)
-	}
-	if event == "active" || event == "local" || event == "remote" {
 		deadline, bounded := ctx.Deadline()
 		if ctx.Err() != nil || !bounded || time.Until(deadline) > 15*time.Second {
-			*r.contextErrors = append(*r.contextErrors, "diagnosis needs a live bounded recovery context")
+			*r.contextErrors = append(*r.contextErrors, "probe or recovery needs a live bounded context")
 		}
+	}
+	if event == "active" || event == "local" || event == "remote" {
 		if event == "active" {
 			r.box.mu.Lock()
 			active := r.box.nodeActive && !r.inactive
@@ -61,7 +73,7 @@ func (r *nodeDiagnosisRunner) Run(ctx context.Context, script string, stdin io.R
 		if !strings.Contains(script, "'/usr/local/bin/kedgr' agent reach '100.64.0.6:7711'") {
 			return setup.Result{}, errors.New("reach must use the node binary and its address")
 		}
-		return setup.Result{Code: r.code, Stderr: []byte("untrusted diagnostic")}, r.err
+		return setup.Result{Code: r.code, Stderr: []byte(r.stderr), Stdout: []byte(r.stdout)}, r.err
 	}
 	return r.Runner.Run(ctx, script, stdin)
 }
@@ -71,25 +83,43 @@ func TestNodeStepDiagnosesMissingRegistration(t *testing.T) {
 	const unlisted = "kedgr-node runs and pg reaches 100.64.0.6:7711, but the agent does not list this server as current"
 	const old = "kedgr-node did not come up"
 	for _, tc := range []struct {
-		name, path             string
-		inactive               bool
-		localCode, remoteCode  int
-		remoteErr              error
-		recoveryFail, canceled bool
-		want                   string
-		events                 []string
+		name, path                 string
+		inactive                   bool
+		localCode, remoteCode      int
+		remoteErr                  error
+		remoteStderr, remoteStdout string
+		localStderr                string
+		reads                      string
+		cancelDuringDiagnosis      bool
+		recoveryFail, canceled     bool
+		want                       string
+		events                     []string
 	}{
-		{name: "first install unreachable", remoteCode: 1, want: unreachable + "; kedgr-node was stopped", events: []string{"active", "local", "remote", "stop"}},
+		{name: "first install unreachable", remoteCode: 1, remoteStderr: "reach: not reachable\n", want: unreachable + "; kedgr-node was stopped", events: []string{"active", "local", "remote", "stop"}},
 		{name: "inactive node", inactive: true, remoteCode: 1, want: old, events: []string{"active", "stop"}},
 		{name: "agent reaches node", want: unlisted + "; kedgr-node was stopped", events: []string{"active", "local", "remote", "stop"}},
 		{name: "older agent binary", remoteCode: 2, want: old, events: []string{"active", "local", "remote", "stop"}},
 		{name: "local reach fails", localCode: 1, want: old, events: []string{"active", "local", "stop"}},
 		{name: "agent transport fails", remoteCode: 1, remoteErr: errors.New("ssh disconnected"), want: old, events: []string{"active", "local", "remote", "stop"}},
-		{name: "upgrade unreachable", path: "upgrade", remoteCode: 1, want: unreachable + "; the previous kedgr node was put back", events: []string{"active", "local", "remote", "rollback"}},
-		{name: "unchanged unreachable", path: "unchanged", remoteCode: 1, want: unreachable, events: []string{"active", "local", "remote"}},
-		{name: "unconfirmed stop", remoteCode: 1, recoveryFail: true, want: unreachable + "; stopping it could not be confirmed", events: []string{"active", "local", "remote", "stop"}},
-		{name: "unconfirmed rollback", path: "upgrade", remoteCode: 1, recoveryFail: true, want: unreachable + "; restoring and restarting the previous one could not be confirmed", events: []string{"active", "local", "remote", "rollback"}},
+		{name: "upgrade unreachable", path: "upgrade", remoteCode: 1, remoteStderr: "reach: not reachable\n", want: unreachable + "; the previous kedgr node was put back", events: []string{"active", "local", "remote", "rollback"}},
+		{name: "unchanged unreachable", path: "unchanged", remoteCode: 1, remoteStderr: "reach: not reachable\n", want: unreachable, events: []string{"active", "local", "remote"}},
+		{name: "unconfirmed stop", remoteCode: 1, remoteStderr: "reach: not reachable\n", recoveryFail: true, want: unreachable + "; stopping it could not be confirmed", events: []string{"active", "local", "remote", "stop"}},
+		{name: "unconfirmed rollback", path: "upgrade", remoteCode: 1, remoteStderr: "reach: not reachable\n", recoveryFail: true, want: unreachable + "; restoring and restarting the previous one could not be confirmed", events: []string{"active", "local", "remote", "rollback"}},
 		{name: "canceled install", canceled: true, remoteCode: 1, want: old, events: []string{"stop"}},
+		{name: "agent empty diagnostic", remoteCode: 1, want: old, events: []string{"active", "local", "remote", "stop"}},
+		{name: "agent extra stdout", remoteCode: 1, remoteStderr: "reach: not reachable\n", remoteStdout: "untrusted output", want: old, events: []string{"active", "local", "remote", "stop"}},
+		{name: "agent sudo refusal", remoteCode: 1, remoteStderr: "sudo: a password is required\n", want: old, events: []string{"active", "local", "remote", "stop"}},
+		{name: "agent diagnostic prefix", remoteCode: 1, remoteStderr: "sudo: refused\nreach: not reachable\n", want: old, events: []string{"active", "local", "remote", "stop"}},
+		{name: "agent diagnostic suffix", remoteCode: 1, remoteStderr: "reach: not reachable\nextra\n", want: old, events: []string{"active", "local", "remote", "stop"}},
+		{name: "agent diagnostic missing newline", remoteCode: 1, remoteStderr: "reach: not reachable", want: old, events: []string{"active", "local", "remote", "stop"}},
+		{name: "agent diagnostic on stdout", remoteCode: 1, remoteStdout: "reach: not reachable\n", want: old, events: []string{"active", "local", "remote", "stop"}},
+		{name: "local sudo refusal", localCode: 1, localStderr: "sudo: a password is required\n", want: old, events: []string{"active", "local", "stop"}},
+		{name: "all confirmation reads fail", reads: "all fail", want: old, events: []string{"active", "local", "remote", "stop"}},
+		{name: "last confirmation read fails", reads: "last fails", want: old, events: []string{"active", "local", "remote", "stop"}},
+		{name: "last confirmation read succeeds", reads: "last succeeds", want: unlisted + "; kedgr-node was stopped", events: []string{"active", "local", "remote", "stop"}},
+		{name: "server absent from listing", reads: "absent", want: unlisted + "; kedgr-node was stopped", events: []string{"active", "local", "remote", "stop"}},
+		{name: "cancel during diagnosis", cancelDuringDiagnosis: true, remoteCode: 1, remoteStderr: "reach: not reachable\n", want: unreachable + "; kedgr-node was stopped", events: []string{"active", "local", "remote", "stop"}},
+		{name: "cancel during upgrade diagnosis", path: "upgrade", cancelDuringDiagnosis: true, remoteCode: 1, remoteStderr: "reach: not reachable\n", want: unreachable + "; the previous kedgr node was put back", events: []string{"active", "local", "remote", "rollback"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := writeClusterManifest(t, kedgrAddressOverlay())
@@ -112,14 +142,38 @@ func TestNodeStepDiagnosesMissingRegistration(t *testing.T) {
 					box.failStopCode = 1
 					box.failRollbackCode = 1
 				}
-				var events, contextErrors []string
-				local := &nodeDiagnosisRunner{Runner: box, box: box, events: &events, inactive: tc.inactive, code: tc.localCode, contextErrors: &contextErrors}
-				remote := &nodeDiagnosisRunner{Runner: mgr, box: box, events: &events, remote: true, code: tc.remoteCode, err: tc.remoteErr, contextErrors: &contextErrors}
-				withRecordedRunners(t, map[string]setup.Runner{"ops@pg": remote, "ops@api1": local})
-				t.Setenv("KEDGR_SHOP_P5_TOKEN", testNodeAdminTok)
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
+				var diagnosisAt, confirmationStart time.Time
+				var events, contextErrors []string
+				local := &nodeDiagnosisRunner{Runner: box, box: box, events: &events, inactive: tc.inactive, code: tc.localCode, contextErrors: &contextErrors, diagnosisAt: &diagnosisAt, stderr: tc.localStderr}
+				remote := &nodeDiagnosisRunner{Runner: mgr, box: box, events: &events, remote: true, code: tc.remoteCode, err: tc.remoteErr, contextErrors: &contextErrors, diagnosisAt: &diagnosisAt, stderr: tc.remoteStderr, stdout: tc.remoteStdout}
+				withRecordedRunners(t, map[string]setup.Runner{"ops@pg": remote, "ops@api1": local})
+				t.Setenv("KEDGR_SHOP_P5_TOKEN", testNodeAdminTok)
+				if tc.cancelDuringDiagnosis {
+					local.cancelOnDiagnosis = cancel
+				}
 				withSetupServers(t, func(context.Context, string, string, string, string) ([]api.Server, error) {
+					if box.startedNode || box.restartedNode {
+						if confirmationStart.IsZero() {
+							confirmationStart = time.Now()
+						}
+						elapsed := time.Since(confirmationStart)
+						switch tc.reads {
+						case "all fail":
+							return nil, errors.New("HTTP 503")
+						case "last fails":
+							if elapsed >= 60*time.Second {
+								return nil, errors.New("HTTP 503")
+							}
+						case "last succeeds":
+							if elapsed < 60*time.Second {
+								return nil, errors.New("HTTP 503")
+							}
+						case "absent":
+							return nil, nil
+						}
+					}
 					if tc.canceled && box.startedNode {
 						cancel()
 					}
@@ -139,6 +193,12 @@ func TestNodeStepDiagnosesMissingRegistration(t *testing.T) {
 				}
 				if !slices.Equal(events, tc.events) {
 					t.Errorf("events = %v, want %v", events, tc.events)
+				}
+				if !tc.canceled && tc.path != "unchanged" && diagnosisAt.Sub(confirmationStart) != 60*time.Second {
+					t.Errorf("confirmation wait = %v, want 1m0s", diagnosisAt.Sub(confirmationStart))
+				}
+				if tc.cancelDuringDiagnosis && ctx.Err() == nil {
+					t.Error("setup was not canceled during diagnosis")
 				}
 				if len(contextErrors) > 0 {
 					t.Error(contextErrors)

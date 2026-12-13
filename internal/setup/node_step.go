@@ -359,60 +359,75 @@ func findServerRow(rows []api.Server, name string) (api.Server, bool) {
 	return api.Server{}, false
 }
 
-func confirmNodeUp(ctx context.Context, s *Session, token string) (bool, error) {
+type nodeConfirmation uint8
+
+const (
+	nodeConfirmationUnknown nodeConfirmation = iota
+	nodeConfirmationNotCurrent
+	nodeConfirmationUp
+)
+
+func confirmNodeUp(ctx context.Context, s *Session, token string) (nodeConfirmation, error) {
 	deadline := time.Now().Add(nodeConfirmTimeout)
 	for {
 		rows, err := s.listAgentServers(ctx, token)
+		outcome := nodeConfirmationUnknown
 		if err == nil {
+			outcome = nodeConfirmationNotCurrent
 			if row, ok := findServerRow(rows, s.Opts.Server); ok && (row.Node == "current" || row.Node == "behind") {
-				return true, nil
+				return nodeConfirmationUp, nil
 			}
 		} else if isServersAuthError(err) {
-			return false, redactServersErr(err, token)
+			return nodeConfirmationUnknown, redactServersErr(err, token)
 		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			return false, nil
+			return outcome, nil
 		}
 		wait := min(nodeConfirmInterval, remaining)
 		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return false, nil
+			return nodeConfirmationUnknown, nil
 		case <-timer.C:
 		}
 	}
 }
 
 // Diagnose before recovery changes the process or binary being checked. Give recovery its own budget afterwards.
-func nodeFailureMessage(ctx context.Context, s *Session, wantAddr netip.AddrPort) string {
-	const fallback = "kedgr-node did not come up"
+func nodeFailureMessage(ctx context.Context, s *Session, wantAddr netip.AddrPort, confirmation nodeConfirmation) (string, bool) {
 	if ctx.Err() != nil || s.agentR == nil {
-		return fallback
+		return "", false
 	}
 	recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), nodeRecoveryTimeout)
 	defer cancel()
 	res, err := s.R.Run(recoveryCtx, "systemctl is-active --quiet "+nodeUnitName, nil)
 	if err != nil || res.Code != 0 {
-		return fallback
+		return "", false
 	}
 	reach := shellQuote(binPath) + " agent reach " + shellQuote(wantAddr.String())
 	res, err = s.R.Run(recoveryCtx, reach, nil)
 	if err != nil || res.Code != 0 {
-		return fallback
+		return "", false
 	}
 	res, err = s.agentR.Run(recoveryCtx, reach, nil)
 	if err != nil {
-		return fallback
+		return "", false
 	}
 	switch res.Code {
 	case 1:
-		return fmt.Sprintf("kedgr-node runs and listens on %s, but %s cannot reach it: allow %d/tcp from %s to %s", wantAddr, s.Opts.AgentServer, wantAddr.Port(), s.Opts.AgentServer, wantAddr.Addr())
+		if string(res.Stderr) != "reach: not reachable\n" || len(res.Stdout) != 0 {
+			return "", false
+		}
+		return fmt.Sprintf("kedgr-node runs and listens on %s, but %s cannot reach it: allow %d/tcp from %s to %s", wantAddr, s.Opts.AgentServer, wantAddr.Port(), s.Opts.AgentServer, wantAddr.Addr()), true
 	case 0:
-		return fmt.Sprintf("kedgr-node runs and %s reaches %s, but the agent does not list this server as current", s.Opts.AgentServer, wantAddr)
+		if confirmation != nodeConfirmationNotCurrent {
+			return "", false
+		}
+		return fmt.Sprintf("kedgr-node runs and %s reaches %s, but the agent does not list this server as current", s.Opts.AgentServer, wantAddr), true
 	default:
-		return fallback
+		return "", false
 	}
 }
 
@@ -463,14 +478,18 @@ func nodeStep(ctx context.Context, s *Session) (string, string, error) {
 		} else if isServersAuthError(err) {
 			return "", "", redactServersErr(err, token)
 		}
-		up, err := confirmNodeUp(ctx, s, token)
+		confirmation, err := confirmNodeUp(ctx, s, token)
 		if err != nil {
 			return "", "", err
 		}
-		if up {
+		if confirmation == nodeConfirmationUp {
 			return StatusOK, "kedgr-node is current", nil
 		}
-		return "", "", errors.New(nodeFailureMessage(ctx, s, wantAddr))
+		message, diagnosed := nodeFailureMessage(ctx, s, wantAddr, confirmation)
+		if !diagnosed {
+			message = "kedgr-node did not come up"
+		}
+		return "", "", errors.New(message)
 	}
 
 	if s.DryRun {
@@ -551,13 +570,15 @@ func nodeStep(ctx context.Context, s *Session) (string, string, error) {
 	}
 
 	// 5. Confirm within 60 s that the agent sees this server as current or behind.
-	up, err := confirmNodeUp(ctx, s, token)
+	confirmation, err := confirmNodeUp(ctx, s, token)
 	if err != nil {
 		return "", "", err
 	}
-	if !up {
-		message := nodeFailureMessage(ctx, s, wantAddr)
-		diagnosed := message != "kedgr-node did not come up"
+	if confirmation != nodeConfirmationUp {
+		message, diagnosed := nodeFailureMessage(ctx, s, wantAddr, confirmation)
+		if !diagnosed {
+			message = "kedgr-node did not come up"
+		}
 		// 6. Rollback after a binary upgrade, or stop unit on first install (keeping registration).
 		recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), nodeRecoveryTimeout)
 		defer cancel()

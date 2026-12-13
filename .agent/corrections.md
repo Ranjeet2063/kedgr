@@ -539,3 +539,21 @@
 - Proven: A fixture accepted unequal counts before the guard and was rejected after it. Drop, missing-summary, missing-field and duplicate-summary fixtures were rejected; complete and singular-packet summaries passed.
 - Existing violations: 1 shared helper fixed, covering all 3 capture sites; 0 baselined. No other pcap capture helper was found in test/e2e.
 - Follow-up: none.
+
+## 2026-12-14: Require evidence for node setup diagnostics
+
+- Rule: In node-step diagnosis, require the reach helper's exact failure output before naming an unreachable address, and a successful last server listing before naming a registration failure, because sudo and listing failures do not prove either condition.
+- Level: 2. Runtime command output and listing outcomes need behavioral checks; typed confirmation outcomes and an explicit diagnosis flag keep unknown results separate from message wording.
+- Enforced by: TestNodeStepDiagnosesMissingRegistration in internal/cli/setup_node_diagnosis_test.go, covering exact stderr, sudo refusals, failed reads, absent servers and last-read evidence.
+- Proven: The sudo, malformed-output and failed-listing cases failed on 3c95c071. Bare-exit, unknown-listing, stale-evidence, discarded-evidence, ignored-local-failure and message-comparison mutations each fail the tests.
+- Existing violations: 2 shared evidence decisions fixed in the node step, both confirmation callers updated, 0 baselined.
+- Follow-up: none in the node step.
+
+## 2026-12-14: Pin node confirmation timing and recovery contexts
+
+- Rule: In node diagnosis tests, measure the virtual time from the first confirmation read after start to the first diagnostic probe, and cancel setup during diagnosis, because event order alone does not prove the full wait or independent recovery contexts.
+- Level: 2. Virtual timing and cancellation are runtime behavior rather than properties a type can establish.
+- Enforced by: TestNodeStepDiagnosesMissingRegistration, including cancel_during_diagnosis and cancel_during_upgrade_diagnosis; every diagnostic and recovery event checks its live bounded context.
+- Proven: A 59-second confirmation mutation fails with "confirmation wait = 59s, want 1m0s". Mutations deriving diagnosis, recovery or both contexts from setup fail the live-context and recovery assertions.
+- Existing violations: 2 test coverage gaps fixed, 0 baselined; production timeout and cancellation behavior preserved.
+- Follow-up: none.
