@@ -3894,16 +3894,25 @@ Every server needs key-based SSH login to `root` or an account with passwordless
 
 #### Firewall ports
 
-Open these ports on the servers' **private addresses only** (never on a public interface). Like the agent API (`7710/tcp`), `kedgr node` (`7711/tcp`) speaks plain HTTP; use a VPN (such as WireGuard or Tailscale) or an encrypted private network between the servers.
+Open these ports and allow ESP on the servers' **private addresses only** (never on a public interface). Setup creates an encrypted shared overlay for application traffic between servers. The agent API (`7710/tcp`) and `kedgr node` (`7711/tcp`) still speak plain HTTP on each server's Kedgr address (`kedgr_address` when set, else `address`); use a VPN (such as WireGuard or Tailscale) or an encrypted private network for those APIs.
 
 | Port | Protocol | Between | Purpose |
 | --- | --- | --- | --- |
 | `2377` | TCP | Between managers (and from joining nodes to managers) | Docker Swarm cluster management |
 | `7946` | TCP and UDP | Between all cluster servers | Docker Swarm node discovery and gossip |
 | `4789` | UDP | Between all cluster servers | Docker Swarm overlay network (VXLAN) |
+| No port | ESP (IP protocol 50) | Between all cluster servers | Encrypted overlay traffic |
 | `7711` | TCP | From the agent's server to each other server only | `kedgr node` API, on whichever address the node API uses (`kedgr_address` when set, else `address`) |
 
 Keep `7710/tcp` open on whichever address the agent API uses on the agent's server (`kedgr_address` when set, else `address`) for your CLI and CI, as on a single server.
+
+#### Encrypt an existing shared network
+
+A cluster set up with this release gets an encrypted shared network. Setup keeps an existing unencrypted network; `kedgr doctor` warns about it on a cluster of more than one server. Docker cannot switch a network to encrypted in place, and Kedgr has no command for it. On one server, container traffic never leaves the machine, so overlay encryption does not matter there. To get an encrypted shared network on a cluster, set the cluster up again from scratch. For a one-server cluster with an unencrypted network, do this before a second server joins.
+
+Containers on a default encrypted overlay have an interface MTU of 1424 bytes, instead of 1450 on a plain overlay, so a full-sized packet crosses a 1500-byte underlay as a 1500-byte ESP packet without fragmentation.
+
+For jumbo frames, create the attachable overlay by hand before setup with `--opt encrypted --opt com.docker.network.driver.mtu=<underlay MTU>`. The option is the underlay budget: Docker gives containers that budget minus 76 bytes, rounded down to a multiple of 4 (8924 for a 9000-byte underlay). Setup adopts the network, and `preflight` requires every joining server's underlay MTU to be at least the option. No jumbo-frame throughput gain has been measured; Kedgr adds no jumbo-frame setting.
 
 #### Move the agent API to kedgr_address
 
