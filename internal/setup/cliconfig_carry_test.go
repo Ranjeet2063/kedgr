@@ -717,3 +717,142 @@ func TestCLIConfigSkipsStoreWhenDisabledOrEntryIsNew(t *testing.T) {
 		}
 	})
 }
+
+// caseInsensitiveStore wraps credtest.Memory so keys match by strings.EqualFold of their account,
+// like Windows Credential Manager.
+type caseInsensitiveStore struct {
+	mem  *credtest.Memory
+	mu   sync.Mutex
+	keys []credstore.Key
+	dels int
+}
+
+func newCaseInsensitiveStore() *caseInsensitiveStore {
+	return &caseInsensitiveStore{mem: credtest.NewMemory()}
+}
+
+func (c *caseInsensitiveStore) Name() string { return c.mem.Name() }
+
+func (c *caseInsensitiveStore) matchLocked(k credstore.Key) (credstore.Key, bool) {
+	acct := k.Account()
+	for _, existing := range c.keys {
+		if strings.EqualFold(existing.Account(), acct) {
+			return existing, true
+		}
+	}
+	return k, false
+}
+
+func (c *caseInsensitiveStore) seed(k credstore.Key, secret string) error {
+	c.mu.Lock()
+	target, ok := c.matchLocked(k)
+	if !ok {
+		c.keys = append(c.keys, k)
+	}
+	c.mu.Unlock()
+	return c.mem.Set(target, secret)
+}
+
+func (c *caseInsensitiveStore) Get(k credstore.Key) (string, error) {
+	c.mu.Lock()
+	target, _ := c.matchLocked(k)
+	c.mu.Unlock()
+	return c.mem.Get(target)
+}
+
+func (c *caseInsensitiveStore) Set(k credstore.Key, secret string) error {
+	c.mu.Lock()
+	target, ok := c.matchLocked(k)
+	if !ok {
+		c.keys = append(c.keys, k)
+	}
+	c.mu.Unlock()
+	return c.mem.Set(target, secret)
+}
+
+func (c *caseInsensitiveStore) Delete(k credstore.Key) (bool, error) {
+	c.mu.Lock()
+	c.dels++
+	target, _ := c.matchLocked(k)
+	c.mu.Unlock()
+	return c.mem.Delete(target)
+}
+
+func (c *caseInsensitiveStore) Deletes() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.dels
+}
+
+func TestCLIConfigCaseOnlyURLChangeKeepsTheStoredToken(t *testing.T) {
+	const upperURL = "HTTP://10.0.0.5:7710"
+
+	t.Run("case-insensitive store", func(t *testing.T) {
+		path, _ := writeCarryFixture(t, upperURL)
+		store := newCaseInsensitiveStore()
+		if err := store.seed(carryKey(upperURL), carryOldToken); err != nil {
+			t.Fatal(err)
+		}
+
+		s := newCarrySession(path, "10.0.0.5", store, "", false)
+		status, detail, err := cliConfigStep(context.Background(), s)
+		if err != nil {
+			t.Fatalf("cliConfigStep failed: %v", err)
+		}
+		if status != StatusChanged {
+			t.Fatalf("status = %q, want %q", status, StatusChanged)
+		}
+		if strings.Contains(detail, "; ") {
+			t.Fatalf("unexpected note in detail: %q", detail)
+		}
+		if got := readCarryURL(t, path); got != carryOldURL {
+			t.Fatalf("config url = %q, want %q", got, carryOldURL)
+		}
+		if got, err := store.Get(carryKey(carryOldURL)); err != nil || got != carryOldToken {
+			t.Fatalf("new key = (%q, %v), want (%q, nil)", got, err, carryOldToken)
+		}
+		if store.Deletes() != 0 {
+			t.Fatalf("store deletes = %d, want 0", store.Deletes())
+		}
+		tok, src, err := s.existingCredential()
+		if err != nil || tok != carryOldToken || src != agentclient.TokenFromStore {
+			t.Fatalf("existingCredential = (%q, %q, %v), want (%q, %q, nil)", tok, src, err, carryOldToken, agentclient.TokenFromStore)
+		}
+	})
+
+	t.Run("case-sensitive store", func(t *testing.T) {
+		path, _ := writeCarryFixture(t, upperURL)
+		store := newFaultyStore()
+		if err := store.Memory.Set(carryKey(upperURL), carryOldToken); err != nil {
+			t.Fatal(err)
+		}
+
+		s := newCarrySession(path, "10.0.0.5", store, "", false)
+		status, detail, err := cliConfigStep(context.Background(), s)
+		if err != nil {
+			t.Fatalf("cliConfigStep failed: %v", err)
+		}
+		if status != StatusChanged {
+			t.Fatalf("status = %q, want %q", status, StatusChanged)
+		}
+		if strings.Contains(detail, "; ") {
+			t.Fatalf("unexpected note in detail: %q", detail)
+		}
+		if got := readCarryURL(t, path); got != carryOldURL {
+			t.Fatalf("config url = %q, want %q", got, carryOldURL)
+		}
+		if store.Deletes() != 0 {
+			t.Fatalf("store deletes = %d, want 0", store.Deletes())
+		}
+		if got, err := store.Memory.Get(carryKey(carryOldURL)); err != nil || got != carryOldToken {
+			t.Fatalf("new key = (%q, %v), want (%q, nil)", got, err, carryOldToken)
+		}
+		if got, err := store.Memory.Get(carryKey(upperURL)); err != nil || got != carryOldToken {
+			t.Fatalf("old key = (%q, %v), want (%q, nil)", got, err, carryOldToken)
+		}
+		tok, src, err := s.existingCredential()
+		if err != nil || tok != carryOldToken || src != agentclient.TokenFromStore {
+			t.Fatalf("existingCredential = (%q, %q, %v), want (%q, %q, nil)", tok, src, err, carryOldToken, agentclient.TokenFromStore)
+		}
+	})
+}

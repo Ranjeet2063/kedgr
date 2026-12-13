@@ -115,9 +115,14 @@ func (s *Session) carryStoredToken(old, next agentclient.Environment, variableSe
 		}, nil
 	}
 
-	removeOld := func() error {
-		_, err := store.Delete(oldKey)
-		return err
+	var removeOld func() error
+	if !strings.EqualFold(oldKey.Account(), newKey.Account()) {
+		// Windows Credential Manager matches target names without regard to case; deleting the old
+		// account would remove the sole credential when old and new differ only in case.
+		removeOld = func() error {
+			_, err := store.Delete(oldKey)
+			return err
+		}
 	}
 	unmoved := func() (tokenCarry, error) {
 		if variableSet {
