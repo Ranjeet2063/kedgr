@@ -493,4 +493,11 @@
 - Enforced by: TestProbeScript, TestProbePreservesDockerBuildJSON and TestParseFactsDockerBuild/platform_backslash.
 - Proven: The original echo and an echo-restoration mutation fail the script assertion and the real sh byte comparison; the parser refuses the decoded literal backslash as required by the platform grammar.
 - Existing violations: 1 fixed, 0 baselined in the Docker build probe.
+## 2026-12-13: Observe setup refusal side effects
+
+- Rule: In setup refusal tests, assert the absence of changing calls instead of the count or spelling of read-only calls, because harmless probe rewrites must not fail the test.
+- Level: 2. Shell side effects need fixture observations; a type cannot distinguish arbitrary runner scripts.
+- Enforced by: agentFake.changes and TestResolveListen/refuses_an_agent_on_address_when_kedgr_address_is_set, using the existing agentChange classifier.
+- Proven: An extra read-only call failed the old assertion and passes the replacement. Swarm init and agent config write mutations before the exact M-A4 refusal each fail the replacement assertion.
+- Existing violations: 1 fixed, 0 baselined. Other setup refusal tests already inspect changing scripts.
 - Follow-up: none.

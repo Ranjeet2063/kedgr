@@ -58,6 +58,7 @@ type agentFake struct {
 	handoff          []byte       // what kedgr agent handoff-state prints
 
 	calls    []call
+	changes  []string
 	restarts int
 }
 
@@ -69,6 +70,9 @@ func (f *agentFake) Run(ctx context.Context, script string, stdin io.Reader) (Re
 		in, _ = io.ReadAll(stdin)
 	}
 	f.calls = append(f.calls, call{script, in})
+	if agentChange(script) {
+		f.changes = append(f.changes, script)
+	}
 	hash := func(b []byte) string { sum := sha256.Sum256(b); return hex.EncodeToString(sum[:]) }
 	switch {
 	case strings.HasPrefix(script, "# read handoff state"):
@@ -950,8 +954,8 @@ func TestResolveListen(t *testing.T) {
 		if err == nil || err.Error() != want {
 			t.Fatalf("got %v, want %s", err, want)
 		}
-		if got := f.scripts(); len(got) != 2 || !strings.Contains(got[0], "echo \"os=$(uname") || got[1] != "cat "+configPath {
-			t.Fatalf("expected only probe and config read, got %q", got)
+		if len(f.changes) != 0 {
+			t.Fatalf("server changed before refusal: %q", f.changes)
 		}
 	})
 	t.Run("defaults from the manifest address", func(t *testing.T) {
