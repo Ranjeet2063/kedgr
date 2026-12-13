@@ -88,13 +88,13 @@ func (c *Controller) prepareDeployRoles(ctx context.Context, d *deployRun, req R
 	if err != nil {
 		return false
 	}
-	byRole := map[string]state.Binding{}
+	bound := map[unitKey]state.Binding{}
 	for _, b := range bindings {
-		byRole[b.Role] = b
+		bound[unitKey{b.Role, b.Unit}] = b
 	}
 	app := req.Manifest.Apps[req.App]
-	for role := range byRole {
-		if _, ok := app.Roles[role]; !ok {
+	for key := range bound {
+		if _, ok := app.Roles[key.role]; !ok || key.unit > req.Manifest.RoleUnits(req.App, key.role) {
 			d.outcome.Err = "removing managed roles unavailable"
 			return false
 		}
@@ -110,9 +110,12 @@ func (c *Controller) prepareDeployRoles(ctx context.Context, d *deployRun, req R
 	d.budget = budget
 	d.drain = drain
 	d.work = make([]roleWork, 0, len(p.Roles))
-	for ordinal, role := range p.Roles {
-		if !c.planRoleWork(ctx, d, img, byRole, ordinal, role) {
-			return false
+	for _, role := range p.Roles {
+		want := req.Manifest.RoleUnits(req.App, role)
+		for unit := 1; unit <= want; unit++ {
+			if !c.planRoleWork(ctx, d, img, bound, len(d.work), role, unit) {
+				return false
+			}
 		}
 	}
 	// The check step of a publishing deploy confirms, before anything changes, that its routes and records can be published.
@@ -134,7 +137,7 @@ func (c *Controller) prepareDeployRoles(ctx context.Context, d *deployRun, req R
 	return true
 }
 
-func (c *Controller) planRoleWork(ctx context.Context, d *deployRun, img engine.Image, byRole map[string]state.Binding, ordinal int, role string) bool {
+func (c *Controller) planRoleWork(ctx context.Context, d *deployRun, img engine.Image, bound map[unitKey]state.Binding, ordinal int, role string, unit int) bool {
 	req := d.prepared.Request
 	app := req.Manifest.Apps[req.App]
 	r := app.Roles[role]
@@ -172,9 +175,14 @@ func (c *Controller) planRoleWork(ctx context.Context, d *deployRun, img engine.
 			return false
 		}
 	}
-	name := req.Manifest.ServiceName(c.Environment, req.App, role)
+	name := req.Manifest.UnitServiceName(c.Environment, req.App, role, unit)
+	if unit > 1 {
+		if spec, e = renamed(spec, name); e != nil {
+			return false
+		}
+	}
 	intent := state.Intent{Ordinal: ordinal, Kind: "create", Role: role, Name: name, Generation: d.opID, Desired: spec}
-	if b, ok := byRole[role]; ok {
+	if b, ok := bound[unitKey{role, unit}]; ok {
 		name = b.Name
 		// The release's spec goes to the bound service under its bound name. An adopted role keeps the name of the
 		// service it adopted, which is not the generated one.
@@ -285,7 +293,17 @@ func (c *Controller) planRoleWork(ctx context.Context, d *deployRun, img engine.
 		}
 	}
 	intent.Uptime = uptime
-	d.work = append(d.work, roleWork{intent: intent, replicas: replicas, replace: intent.Kind == "update" && connectorModeChanges(req, role, intent.Before), recoveryAllowance: recoveryAllowance, readiness: readiness})
+	want := req.Manifest.RoleUnits(req.App, role)
+	d.work = append(d.work, roleWork{
+		intent:            intent,
+		replicas:          replicas,
+		replace:           intent.Kind == "update" && connectorModeChanges(req, role, intent.Before),
+		recoveryAllowance: recoveryAllowance,
+		readiness:         readiness,
+		unit:              unit,
+		first:             unit == 1,
+		last:              unit == want,
+	})
 	return true
 }
 
@@ -389,7 +407,7 @@ func (c *Controller) rollDeployRoles(ctx context.Context, d *deployRun) bool {
 			c.unwindDeploy(ctx, d, e, d.work[:touched])
 			return false
 		}
-		d.bindings = append(d.bindings, state.Binding{App: req.App, Role: w.intent.Role, Name: w.intent.Name, ServiceID: id})
+		d.bindings = append(d.bindings, state.Binding{App: req.App, Role: w.intent.Role, Name: w.intent.Name, ServiceID: id, Unit: w.unit})
 	}
 	d.deadline = time.Now().Add(d.budget)
 	if hold > 0 {

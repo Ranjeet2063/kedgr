@@ -23,6 +23,8 @@ type everyServerRoleEngine struct {
 	mu                 sync.Mutex
 	nodes              []engine.Node
 	unhealthyImage     string
+	unhealthyService   string
+	onUpdate           func(name string)
 	desiredStatusReads int
 	startedAt          map[string]time.Time
 	lastUpdateDeadline time.Time
@@ -94,6 +96,7 @@ func (e *everyServerRoleEngine) ServiceTasks(ctx context.Context, id string) ([]
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	var s struct {
+		Name         string
 		TaskTemplate struct {
 			ContainerSpec struct {
 				Image  string
@@ -105,7 +108,16 @@ func (e *everyServerRoleEngine) ServiceTasks(ctx context.Context, id string) ([]
 		return nil, err
 	}
 	prefix := "c-healthy-"
-	if e.unhealthyImage != "" && s.TaskTemplate.ContainerSpec.Image == e.unhealthyImage {
+	unhealthy := false
+	switch {
+	case e.unhealthyService != "" && e.unhealthyImage != "":
+		unhealthy = s.Name == e.unhealthyService && s.TaskTemplate.ContainerSpec.Image == e.unhealthyImage
+	case e.unhealthyService != "":
+		unhealthy = s.Name == e.unhealthyService
+	case e.unhealthyImage != "":
+		unhealthy = s.TaskTemplate.ContainerSpec.Image == e.unhealthyImage
+	}
+	if unhealthy {
 		prefix = "c-starting-"
 	}
 	since := e.startedAt[id]
@@ -161,6 +173,12 @@ func (e *everyServerRoleEngine) UpdateService(ctx context.Context, id string, ve
 	}
 	if isGlobalSpec(live.Spec) != isGlobalSpec(spec) {
 		return fmt.Errorf("service mode change is not allowed: %w", &engine.StatusError{Code: 400})
+	}
+	e.mu.Lock()
+	onUpdate := e.onUpdate
+	e.mu.Unlock()
+	if onUpdate != nil {
+		onUpdate(specName(spec))
 	}
 	if err := e.loggedEngine.UpdateService(ctx, id, version, spec, auth); err != nil {
 		return err
