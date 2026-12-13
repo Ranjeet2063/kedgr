@@ -91,7 +91,7 @@ type Cloudflare struct {
 	Tunnel         string `json:"tunnel,omitempty" yaml:"tunnel,omitempty"`
 	DNS            *bool  `json:"dns,omitempty" yaml:"dns,omitempty"`
 
-	Placement *Placement `json:"placement,omitempty" yaml:"placement,omitempty"`
+	Placement *ConnectorPlacement `json:"placement,omitempty" yaml:"placement,omitempty"`
 }
 type Registry struct {
 	Username       string `json:"username" yaml:"username"`

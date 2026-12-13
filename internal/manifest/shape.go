@@ -49,7 +49,7 @@ func (w *shapeWalk) walk(n *yaml.Node, t reflect.Type, path, field, owner string
 	}
 	// YAML reads an unquoted 1 or true as a number or a boolean. A node label value is a string, so every other
 	// value, a list and a mapping too, gets a problem that says to quote it rather than naming the decoder's types.
-	isLabelMap := owner == "Placement" && strings.HasSuffix(field, "placement.labels") ||
+	isLabelMap := (owner == "Placement" || owner == "ConnectorPlacement") && strings.HasSuffix(field, "placement.labels") ||
 		owner == "Server" && field == "servers.labels"
 	if isLabelMap && t.Kind() == reflect.String && (n.Kind != yaml.ScalarNode || n.Tag != "!!str") {
 		w.shape(path, path+": label values are strings; quote it")

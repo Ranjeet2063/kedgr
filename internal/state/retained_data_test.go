@@ -36,8 +36,8 @@ func TestSchema30AddsRetainedDataToAV29State(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if got, err := s.SchemaVersion(ctx); err != nil || got != 30 {
-		t.Fatalf("schema = %d, error %v, want 30", got, err)
+	if got, err := s.SchemaVersion(ctx); err != nil || got != schemaVersion {
+		t.Fatalf("schema = %d, error %v, want %d", got, err, schemaVersion)
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT name,type,"notnull",pk FROM pragma_table_info('retained_data') ORDER BY cid`)
 	if err != nil {

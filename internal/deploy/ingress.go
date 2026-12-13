@@ -450,16 +450,21 @@ func (c *Controller) routeWants(ctx context.Context, m manifest.Manifest, apps [
 }
 
 // appRouteWants lists the routes of one image app for the bindings its release holds: one for every hostname of every
-// role. A role routes to its bound service when it is bound, and to its manifest name otherwise.
+// role. A multi-unit role routes to its shared alias <app>-<role>; a one-unit role routes to the binding of unit 1 when
+// bound, and to its manifest name otherwise. Bindings of higher units are never a route target.
 func appRouteWants(m manifest.Manifest, environment, name string, bindings []state.Binding) []RouteWant {
 	bound := map[string]string{}
 	for _, b := range bindings {
-		bound[b.Role] = b.Name
+		if b.Unit == 1 {
+			bound[b.Role] = b.Name
+		}
 	}
 	var out []RouteWant
 	for role, r := range m.Apps[name].Roles {
-		service := bound[role]
-		if service == "" {
+		var service string
+		if m.RoleUnits(name, role) > 1 {
+			service = name + "-" + role
+		} else if service = bound[role]; service == "" {
 			service = m.ServiceName(environment, name, role)
 		}
 		for _, host := range r.Hostnames {

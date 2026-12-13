@@ -244,11 +244,17 @@ func (c *Controller) captureRollout(ctx context.Context, opID string, work []rol
 	hostOf := c.taskDiagnosticHosts()
 	var out []rolloutDiagnostic
 	ready := make(map[string]bool)
+	uncovered := make(map[string]bool)
 	for _, w := range work {
 		evidence, covered := c.captureRole(ctx, opID, w.intent, hostOf, redact, redactable)
 		out = append(out, evidence...)
 		if covered {
-			ready[w.intent.Role] = true
+			if !uncovered[w.intent.Role] {
+				ready[w.intent.Role] = true
+			}
+		} else {
+			uncovered[w.intent.Role] = true
+			delete(ready, w.intent.Role)
 		}
 	}
 	return out, ready
@@ -763,11 +769,13 @@ func rolloutFallback(cause error) string {
 // maxReasonBytes; the cause is cut to make room for the clause, not the clause.
 func addStoppedFirst(reason string, app manifest.App, work []roleWork) string {
 	var clauses []string
+	seen := map[string]bool{}
 	for _, w := range work {
-		if w.intent.Kind != "update" {
+		if w.intent.Kind != "update" || seen[w.intent.Role] {
 			continue
 		}
 		if order, _ := app.UpdateOrder(w.intent.Role); order == manifest.StopFirst {
+			seen[w.intent.Role] = true
 			clauses = append(clauses, "role "+printable(w.intent.Role, 64)+" was stopped first, so it was down until the previous version came back")
 		}
 	}

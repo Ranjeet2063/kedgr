@@ -1205,7 +1205,7 @@ func TestInterruptedRolloutOmitsReadyUptimeSibling(t *testing.T) {
 		req := Request{DeployRequest: api.DeployRequest{App: "web", Manifest: m}}
 		d := deployRun{opID: op.ID, prepared: preparedPlan{Request: req}}
 		for ordinal, role := range []string{"worker", "web"} {
-			if !c.planRoleWork(ctx, &d, engine.Image{}, nil, ordinal, role) {
+			if !c.planRoleWork(ctx, &d, engine.Image{}, nil, ordinal, role, 1) {
 				t.Fatalf("plan %s: %s", role, d.outcome.Err)
 			}
 			intent := d.work[ordinal].intent

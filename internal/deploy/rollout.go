@@ -292,10 +292,19 @@ func rolloutAllowance(hold time.Duration) time.Duration {
 }
 
 type rolloutTiming struct {
-	window time.Duration
-	cutoff time.Time
-	hold   time.Duration
-	drain  time.Duration
+	window      time.Duration
+	cutoff      time.Time
+	hold        time.Duration
+	drain       time.Duration
+	skipStarted bool
+	skipReady   bool
+}
+
+func readyMilestone(role string, skip bool) []state.Event {
+	if skip {
+		return nil
+	}
+	return []state.Event{rolloutMilestone(role, "ready")}
 }
 
 func withRolloutCutoff(ctx context.Context, cutoff time.Time) (context.Context, context.CancelFunc) {
@@ -659,8 +668,10 @@ func createRole(ctx context.Context, j journal, e rolloutEngine, op string, i st
 	if startupCtx.Err() != nil {
 		return "", beforeServiceMutation{errors.New("service health deadline exceeded")}
 	}
-	started := rolloutMilestone(i.Role, "started")
-	i.Event = &started
+	if !timing.skipStarted {
+		started := rolloutMilestone(i.Role, "started")
+		i.Event = &started
+	}
 	if err := j.RecordIntent(startupCtx, op, i); err != nil {
 		if startupCtx.Err() != nil {
 			return "", beforeServiceMutation{errors.New("service health deadline exceeded")}
@@ -702,7 +713,7 @@ func createRole(ctx context.Context, j journal, e rolloutEngine, op string, i st
 	}
 	verifyCtx, stopVerification := withRolloutCutoff(ctx, deadline)
 	defer stopVerification()
-	if err = j.MarkStep(verifyCtx, op, i.Ordinal, "verified", receipt, rolloutMilestone(i.Role, "ready")); err != nil {
+	if err = j.MarkStep(verifyCtx, op, i.Ordinal, "verified", receipt, readyMilestone(i.Role, timing.skipReady)...); err != nil {
 		return "", err
 	}
 	return live.ID, nil
@@ -714,8 +725,10 @@ func updateRole(ctx context.Context, j journal, e rolloutEngine, op string, i st
 	if startupCtx.Err() != nil {
 		return beforeServiceMutation{errors.New("service health deadline exceeded")}
 	}
-	started := rolloutMilestone(i.Role, "started")
-	i.Event = &started
+	if !timing.skipStarted {
+		started := rolloutMilestone(i.Role, "started")
+		i.Event = &started
+	}
 	if err := applyIntent(startupCtx, j, e, op, i, auth); err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			deadline := errors.New("service health deadline exceeded")
@@ -756,7 +769,7 @@ func updateRole(ctx context.Context, j journal, e rolloutEngine, op string, i st
 	if isGlobalSpec(i.Desired) {
 		verifyCtx, stop := withRolloutCutoff(ctx, deadline)
 		defer stop()
-		return j.MarkStep(verifyCtx, op, i.Ordinal, "verified", receipt, rolloutMilestone(i.Role, "ready"))
+		return j.MarkStep(verifyCtx, op, i.Ordinal, "verified", receipt, readyMilestone(i.Role, timing.skipReady)...)
 	}
 	// Add each duration separately so a long configured drain cannot overflow when the grace is added.
 	drainCtx, stopDrain := context.WithDeadline(ctx, time.Now().Add(timing.drain).Add(rolloutVerificationGrace))
@@ -769,7 +782,7 @@ func updateRole(ctx context.Context, j journal, e rolloutEngine, op string, i st
 	if err = waitDrain(drainCtx, e, live.ID, i.Generation); err != nil {
 		return err
 	}
-	return j.MarkStep(drainCtx, op, i.Ordinal, "verified", receipt, rolloutMilestone(i.Role, "ready"))
+	return j.MarkStep(drainCtx, op, i.Ordinal, "verified", receipt, readyMilestone(i.Role, timing.skipReady)...)
 }
 
 // globalComplete is the completion predicate for one fresh observation of a global service.

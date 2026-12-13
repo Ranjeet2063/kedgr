@@ -1,6 +1,7 @@
 package deploy
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -98,34 +99,61 @@ func (c *Controller) imageDrift(ctx context.Context, release state.Release, m ma
 	}
 	sort.Strings(roles)
 	for _, role := range roles {
-		label := app + "/" + role
-		bi := slices.IndexFunc(release.Bindings, func(b state.Binding) bool { return b.Role == role })
-		if bi < 0 {
-			lines = append(lines, label+": no service is bound")
-			continue
-		}
-		bound := release.Bindings[bi]
-		live, err := c.engine().InspectService(ctx, bound.Name)
-		if err != nil {
-			var status *engine.StatusError
-			if errors.As(err, &status) && status.Code == 404 {
-				lines = append(lines, fmt.Sprintf("%s: service %s is gone", label, bound.Name))
+		wantUnits := m.RoleUnits(app, role)
+		byUnit := map[int]state.Binding{}
+		var surplus []state.Binding
+		for _, b := range release.Bindings {
+			if b.Role != role {
 				continue
 			}
-			return nil, nil, errors.New("service unavailable")
+			if b.Unit > wantUnits {
+				surplus = append(surplus, b)
+			} else {
+				byUnit[b.Unit] = b
+			}
 		}
-		if live.ID != bound.ServiceID {
-			lines = append(lines, fmt.Sprintf("%s: service %s is not the one the release bound", label, bound.Name))
-			continue
+		slices.SortFunc(surplus, func(a, b state.Binding) int { return cmp.Compare(a.Unit, b.Unit) })
+		unitLabel := func(unit int) string {
+			if unit <= 1 {
+				return app + "/" + role
+			}
+			return fmt.Sprintf("%s/%s unit %d", app, role, unit)
 		}
-		want, err := c.releaseRoleSpec(prepared, img, role, "")
-		if err != nil {
-			return nil, nil, errors.New("release spec unavailable")
+		var want json.RawMessage
+		for unit := 1; unit <= wantUnits; unit++ {
+			label := unitLabel(unit)
+			bound, ok := byUnit[unit]
+			if !ok {
+				lines = append(lines, label+": no service is bound")
+				continue
+			}
+			live, err := c.engine().InspectService(ctx, bound.Name)
+			if err != nil {
+				var status *engine.StatusError
+				if errors.As(err, &status) && status.Code == 404 {
+					lines = append(lines, fmt.Sprintf("%s: service %s is gone", label, bound.Name))
+					continue
+				}
+				return nil, nil, errors.New("service unavailable")
+			}
+			if live.ID != bound.ServiceID {
+				lines = append(lines, fmt.Sprintf("%s: service %s is not the one the release bound", label, bound.Name))
+				continue
+			}
+			if want == nil {
+				want, err = c.releaseRoleSpec(prepared, img, role, "")
+				if err != nil {
+					return nil, nil, errors.New("release spec unavailable")
+				}
+			}
+			l, s := roleDrift(label, live.Spec, want, c.scaledByOperation(ctx, live.Spec))
+			lines = append(lines, l...)
+			if s != "" {
+				scaled = append(scaled, s)
+			}
 		}
-		l, s := roleDrift(label, live.Spec, want, c.scaledByOperation(ctx, live.Spec))
-		lines = append(lines, l...)
-		if s != "" {
-			scaled = append(scaled, s)
+		for _, b := range surplus {
+			lines = append(lines, fmt.Sprintf("%s: service %s is left from a higher per_server; deploy to remove it", unitLabel(b.Unit), b.Name))
 		}
 	}
 	return lines, scaled, nil

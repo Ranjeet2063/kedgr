@@ -3,6 +3,8 @@ package manifest
 import (
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -676,5 +678,232 @@ func TestEveryServerRoleKeepsNoDefaultReplicas(t *testing.T) {
 	}
 	if _, err := DecodeJSON(encoded); err != nil {
 		t.Fatalf("second DecodeJSON (agent re-check): %v", err)
+	}
+}
+
+func TestPerServerResolves(t *testing.T) {
+	body := `apps:
+  appwide:
+    kind: image
+    image: ghcr.io/acme/api
+    placement:
+      every_server: true
+      per_server: 3
+    roles:
+      web:
+        command: ["serve"]
+      override_one:
+        command: ["work"]
+        placement:
+          every_server: true
+      override_two:
+        command: ["work"]
+        placement:
+          every_server: true
+          per_server: 2
+      pinned:
+        command: ["pin"]
+        placement:
+          server: b
+  roleonly:
+    kind: image
+    image: ghcr.io/acme/api
+    roles:
+      three:
+        command: ["serve"]
+        placement:
+          every_server: true
+          per_server: 3
+      one:
+        command: ["serve"]
+        placement:
+          every_server: true
+          per_server: 1
+      absent:
+        command: ["serve"]
+        placement:
+          every_server: true
+      plain:
+        command: ["serve"]
+  db:
+    kind: compose
+    file: db.yml
+    placement:
+      server: a
+`
+	m := mustPlacement(t, body)
+	for _, tc := range []struct {
+		app, role string
+		want      int
+	}{
+		{"appwide", "web", 3},
+		{"appwide", "override_one", 1},
+		{"appwide", "override_two", 2},
+		{"appwide", "pinned", 1},
+		{"roleonly", "three", 3},
+		{"roleonly", "one", 1},
+		{"roleonly", "absent", 1},
+		{"roleonly", "plain", 1},
+		{"db", "web", 1},
+		{"unknown", "web", 1},
+		{"appwide", "unknown", 1},
+	} {
+		if got := m.RoleUnits(tc.app, tc.role); got != tc.want {
+			t.Errorf("RoleUnits(%q, %q) = %d, want %d", tc.app, tc.role, got, tc.want)
+		}
+	}
+}
+
+func loadPlacementYAML(t *testing.T, body string) (*Manifest, error) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "kedgr.yml"), []byte(placementBase+body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := LoadDetailed(dir, "prod")
+	if err != nil {
+		return nil, err
+	}
+	return res.Manifest, nil
+}
+
+func TestPerServerRefusals(t *testing.T) {
+	const (
+		needsEvery = "per_server needs every_server: true"
+		outOfRange = "must be from 1 to 10"
+		composeOne = "a Compose app runs on one server; use placement.server"
+	)
+	shapes := []placementShape{
+		{name: "app per_server 1 valid", body: imageApp("placement:\n  every_server: true\n  per_server: 1", "")},
+		{name: "app per_server 10 valid", body: imageApp("placement:\n  every_server: true\n  per_server: 10", "")},
+		{name: "role per_server 1 valid", body: imageApp("", "placement:\n  every_server: true\n  per_server: 1")},
+		{name: "role per_server 10 valid", body: imageApp("", "placement:\n  every_server: true\n  per_server: 10")},
+		{"app per_server without every_server", imageApp("placement:\n  per_server: 2", ""), "apps.api.placement.per_server", needsEvery},
+		{"app per_server with labels only", imageApp("placement:\n  labels:\n    tier: api\n  per_server: 2", ""), "apps.api.placement.per_server", needsEvery},
+		{"role per_server without every_server", imageApp("", "placement:\n  per_server: 2"), "apps.api.roles.web.placement.per_server", needsEvery},
+		{"role per_server with every_server false", imageApp("", "placement:\n  every_server: false\n  per_server: 2"), "apps.api.roles.web.placement.per_server", needsEvery},
+		{"app per_server 0", imageApp("placement:\n  every_server: true\n  per_server: 0", ""), "apps.api.placement.per_server", outOfRange},
+		{"app per_server negative", imageApp("placement:\n  every_server: true\n  per_server: -1", ""), "apps.api.placement.per_server", outOfRange},
+		{"app per_server 11", imageApp("placement:\n  every_server: true\n  per_server: 11", ""), "apps.api.placement.per_server", outOfRange},
+		{"role per_server 0", imageApp("", "placement:\n  every_server: true\n  per_server: 0"), "apps.api.roles.web.placement.per_server", outOfRange},
+		{"role per_server 11", imageApp("", "placement:\n  every_server: true\n  per_server: 11"), "apps.api.roles.web.placement.per_server", outOfRange},
+		{"compose app per_server", composeApp("placement:\n  per_server: 2"), "apps.db.placement.per_server", composeOne},
+		{"compose role placement with per_server", composeApp("placement:\n  server: a\nroles:\n  web:\n    placement:\n      every_server: true\n      per_server: 2"), "apps.db.roles.web.placement", composeOne},
+	}
+	checkShapes(t, shapes)
+	for _, s := range shapes {
+		t.Run("YAML/"+s.name, func(t *testing.T) {
+			_, err := loadPlacementYAML(t, s.body)
+			if s.path == "" {
+				if err != nil {
+					t.Fatalf("LoadDetailed refused valid manifest: %v", err)
+				}
+				return
+			}
+			var ps Problems
+			if !errors.As(err, &ps) {
+				t.Fatalf("LoadDetailed err = %v, want problem %s: %s", err, s.path, s.text)
+			}
+			want := Problem{Path: s.path, Message: s.path + ": " + s.text}
+			if len(ps) != 1 || ps[0].Path != want.Path || ps[0].Message != want.Message {
+				t.Errorf("LoadDetailed problems %#v, want only %#v", ps, want)
+			}
+		})
+	}
+}
+
+func TestPerServerIsRefusedOnTheConnector(t *testing.T) {
+	body := connector("placement:\n  every_server: true\n  per_server: 2")
+	check := func(t *testing.T, err error) {
+		t.Helper()
+		var ps Problems
+		if !errors.As(err, &ps) {
+			t.Fatalf("err = %v, want unknown field problem", err)
+		}
+		if len(ps) != 1 || ps[0].Path != "ingress.cloudflare.placement.per_server" || !strings.Contains(ps[0].Message, "per_server") {
+			t.Errorf("problems = %#v, want problem at ingress.cloudflare.placement.per_server naming per_server", ps)
+		}
+	}
+	t.Run("JSON", func(t *testing.T) {
+		_, err := decodePlacement(t, body)
+		check(t, err)
+	})
+	t.Run("YAML", func(t *testing.T) {
+		_, err := loadPlacementYAML(t, body)
+		check(t, err)
+	})
+	t.Run("connector label value still requires quoting", func(t *testing.T) {
+		_, err := loadPlacementYAML(t, connector("placement:\n  every_server: true\n  labels:\n    tier: 1"))
+		var ps Problems
+		if !errors.As(err, &ps) || len(ps) != 1 || !strings.Contains(ps[0].Message, "quote it") {
+			t.Fatalf("err = %v, want quote-it problem", err)
+		}
+	})
+}
+
+func TestPerServerNullIsRefused(t *testing.T) {
+	const wantSuffix = ": a placement selector is null; write it with a value or leave it out"
+	for _, tc := range []struct {
+		name string
+		body string
+		want []string
+	}{
+		{
+			name: "app level",
+			body: `{"apps":{"api":{"placement":{"every_server":true,"per_server":null},"roles":{"web":{}}}}}`,
+			want: []string{"apps.api.placement.per_server" + wantSuffix},
+		},
+		{
+			name: "role level",
+			body: `{"apps":{"api":{"roles":{"web":{"placement":{"every_server":true,"per_server":null}}}}}}`,
+			want: []string{"apps.api.roles.web.placement.per_server" + wantSuffix},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got []string
+			for _, p := range PlacementNulls([]byte(tc.body)) {
+				got = append(got, p.Message)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("problems %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRoleUnitsBoundsInvalidValues(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		perServer int
+		want      int
+	}{
+		{name: "zero", perServer: 0, want: 1},
+		{name: "negative", perServer: -1, want: 1},
+		{name: "one", perServer: 1, want: 1},
+		{name: "two", perServer: 2, want: 2},
+		{name: "max", perServer: MaxPerServer, want: MaxPerServer},
+		{name: "above max", perServer: MaxPerServer + 1, want: 1},
+		{name: "huge", perServer: 4_000_000_000, want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := tc.perServer
+			m := &Manifest{
+				Project: "demo",
+				Apps: map[string]App{
+					"api": {
+						Kind:  "image",
+						Image: "ghcr.io/acme/api",
+						Roles: map[string]Role{
+							"web": {
+								Placement: &Placement{EveryServer: true, PerServer: &n},
+							},
+						},
+					},
+				},
+			}
+			if got := m.RoleUnits("api", "web"); got != tc.want {
+				t.Errorf("RoleUnits(per_server=%d) = %d, want %d", tc.perServer, got, tc.want)
+			}
+		})
 	}
 }

@@ -23,6 +23,11 @@ type everyServerRoleEngine struct {
 	mu                 sync.Mutex
 	nodes              []engine.Node
 	unhealthyImage     string
+	unhealthyService   string
+	onUpdate           func(name string)
+	onDelete           func(name string)
+	failDelete         map[string]error
+	createContainerErr error
 	desiredStatusReads int
 	startedAt          map[string]time.Time
 	lastUpdateDeadline time.Time
@@ -94,6 +99,7 @@ func (e *everyServerRoleEngine) ServiceTasks(ctx context.Context, id string) ([]
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	var s struct {
+		Name         string
 		TaskTemplate struct {
 			ContainerSpec struct {
 				Image  string
@@ -105,7 +111,16 @@ func (e *everyServerRoleEngine) ServiceTasks(ctx context.Context, id string) ([]
 		return nil, err
 	}
 	prefix := "c-healthy-"
-	if e.unhealthyImage != "" && s.TaskTemplate.ContainerSpec.Image == e.unhealthyImage {
+	unhealthy := false
+	switch {
+	case e.unhealthyService != "" && e.unhealthyImage != "":
+		unhealthy = s.Name == e.unhealthyService && s.TaskTemplate.ContainerSpec.Image == e.unhealthyImage
+	case e.unhealthyService != "":
+		unhealthy = s.Name == e.unhealthyService
+	case e.unhealthyImage != "":
+		unhealthy = s.TaskTemplate.ContainerSpec.Image == e.unhealthyImage
+	}
+	if unhealthy {
 		prefix = "c-starting-"
 	}
 	since := e.startedAt[id]
@@ -162,6 +177,12 @@ func (e *everyServerRoleEngine) UpdateService(ctx context.Context, id string, ve
 	if isGlobalSpec(live.Spec) != isGlobalSpec(spec) {
 		return fmt.Errorf("service mode change is not allowed: %w", &engine.StatusError{Code: 400})
 	}
+	e.mu.Lock()
+	onUpdate := e.onUpdate
+	e.mu.Unlock()
+	if onUpdate != nil {
+		onUpdate(specName(spec))
+	}
 	if err := e.loggedEngine.UpdateService(ctx, id, version, spec, auth); err != nil {
 		return err
 	}
@@ -173,6 +194,37 @@ func (e *everyServerRoleEngine) UpdateService(ctx context.Context, id string, ve
 	e.lastUpdateDeadline, _ = ctx.Deadline()
 	e.mu.Unlock()
 	return nil
+}
+
+func (e *everyServerRoleEngine) DeleteService(ctx context.Context, id string) error {
+	name := id
+	if snap, err := e.loggedEngine.InspectService(ctx, id); err == nil {
+		if n := specName(snap.Spec); n != "" {
+			name = n
+		}
+	}
+	e.mu.Lock()
+	onDelete := e.onDelete
+	failErr := e.failDelete[name]
+	e.mu.Unlock()
+	if onDelete != nil {
+		onDelete(name)
+	}
+	e.calls.add("service delete " + name)
+	if failErr != nil {
+		return failErr
+	}
+	return e.loggedEngine.DeleteService(ctx, id)
+}
+
+func (e *everyServerRoleEngine) CreateContainer(ctx context.Context, name string, spec json.RawMessage) (string, error) {
+	e.mu.Lock()
+	err := e.createContainerErr
+	e.mu.Unlock()
+	if err != nil {
+		return "", err
+	}
+	return e.loggedEngine.CreateContainer(ctx, name, spec)
 }
 
 type everyServerHosts struct {
@@ -733,7 +785,7 @@ func TestPlanOfAnEveryServerRoleIgnoresNodeCount(t *testing.T) {
 }
 
 func TestScaleRefusesAnEveryServerRole(t *testing.T) {
-	const want = "the role runs on every matching server; change its placement in the manifest instead"
+	const want = "the role runs on every matching server; set placement.per_server in the manifest to change how many run on each server"
 	ctx := context.Background()
 	admin := Actor{ID: "admin", Admin: true}
 	img := "ghcr.io/acme/api@sha256:" + strings.Repeat("1", 64)
@@ -791,7 +843,7 @@ func TestScaleRefusesAnEveryServerRole(t *testing.T) {
 }
 
 func TestScaleKeepsRoleDiagnostics(t *testing.T) {
-	const want = "the role runs on every matching server; change its placement in the manifest instead"
+	const want = "the role runs on every matching server; set placement.per_server in the manifest to change how many run on each server"
 	ctx := context.Background()
 	admin := Actor{ID: "admin", Admin: true}
 	img := "ghcr.io/acme/api@sha256:" + strings.Repeat("1", 64)

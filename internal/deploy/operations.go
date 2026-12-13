@@ -2,11 +2,13 @@ package deploy
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -138,26 +140,47 @@ func labelledBy(holder map[string]any, owner map[string]string) bool {
 	op, ok := labels["kedgr.operation"].(string)
 	return ok && op != ""
 }
-func (c *Controller) operationBinding(ctx context.Context, app, role string) (state.Binding, error) {
+func (c *Controller) operationBindings(ctx context.Context, app, role string) ([]state.Binding, error) {
 	if c.Store == nil || c.engine() == nil || app == "" {
-		return state.Binding{}, errors.New("managed app unavailable")
+		return nil, errors.New("managed app unavailable")
 	}
 	bindings, err := c.Store.Bindings(ctx, app)
 	if err != nil {
+		return nil, err
+	}
+	var out []state.Binding
+	if role == "" {
+		roles := map[string]bool{}
+		for _, b := range bindings {
+			roles[b.Role] = true
+		}
+		if len(roles) != 1 {
+			return nil, errors.New("role required")
+		}
+		out = slices.Clone(bindings)
+	} else {
+		for _, b := range bindings {
+			if b.Role == role {
+				out = append(out, b)
+			}
+		}
+		if len(out) == 0 {
+			return nil, errors.New("role not found")
+		}
+	}
+	slices.SortFunc(out, func(a, b state.Binding) int { return cmp.Compare(a.Unit, b.Unit) })
+	return out, nil
+}
+
+func (c *Controller) operationBinding(ctx context.Context, app, role string) (state.Binding, error) {
+	bindings, err := c.operationBindings(ctx, app, role)
+	if err != nil {
 		return state.Binding{}, err
 	}
-	if role == "" {
-		if len(bindings) != 1 {
-			return state.Binding{}, errors.New("role required")
-		}
-		return bindings[0], nil
+	if i := slices.IndexFunc(bindings, func(b state.Binding) bool { return b.Unit == 1 }); i >= 0 {
+		return bindings[i], nil
 	}
-	for _, b := range bindings {
-		if b.Role == role {
-			return b, nil
-		}
-	}
-	return state.Binding{}, errors.New("role not found")
+	return bindings[0], nil
 }
 func (c *Controller) inspectOperation(ctx context.Context, req Request, operation string) (state.Binding, engine.ServiceSnapshot, json.RawMessage, int, error) {
 	b, err := c.operationBinding(ctx, req.App, req.Role)
@@ -196,7 +219,7 @@ func (c *Controller) inspectOperation(ctx context.Context, req Request, operatio
 const errScaleEveryServer Refusal = "the connector runs on every matching server; change its placement instead"
 
 // errScaleEveryServerRole refuses scaling an image role that runs on every matching server.
-const errScaleEveryServerRole Refusal = "the role runs on every matching server; change its placement in the manifest instead"
+const errScaleEveryServerRole Refusal = "the role runs on every matching server; set placement.per_server in the manifest to change how many run on each server"
 
 // scaleEveryServer is the refusal of a scale of role of app in applied manifest m, or "" when this check does not
 // refuse it: errScaleEveryServer for the managed connector, errScaleEveryServerRole for an image role. It refuses an
@@ -379,29 +402,85 @@ func (c *Controller) runOperation(ctx context.Context, op state.Operation, actor
 			return state.Outcome{State: "failed", Err: string(refusal)}
 		}
 	}
-	b, live, desired, n, err := c.inspectOperation(ctx, req, op.ID)
+	var bindings []state.Binding
+	if req.Kind == "restart" {
+		bindings, err = c.operationBindings(ctx, req.App, req.Role)
+	} else {
+		var b state.Binding
+		b, err = c.operationBinding(ctx, req.App, req.Role)
+		if err == nil {
+			bindings = []state.Binding{b}
+		}
+	}
 	if err != nil {
 		return state.Outcome{State: "failed", Err: "operation preflight failed"}
+	}
+	// Preflight every unit before mutating the first one, so a gone or unreadable later unit leaves nothing changed.
+	steps := make([]restartStep, 0, len(bindings))
+	for _, b := range bindings {
+		step, err := c.prepareRestartUnit(ctx, m, req, b, op.ID)
+		if err != nil {
+			return state.Outcome{State: "failed", Err: "operation preflight failed"}
+		}
+		steps = append(steps, step)
+	}
+	for idx, step := range steps {
+		if out := c.rollRestartUnit(ctx, op, step, idx+1); out != nil {
+			return *out
+		}
+	}
+	return state.Outcome{State: "succeeded"}
+}
+
+type restartStep struct {
+	b         state.Binding
+	live      engine.ServiceSnapshot
+	desired   json.RawMessage
+	n         int
+	uptime    time.Duration
+	auth      *engine.RegistryAuth
+	countOnly bool
+	match     taskMatch
+	allowance time.Duration
+}
+
+func (c *Controller) prepareRestartUnit(ctx context.Context, m manifest.Manifest, req Request, b state.Binding, opID string) (restartStep, error) {
+	live, err := c.engine().InspectService(ctx, b.Name)
+	if err != nil || live.ID != b.ServiceID {
+		return restartStep{}, errors.New("bound service unavailable")
+	}
+	if err = validateInheritedRuntime(live.Spec); err != nil {
+		return restartStep{}, err
+	}
+	desired, n, err := runtimeSpec(live.Spec, b, m.Project, c.Environment, opID, req.Kind, req.Replicas)
+	if err != nil {
+		return restartStep{}, err
+	}
+	if isGlobalSpec(live.Spec) {
+		n, err = startupTaskCount(live)
+		if err != nil {
+			return restartStep{}, err
+		}
 	}
 	uptime, err := appliedRoleUptime(m.Apps[req.App], b.Role, live.Spec)
 	if err != nil {
-		return state.Outcome{State: "failed", Err: "operation preflight failed"}
+		return restartStep{}, err
 	}
 	auth, err := c.operationAuth(ctx, req.App, live.Spec)
 	if err != nil {
-		return state.Outcome{State: "failed", Err: "operation preflight failed"}
+		return restartStep{}, err
 	}
 	var replacement replacementSpec
 	fromDesired, err := startupTaskCount(live)
 	if json.Unmarshal(live.Spec, &replacement) != nil || err != nil {
-		return state.Outcome{State: "failed", Err: "operation preflight failed"}
+		return restartStep{}, errors.New("service spec unavailable")
 	}
 	countOnly := req.Kind == "scale" && sameTaskTemplate(live.Spec, desired)
-	match, replaced := taskMatch{serviceID: b.ServiceID, generation: op.ID}, fromDesired
+	match, replaced := taskMatch{serviceID: b.ServiceID, generation: opID}, fromDesired
 	if countOnly {
 		// A scale of a labelled service starts no generation: the tasks it keeps and the ones it adds carry the one it runs.
 		if match.generation = specGeneration(live.Spec); match.generation == "" {
-			return state.Outcome{State: "failed", Err: "operation preflight failed"}
+			return restartStep{}, errGenerationUnavailable
 		}
 		replaced = 0
 	}
@@ -411,55 +490,91 @@ func (c *Controller) runOperation(ctx context.Context, op state.Operation, actor
 	}
 	budget, err := replacementBudget(m.Apps[req.App], replaced, toBudget, replacement.parallelism())
 	if err != nil {
-		return state.Outcome{State: "failed", Err: "operation preflight failed"}
+		return restartStep{}, err
 	}
 	allowance, err := addStartupAllowance(serviceCleanupAllowance, budget)
 	if err != nil {
-		return state.Outcome{State: "failed", Err: "operation preflight failed"}
+		return restartStep{}, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, allowance)
+	return restartStep{
+		b:         b,
+		live:      live,
+		desired:   desired,
+		n:         n,
+		uptime:    uptime,
+		auth:      auth,
+		countOnly: countOnly,
+		match:     match,
+		allowance: allowance,
+	}, nil
+}
+
+func (c *Controller) rollRestartUnit(ctx context.Context, op state.Operation, step restartStep, ordinal int) *state.Outcome {
+	unitCtx, cancel := context.WithTimeout(ctx, step.allowance)
 	defer cancel()
-	deadline, _ := ctx.Deadline()
-	i := state.Intent{Ordinal: 1, Kind: "update", Role: b.Role, Name: b.Name, ServiceID: b.ServiceID, SeenVersion: live.Version, Generation: op.ID, Deadline: deadline, Before: live.Spec, Desired: desired, Uptime: uptime}
-	if err = applyIntent(ctx, c.Store, c.engine(), op.ID, i, auth); err != nil {
+	deadline, _ := unitCtx.Deadline()
+	i := state.Intent{
+		Ordinal:     ordinal,
+		Kind:        "update",
+		Role:        step.b.Role,
+		Name:        step.b.Name,
+		ServiceID:   step.b.ServiceID,
+		SeenVersion: step.live.Version,
+		Generation:  op.ID,
+		Deadline:    deadline,
+		Before:      step.live.Spec,
+		Desired:     step.desired,
+		Uptime:      step.uptime,
+	}
+	if err := applyIntent(unitCtx, c.Store, c.engine(), op.ID, i, step.auth); err != nil {
 		switch {
 		case errors.Is(err, errPreviousUpdateUnsettled):
-			return state.Outcome{State: "failed", Err: string(errRuntimePreviousUpdateUnsettled)}
+			out := state.Outcome{State: "failed", Err: string(errRuntimePreviousUpdateUnsettled)}
+			return &out
 		case errors.Is(err, errScaleUpdatePaused):
-			return state.Outcome{State: "failed", Err: string(errScaleUpdatePaused)}
+			out := state.Outcome{State: "failed", Err: string(errScaleUpdatePaused)}
+			return &out
 		case errors.Is(err, errScaleRollbackPaused):
-			return state.Outcome{State: "failed", Err: string(errScaleRollbackPaused)}
+			out := state.Outcome{State: "failed", Err: string(errScaleRollbackPaused)}
+			return &out
 		}
-		return c.runtimeRecovery(ctx, "update", "service update requires recovery", err)
+		out := c.runtimeRecovery(unitCtx, "update", "service update requires recovery", err)
+		return &out
 	}
-	if countOnly {
-		if err = waitScaleSettled(ctx, c.rollout(), match, n, i.Uptime); err != nil {
+	if step.countOnly {
+		if err := waitScaleSettled(unitCtx, c.rollout(), step.match, step.n, i.Uptime); err != nil {
 			if errors.Is(err, errSurplusRunning) {
-				return c.runtimeRecovery(ctx, "drain", "service drain requires recovery", err)
+				out := c.runtimeRecovery(unitCtx, "drain", "service drain requires recovery", err)
+				return &out
 			}
-			return c.runtimeRecovery(ctx, "health", "service health requires recovery", err)
+			out := c.runtimeRecovery(unitCtx, "health", "service health requires recovery", err)
+			return &out
 		}
 	} else {
-		if _, err = waitHealthyTarget(ctx, c.rollout(), match, targetForSpec(c.rollout(), b.ServiceID, desired, n), startBudget{uptime: i.Uptime}, rolloutTiming{}); err != nil {
-			return c.runtimeRecovery(ctx, "health", "service health requires recovery", err)
+		if _, err := waitHealthyTarget(unitCtx, c.rollout(), step.match, targetForSpec(c.rollout(), step.b.ServiceID, step.desired, step.n), startBudget{uptime: i.Uptime}, rolloutTiming{}); err != nil {
+			out := c.runtimeRecovery(unitCtx, "health", "service health requires recovery", err)
+			return &out
 		}
-		if !isGlobalSpec(desired) {
-			if err = waitDrain(ctx, c.rollout(), b.ServiceID, op.ID); err != nil {
-				return c.runtimeRecovery(ctx, "drain", "service drain requires recovery", err)
+		if !isGlobalSpec(step.desired) {
+			if err := waitDrain(unitCtx, c.rollout(), step.b.ServiceID, op.ID); err != nil {
+				out := c.runtimeRecovery(unitCtx, "drain", "service drain requires recovery", err)
+				return &out
 			}
 		}
 		// Scaling to or from zero leaves Swarm with no tasks to replace and no update status to wait for.
 		// Global updates finish on per-node health and old-task drain, never waiting for UpdateStatus "completed" (F3).
-		if !isGlobalSpec(desired) && n > 0 && updateHasTasks(i.Before) {
-			if err = waitUpdate(ctx, c.engine(), b.Name, b.ServiceID); err != nil {
-				return c.runtimeRecovery(ctx, "completion", "service update requires recovery", err)
+		if !isGlobalSpec(step.desired) && step.n > 0 && updateHasTasks(i.Before) {
+			if err := waitUpdate(unitCtx, c.engine(), step.b.Name, step.b.ServiceID); err != nil {
+				out := c.runtimeRecovery(unitCtx, "completion", "service update requires recovery", err)
+				return &out
 			}
 		}
 	}
-	if err = c.Store.MarkStep(ctx, op.ID, i.Ordinal, "verified", json.RawMessage(`{}`)); err != nil {
-		return c.runtimeRecovery(ctx, "journal", "service journal requires recovery", err)
+	if err := c.Store.MarkStep(unitCtx, op.ID, i.Ordinal, "verified", json.RawMessage(`{}`)); err != nil {
+		out := c.runtimeRecovery(unitCtx, "journal", "service journal requires recovery", err)
+		return &out
 	}
-	return state.Outcome{State: "succeeded"}
+	return nil
 }
 
 type taskMatch struct {

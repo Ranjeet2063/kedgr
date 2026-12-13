@@ -1040,7 +1040,7 @@ func seedTaggedRelease(t *testing.T, s *state.Store, requestID, digest, tag stri
 
 // boundBinding is the binding of the web role of app web to a service.
 func boundBinding(name, serviceID string) state.Binding {
-	return state.Binding{App: "web", Role: "web", Name: name, ServiceID: serviceID}
+	return state.Binding{App: "web", Role: "web", Name: name, ServiceID: serviceID, Unit: 1}
 }
 
 // runBound admits a deploy or rollback of app web and returns the operation once it has finished.

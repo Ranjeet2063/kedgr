@@ -98,7 +98,9 @@ func (c *Controller) readyDeployRoles(ctx, verifyCtx context.Context, d *deployR
 		err := waitReady(waitCtx, c.Reacher, network, role, w.intent.Name, app.Roles[role].Port, *w.readiness, readinessPause)
 		stop()
 		if err == nil {
-			c.verifyEvent(ctx, d.opID, role, "readiness", "ok", fmt.Sprintf("role %s: ready: GET %s answered %d on the network", role, w.readiness.Path, w.readiness.Status))
+			if w.last {
+				c.verifyEvent(ctx, d.opID, role, "readiness", "ok", fmt.Sprintf("role %s: ready: GET %s answered %d on the network", role, w.readiness.Path, w.readiness.Status))
+			}
 			continue
 		}
 		if cancelErr := cancelledBy(ctx); cancelErr != nil {

@@ -67,7 +67,10 @@ func printPS(out, errout io.Writer, body []byte, asJSON, all bool) int {
 				desired = fmt.Sprint(*role.Desired)
 			}
 			count := fmt.Sprintf("%d/%s", role.Running, desired)
-			if role.EveryServer {
+			switch {
+			case role.PerServer > 1:
+				count += fmt.Sprintf(" (%d per server)", role.PerServer)
+			case role.EveryServer:
 				count += " (one per server)"
 			}
 			counts = append(counts, count)

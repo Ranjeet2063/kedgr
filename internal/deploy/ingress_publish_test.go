@@ -490,7 +490,7 @@ func TestAdoptionPublishesAfterBinding(t *testing.T) {
 		t.Fatalf("adoption %s: %s", op.State, op.Err)
 	}
 	bindings, err := f.store.Bindings(ctx, "api")
-	if err != nil || len(bindings) != 1 || bindings[0] != (state.Binding{App: "api", Role: "web", Name: "existing-api", ServiceID: "existing-api-id"}) {
+	if err != nil || len(bindings) != 1 || bindings[0] != (state.Binding{App: "api", Role: "web", Name: "existing-api", ServiceID: "existing-api-id", Unit: 1}) {
 		t.Fatalf("bindings %+v: %v", bindings, err)
 	}
 	if got := describeRules(f.tunnelConfig(f.tunnel().ID)); !reflect.DeepEqual(got, []string{"api.example.com||http://existing-api:8080", "||http_status:404"}) {

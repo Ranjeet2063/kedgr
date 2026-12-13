@@ -48,7 +48,9 @@ type roleWork struct {
 	// Recovery allowance if this role and every earlier role in the rollout need to be unwound.
 	recoveryAllowance time.Duration
 	// readiness is the role's readiness policy, checked before the barrier. Nil: the role sets none.
-	readiness *manifest.ReadinessPolicy
+	readiness   *manifest.ReadinessPolicy
+	unit        int
+	first, last bool
 }
 
 func (c *Controller) execute(ctx context.Context, op state.Operation, actor Actor, req Request) {

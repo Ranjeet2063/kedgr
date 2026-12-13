@@ -125,7 +125,11 @@ type Event struct {
 	Data              json.RawMessage
 	Time              time.Time
 }
-type Binding struct{ App, Role, Name, ServiceID string }
+type Binding struct {
+	App, Role, Name, ServiceID string
+	// Unit is 1-based. Finish writes 0 as 1; Bindings and Applied never return 0.
+	Unit int
+}
 type Release struct {
 	ID                  int64
 	App, Digest, Commit string
@@ -840,10 +844,10 @@ func (s *Store) Finish(ctx context.Context, id string, o Outcome) error {
 			return e
 		}
 		for _, b := range r.Bindings {
-			if b.App != r.App || b.Role == "" || b.Name == "" || b.ServiceID == "" {
+			if b.App != r.App || b.Role == "" || b.Name == "" || b.ServiceID == "" || b.Unit < 0 {
 				return errors.New("invalid binding")
 			}
-			if _, e = tx.ExecContext(ctx, `INSERT INTO bindings VALUES(?,?,?,?,?)`, s.env, b.App, b.Role, b.Name, b.ServiceID); e != nil {
+			if _, e = tx.ExecContext(ctx, `INSERT INTO bindings VALUES(?,?,?,?,?,?)`, s.env, b.App, b.Role, b.Name, b.ServiceID, max(b.Unit, 1)); e != nil {
 				return e
 			}
 		}
@@ -1381,14 +1385,14 @@ func (s *Store) Applied(ctx context.Context, app string) (Release, error) {
 	if err != nil {
 		return r, err
 	}
-	rows, err := s.query(ctx, `SELECT app,role,name,service_id FROM bindings WHERE environment=? AND app=? ORDER BY role`, s.env, app)
+	rows, err := s.query(ctx, `SELECT app,role,name,service_id,unit FROM bindings WHERE environment=? AND app=? ORDER BY role,unit`, s.env, app)
 	if err != nil {
 		return r, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var b Binding
-		if err = rows.Scan(&b.App, &b.Role, &b.Name, &b.ServiceID); err != nil {
+		if err = rows.Scan(&b.App, &b.Role, &b.Name, &b.ServiceID, &b.Unit); err != nil {
 			return r, err
 		}
 		r.Bindings = append(r.Bindings, b)
@@ -1807,7 +1811,7 @@ func (s *Store) Protected(ctx context.Context) (bool, error) {
 	return n != 0, err
 }
 func (s *Store) Bindings(ctx context.Context, app string) ([]Binding, error) {
-	rows, err := s.query(ctx, `SELECT app,role,name,service_id FROM bindings WHERE environment=? AND (?='' OR app=?) ORDER BY app,role`, s.env, app, app)
+	rows, err := s.query(ctx, `SELECT app,role,name,service_id,unit FROM bindings WHERE environment=? AND (?='' OR app=?) ORDER BY app,role,unit`, s.env, app, app)
 	if err != nil {
 		return nil, err
 	}
@@ -1815,7 +1819,7 @@ func (s *Store) Bindings(ctx context.Context, app string) ([]Binding, error) {
 	var out []Binding
 	for rows.Next() {
 		var b Binding
-		if err = rows.Scan(&b.App, &b.Role, &b.Name, &b.ServiceID); err != nil {
+		if err = rows.Scan(&b.App, &b.Role, &b.Name, &b.ServiceID, &b.Unit); err != nil {
 			return nil, err
 		}
 		out = append(out, b)

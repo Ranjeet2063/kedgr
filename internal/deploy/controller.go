@@ -1411,30 +1411,33 @@ func (c *Controller) effectiveNames(ctx context.Context, req Request, labels ...
 	if app.Kind != "image" {
 		return nil, nil
 	}
-	bindings := map[string]string{}
+	bindings := map[unitKey]string{}
 	if c.Store != nil {
 		bs, err := c.Store.Bindings(ctx, req.App)
 		if err != nil {
 			return nil, err
 		}
 		for _, b := range bs {
-			bindings[b.Role] = b.Name
+			bindings[unitKey{b.Role, b.Unit}] = b.Name
 		}
 	}
 	claims := []state.Claim{{Kind: state.ClaimNetwork, Name: req.Manifest.NetworkName(c.Environment)}}
 	for _, role := range sortedKeys(app.Roles) {
 		r := app.Roles[role]
-		name := bindings[role]
-		if req.Adopt {
-			name = r.Service
-		}
-		if name == "" {
-			if msg := req.Manifest.ServiceNameError(c.Environment, req.App, role); msg != "" {
-				return nil, Refusal(msg)
+		want := req.Manifest.RoleUnits(req.App, role)
+		for unit := 1; unit <= want; unit++ {
+			name := bindings[unitKey{role, unit}]
+			if req.Adopt && unit == 1 {
+				name = r.Service
 			}
-			name = req.Manifest.ServiceName(c.Environment, req.App, role)
+			if name == "" {
+				if msg := req.Manifest.ServiceNameError(c.Environment, req.App, role); msg != "" {
+					return nil, Refusal(msg)
+				}
+				name = req.Manifest.UnitServiceName(c.Environment, req.App, role, unit)
+			}
+			claims = append(claims, state.Claim{Kind: state.ClaimService, Name: name})
 		}
-		claims = append(claims, state.Claim{Kind: state.ClaimService, Name: name})
 		for _, raw := range r.Volumes {
 			mount, err := manifest.ParseMount(raw)
 			if err != nil {
