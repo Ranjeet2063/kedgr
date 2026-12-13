@@ -148,6 +148,20 @@ wait_for "the agent" curl_local -fsS -o /dev/null "http://$ip1:7710/healthz" || 
 
 cd "$mdir" || die "cannot enter the manifest directory"
 
+# Once all three servers are registered, doctor and the cluster monitor report matching Docker versions.
+doctor_json=$(HOME="$RUN/doctor-no-copy" cli doctor --json </dev/null 2>"$private/doctor-versions.stderr"); code=$?
+expect_code "doctor --json exits 0 with three servers registered" 0 "$code" "$doctor_json $(cat "$private/doctor-versions.stderr")"
+expect_eq "doctor docker_versions is ok on 3 servers" true \
+  "$(jq 'any(.checks[]; .name == "docker_versions" and .ok and (.detail | test("on 3 servers$")))' <<<"$doctor_json")"
+# Wait for the cluster monitor to store docker_versions (first run), then prove its server field is empty.
+docker_versions_row() {
+  cli checks --cluster --json </dev/null 2>/dev/null |
+    jq -e '.[] | select(.name == "docker_versions" and (.server // "") == "")' >/dev/null
+}
+wait_for "checks --cluster lists docker_versions with empty server" docker_versions_row ||
+  die "checks --cluster did not list docker_versions with an empty server: $(cli checks --cluster --json </dev/null 2>&1)"
+pass "checks --cluster lists docker_versions with empty server"
+
 # Step 1: deploy web (both replicas land on api2) and cache (pinned to api1 with volume cachedata).
 out=$(cli deploy web --version "$WEB_V1_DIGEST" --manifest-dir "$mdir" </dev/null 2>&1); code=$?
 printf '%s\n' "$out" >"$LOG/server-ops-deploy-web.out"
