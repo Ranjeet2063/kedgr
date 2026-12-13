@@ -406,10 +406,8 @@ func (m *helperManager) ImageOn(ctx context.Context, host helperImageHost) (stri
 	if err != nil {
 		return "", err
 	}
-	if _, err = imageOn(ctx, host, bin); err != nil {
-		return "", err
-	}
-	return helperRepo + ":" + bin.tag(), nil
+	ref, _, err := ensureHelperImage(ctx, host, bin)
+	return ref, err
 }
 
 var imageMu sync.Mutex
@@ -417,37 +415,39 @@ var imageMu sync.Mutex
 // image returns the helper image for bin on the agent's server, importing it from the agent's binary when Docker does
 // not have it.
 func (m *helperManager) image(ctx context.Context, bin helperBinary) (engine.Image, error) {
-	return imageOn(ctx, m.host, bin)
+	_, img, err := ensureHelperImage(ctx, m.host, bin)
+	return img, err
 }
 
-// imageOn is image on host.
-func imageOn(ctx context.Context, host helperImageHost, bin helperBinary) (engine.Image, error) {
+// ensureHelperImage returns the helper image reference and metadata for bin on host, importing it from bin when Docker
+// does not have it.
+func ensureHelperImage(ctx context.Context, host helperImageHost, bin helperBinary) (string, engine.Image, error) {
 	imageMu.Lock()
 	defer imageMu.Unlock()
 	ref := helperRepo + ":" + bin.tag()
 	img, err := host.InspectImage(ctx, ref)
 	if err == nil {
-		return img, nil
+		return ref, img, nil
 	}
 	if !notFound(err) {
-		return engine.Image{}, helperUnavailable("image unavailable")
+		return "", engine.Image{}, helperUnavailable("image unavailable")
 	}
 	data, err := readBinary(bin)
 	if err != nil {
-		return engine.Image{}, err
+		return "", engine.Image{}, err
 	}
 	archive, err := helperArchive(data)
 	if err != nil {
-		return engine.Image{}, helperUnavailable("image archive failed")
+		return "", engine.Image{}, helperUnavailable("image archive failed")
 	}
 	if err = host.ImportImage(ctx, helperRepo, bin.tag(), helperChanges, archive); err != nil {
-		return engine.Image{}, helperUnavailable("image import failed")
+		return "", engine.Image{}, helperUnavailable("image import failed")
 	}
 	img, err = host.InspectImage(ctx, ref)
 	if err != nil {
-		return engine.Image{}, helperUnavailable("image unavailable")
+		return "", engine.Image{}, helperUnavailable("image unavailable")
 	}
-	return img, nil
+	return ref, img, nil
 }
 
 // lookup returns the helper container of this environment, and false when there is none. A container that holds the
@@ -712,6 +712,17 @@ func (m *helperManager) binaryInfo() (helperBinary, error) {
 	if memo != nil && memo.path == path && memo.size == st.Size() && memo.mtime.Equal(st.ModTime()) {
 		return *memo, nil
 	}
+	bin, err := inspectHelperBinary(path, st)
+	if err != nil {
+		return helperBinary{}, err
+	}
+	m.mu.Lock()
+	m.binary = &bin
+	m.mu.Unlock()
+	return bin, nil
+}
+
+func inspectHelperBinary(path string, st os.FileInfo) (helperBinary, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return helperBinary{}, helperUnavailable("agent binary unavailable")
@@ -721,11 +732,7 @@ func (m *helperManager) binaryInfo() (helperBinary, error) {
 	if _, err = io.Copy(h, f); err != nil {
 		return helperBinary{}, helperUnavailable("agent binary unavailable")
 	}
-	bin := helperBinary{path: path, size: st.Size(), mtime: st.ModTime(), digest: hex.EncodeToString(h.Sum(nil)), static: staticELF(f)}
-	m.mu.Lock()
-	m.binary = &bin
-	m.mu.Unlock()
-	return bin, nil
+	return helperBinary{path: path, size: st.Size(), mtime: st.ModTime(), digest: hex.EncodeToString(h.Sum(nil)), static: staticELF(f)}, nil
 }
 
 // readBinary reads the agent's binary, and fails when it is no longer the file bin describes.
