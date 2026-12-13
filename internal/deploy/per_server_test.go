@@ -1261,3 +1261,353 @@ func TestDiffShowsPerServer(t *testing.T) {
 		t.Fatalf("diff 1->2 = %+v, want changes %q", d12, want12)
 	}
 }
+
+func specForceUpdate(t *testing.T, raw json.RawMessage) uint64 {
+	t.Helper()
+	var s struct {
+		TaskTemplate struct {
+			ForceUpdate uint64
+		}
+	}
+	if err := json.Unmarshal(raw, &s); err != nil {
+		t.Fatal(err)
+	}
+	return s.TaskTemplate.ForceUpdate
+}
+
+func TestRestartRestartsEveryUnitInOrder(t *testing.T) {
+	ctx := context.Background()
+	f, e := newEveryServerFixture(t, twoTierAPINodes())
+	m := everyServerManifest(t, "", `,"placement":{"every_server":true,"per_server":2,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
+	img := "ghcr.io/acme/api@sha256:" + strings.Repeat("1", 64)
+
+	if op := f.deploy("dep-1", "api", img, m); op.State != "succeeded" {
+		t.Fatalf("deploy state=%s err=%q", op.State, op.Err)
+	}
+	s1Before, err := e.InspectService(ctx, "demo-test-api-web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2Before, err := e.InspectService(ctx, "demo-test-api-web-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fu1Before := specForceUpdate(t, s1Before.Spec)
+	fu2Before := specForceUpdate(t, s2Before.Spec)
+
+	e.calls.reset()
+	op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "restart-1", Kind: "restart", App: "api", Role: "web"}})
+	if op.State != "succeeded" {
+		t.Fatalf("restart state=%s err=%q", op.State, op.Err)
+	}
+	wantCalls := []string{
+		"service update demo-test-api-web",
+		"service update demo-test-api-web-2",
+	}
+	if got := e.calls.all(); !slices.Equal(got, wantCalls) {
+		t.Fatalf("calls = %v, want %v", got, wantCalls)
+	}
+	s1After, err := e.InspectService(ctx, "demo-test-api-web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2After, err := e.InspectService(ctx, "demo-test-api-web-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := specForceUpdate(t, s1After.Spec); got != fu1Before+1 {
+		t.Errorf("unit 1 ForceUpdate = %d, want %d", got, fu1Before+1)
+	}
+	if got := specForceUpdate(t, s2After.Spec); got != fu2Before+1 {
+		t.Errorf("unit 2 ForceUpdate = %d, want %d", got, fu2Before+1)
+	}
+	intents, err := f.store.Intents(ctx, op.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(intents) != 2 || intents[0].Phase != "verified" || intents[1].Phase != "verified" || intents[0].Name != "demo-test-api-web" || intents[1].Name != "demo-test-api-web-2" {
+		t.Fatalf("intents = %+v, want 2 verified intents for units 1 and 2", intents)
+	}
+	report, err := f.ctrl.Drift(ctx, "api")
+	if err != nil {
+		t.Fatalf("Drift after restart: %v", err)
+	}
+	if len(report.Lines) != 0 || len(report.Scaled) != 0 {
+		t.Fatalf("drift after restart = %+v, want empty", report)
+	}
+}
+
+func TestRestartRefusesBeforeAnyChangeWhenAUnitIsGone(t *testing.T) {
+	ctx := context.Background()
+	f, e := newEveryServerFixture(t, twoTierAPINodes())
+	m := everyServerManifest(t, "", `,"placement":{"every_server":true,"per_server":2,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
+	img := "ghcr.io/acme/api@sha256:" + strings.Repeat("1", 64)
+
+	if op := f.deploy("dep-1", "api", img, m); op.State != "succeeded" {
+		t.Fatalf("deploy state=%s err=%q", op.State, op.Err)
+	}
+	s1Before, err := e.InspectService(ctx, "demo-test-api-web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2Before, err := e.InspectService(ctx, "demo-test-api-web-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.loggedEngine.DeleteService(ctx, s2Before.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	e.calls.reset()
+	op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "restart-gone", Kind: "restart", App: "api", Role: "web"}})
+	if op.State != "failed" || op.Err != "operation preflight failed" {
+		t.Fatalf("restart state=%s err=%q, want failed with operation preflight failed", op.State, op.Err)
+	}
+	if n := e.calls.count("service update "); n != 0 {
+		t.Fatalf("expected zero updates when unit 2 is gone, got %v", e.calls.all())
+	}
+	s1After, err := e.InspectService(ctx, "demo-test-api-web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s1After.Version != s1Before.Version {
+		t.Fatalf("unit 1 version changed from %d to %d", s1Before.Version, s1After.Version)
+	}
+}
+
+func TestRestartStopsAtTheFirstFailingUnit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		f, e := newEveryServerFixture(t, twoTierAPINodes())
+		m := everyServerManifest(t, `,"deploy":{"deploy_timeout":"10s","drain_timeout":"1s"}`, `,"placement":{"every_server":true,"per_server":2,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
+		img := "ghcr.io/acme/api@sha256:" + strings.Repeat("1", 64)
+
+		if op := f.deploy("dep-1", "api", img, m); op.State != "succeeded" {
+			t.Fatalf("deploy state=%s err=%q", op.State, op.Err)
+		}
+		e.calls.reset()
+		e.mu.Lock()
+		e.unhealthyService = "demo-test-api-web"
+		e.mu.Unlock()
+
+		admitted, _, err := admit(t, f.ctrl, ctx, Actor{ID: "admin", Admin: true}, Request{DeployRequest: api.DeployRequest{RequestID: "restart-fail-u1", Kind: "restart", App: "api", Role: "web"}})
+		if err != nil {
+			t.Fatalf("admit restart: %v", err)
+		}
+		if err := f.ctrl.Drain(ctx); err != nil {
+			t.Fatalf("Drain: %v", err)
+		}
+		op, err := f.store.Operation(ctx, admitted.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if op.State != "recovery_required" || op.Err != "service health requires recovery" {
+			t.Fatalf("restart state=%s err=%q, want recovery_required with service health requires recovery", op.State, op.Err)
+		}
+		if got := e.calls.all(); !slices.Equal(got, []string{"service update demo-test-api-web"}) {
+			t.Fatalf("calls = %v, want only unit 1 updated", got)
+		}
+	})
+}
+
+func TestScaleRefusesAPerServerRole(t *testing.T) {
+	const want = "the role runs on every matching server; set placement.per_server in the manifest to change how many run on each server"
+	ctx := context.Background()
+	admin := Actor{ID: "admin", Admin: true}
+	f, e := newEveryServerFixture(t, twoTierAPINodes())
+	m := everyServerManifest(t, "", `,"placement":{"every_server":true,"per_server":2,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
+	img := "ghcr.io/acme/api@sha256:" + strings.Repeat("1", 64)
+	three := 3
+
+	if op := f.deploy("dep-1", "api", img, m); op.State != "succeeded" {
+		t.Fatalf("deploy state=%s err=%q", op.State, op.Err)
+	}
+	s1Before, _ := e.InspectService(ctx, "demo-test-api-web")
+	s2Before, _ := e.InspectService(ctx, "demo-test-api-web-2")
+
+	req := Request{DeployRequest: api.DeployRequest{Kind: "scale", App: "api", Role: "web", Replicas: &three, DryRun: true}}
+	if _, err := f.ctrl.Plan(ctx, admin, req); err == nil || err.Error() != want {
+		t.Fatalf("Plan scale = %v, want %q", err, want)
+	}
+	op := f.ctrl.runOperation(ctx, state.Operation{ID: "op-scale"}, admin, Request{DeployRequest: api.DeployRequest{Kind: "scale", App: "api", Role: "web", Replicas: &three}})
+	if op.State != "failed" || op.Err != want {
+		t.Fatalf("runOperation scale = %+v, want failed %q", op, want)
+	}
+	s1After, _ := e.InspectService(ctx, "demo-test-api-web")
+	s2After, _ := e.InspectService(ctx, "demo-test-api-web-2")
+	if s1After.Version != s1Before.Version || s2After.Version != s2Before.Version {
+		t.Fatalf("service versions changed: (%d,%d) -> (%d,%d)", s1Before.Version, s2Before.Version, s1After.Version, s2After.Version)
+	}
+}
+
+func TestRestartWithoutARoleNeedsOneRole(t *testing.T) {
+	ctx := context.Background()
+	admin := Actor{ID: "admin", Admin: true}
+	img := "ghcr.io/acme/api@sha256:" + strings.Repeat("1", 64)
+
+	t.Run("one role with two units restarts without role", func(t *testing.T) {
+		f, e := newEveryServerFixture(t, twoTierAPINodes())
+		m := everyServerManifest(t, "", `,"placement":{"every_server":true,"per_server":2,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
+		if op := f.deploy("dep-1", "api", img, m); op.State != "succeeded" {
+			t.Fatalf("deploy state=%s err=%q", op.State, op.Err)
+		}
+		plan, err := f.ctrl.Plan(ctx, admin, Request{DeployRequest: api.DeployRequest{Kind: "restart", App: "api", DryRun: true}})
+		if err != nil || !slices.Equal(plan.Roles, []string{"web"}) {
+			t.Fatalf("Plan restart = %+v, %v, want roles [web]", plan, err)
+		}
+		e.calls.reset()
+		op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "restart-no-role", Kind: "restart", App: "api"}})
+		if op.State != "succeeded" {
+			t.Fatalf("restart state=%s err=%q", op.State, op.Err)
+		}
+		if want := []string{"service update demo-test-api-web", "service update demo-test-api-web-2"}; !slices.Equal(e.calls.all(), want) {
+			t.Fatalf("calls = %v, want %v", e.calls.all(), want)
+		}
+	})
+
+	t.Run("two roles still give role required", func(t *testing.T) {
+		f, _ := newEveryServerFixture(t, twoTierAPINodes())
+		raw := `{"project":"demo","network":"overlay",` +
+			`"servers":{"a":{"ssh":"ops@10.0.0.1","address":"10.0.0.1","agent":true},"b":{"ssh":"ops@10.0.0.2","address":"10.0.0.2"}},` +
+			`"apps":{"api":{"kind":"image","image":"ghcr.io/acme/api","roles":{` +
+			`"web":{"command":["serve"],"placement":{"every_server":true,"per_server":2,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}},` +
+			`"worker":{"command":["work"],"placement":{"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}}}}}}`
+		m, err := manifest.DecodeJSON([]byte(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if op := f.deploy("dep-1", "api", img, *m); op.State != "succeeded" {
+			t.Fatalf("deploy state=%s err=%q", op.State, op.Err)
+		}
+		if _, err := f.ctrl.Plan(ctx, admin, Request{DeployRequest: api.DeployRequest{Kind: "restart", App: "api", DryRun: true}}); err == nil || err.Error() != "role required" {
+			t.Fatalf("Plan restart two roles = %v, want role required", err)
+		}
+	})
+}
+
+func TestDriftOfAPerServerRole(t *testing.T) {
+	ctx := context.Background()
+	f, e := newEveryServerFixture(t, twoTierAPINodes())
+	m2 := everyServerManifest(t, "", `,"placement":{"every_server":true,"per_server":2,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
+	m1 := everyServerManifest(t, "", `,"placement":{"every_server":true,"per_server":1,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
+	img := "ghcr.io/acme/api@sha256:" + strings.Repeat("1", 64)
+
+	if op := f.deploy("dep-1", "api", img, m2); op.State != "succeeded" {
+		t.Fatalf("deploy state=%s err=%q", op.State, op.Err)
+	}
+	report, err := f.ctrl.Drift(ctx, "api")
+	if err != nil {
+		t.Fatalf("Drift after deploy: %v", err)
+	}
+	if len(report.Lines) != 0 || len(report.Scaled) != 0 {
+		t.Fatalf("drift after deploy = %+v, want empty", report)
+	}
+
+	s1, _ := e.InspectService(ctx, "demo-test-api-web")
+	s2, _ := e.InspectService(ctx, "demo-test-api-web-2")
+
+	// Deleted unit 2 reports "api/web unit 2: service demo-test-api-web-2 is gone".
+	if err := e.loggedEngine.DeleteService(ctx, s2.ID); err != nil {
+		t.Fatal(err)
+	}
+	report, err = f.ctrl.Drift(ctx, "api")
+	if err != nil {
+		t.Fatalf("Drift after deleting unit 2: %v", err)
+	}
+	if want := []string{"api/web unit 2: service demo-test-api-web-2 is gone"}; !slices.Equal(report.Lines, want) {
+		t.Fatalf("drift after delete = %q, want %q", report.Lines, want)
+	}
+
+	// Missing binding for unit 2 reports "api/web unit 2: no service is bound".
+	rawM2, _ := json.Marshal(m2)
+	seedMissing, _, err := f.store.Admit(ctx, state.Admission{RequestID: "seed-missing", ActorID: "admin", Kind: "deploy", App: "api", PublicRequest: []byte(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.Finish(ctx, seedMissing.ID, state.Outcome{
+		State: "succeeded",
+		Release: &state.Release{
+			App: "api", Digest: img, Manifest: rawM2,
+			Bindings: []state.Binding{{App: "api", Role: "web", Name: "demo-test-api-web", ServiceID: s1.ID, Unit: 1}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	report, err = f.ctrl.Drift(ctx, "api")
+	if err != nil {
+		t.Fatalf("Drift with missing unit 2 binding: %v", err)
+	}
+	if want := []string{"api/web unit 2: no service is bound"}; !slices.Equal(report.Lines, want) {
+		t.Fatalf("drift missing binding = %q, want %q", report.Lines, want)
+	}
+
+	// Surplus binding above manifest's per_server reports the surplus line.
+	rawM1, _ := json.Marshal(m1)
+	seedSurplus, _, err := f.store.Admit(ctx, state.Admission{RequestID: "seed-surplus", ActorID: "admin", Kind: "deploy", App: "api", PublicRequest: []byte(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.Finish(ctx, seedSurplus.ID, state.Outcome{
+		State: "succeeded",
+		Release: &state.Release{
+			App: "api", Digest: img, Manifest: rawM1,
+			Bindings: []state.Binding{
+				{App: "api", Role: "web", Name: "demo-test-api-web", ServiceID: s1.ID, Unit: 1},
+				{App: "api", Role: "web", Name: "demo-test-api-web-2", ServiceID: s2.ID, Unit: 2},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	report, err = f.ctrl.Drift(ctx, "api")
+	if err != nil {
+		t.Fatalf("Drift with surplus unit 2 binding: %v", err)
+	}
+	if want := []string{"api/web unit 2: service demo-test-api-web-2 is left from a higher per_server; deploy to remove it"}; !slices.Equal(report.Lines, want) {
+		t.Fatalf("drift surplus = %q, want %q", report.Lines, want)
+	}
+}
+
+func TestRemoveDeletesEveryUnit(t *testing.T) {
+	ctx := context.Background()
+	f, e := newEveryServerFixture(t, twoTierAPINodes())
+	m := everyServerManifest(t, "", `,"placement":{"every_server":true,"per_server":2,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
+	img := "ghcr.io/acme/api@sha256:" + strings.Repeat("1", 64)
+
+	if op := f.deploy("dep-1", "api", img, m); op.State != "succeeded" {
+		t.Fatalf("deploy state=%s err=%q", op.State, op.Err)
+	}
+	op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "remove-1", Kind: "remove", App: "api", Manifest: m}})
+	if op.State != "succeeded" {
+		t.Fatalf("remove state=%s err=%q", op.State, op.Err)
+	}
+	for _, name := range []string{"demo-test-api-web", "demo-test-api-web-2"} {
+		if _, err := e.InspectService(ctx, name); err == nil {
+			t.Errorf("service %s still exists after remove", name)
+		}
+	}
+	if bindings, err := f.store.Bindings(ctx, "api"); err != nil || len(bindings) != 0 {
+		t.Fatalf("bindings after remove = %+v, %v, want none", bindings, err)
+	}
+
+	// Already-gone branch also settles claims for every unit's generated name.
+	if err := f.store.AddClaims(ctx, []state.Claim{
+		{Kind: state.ClaimService, Name: "demo-test-api-web"},
+		{Kind: state.ClaimService, Name: "demo-test-api-web-2"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	op2 := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "remove-again", Kind: "remove", App: "api", Manifest: m}})
+	if op2.State != "succeeded" {
+		t.Fatalf("second remove state=%s err=%q", op2.State, op2.Err)
+	}
+	claims, err := f.store.Claims(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cl := range claims {
+		if cl.Kind == state.ClaimService && (cl.Name == "demo-test-api-web" || cl.Name == "demo-test-api-web-2") {
+			t.Errorf("already-gone remove left stale claim: %+v", cl)
+		}
+	}
+}

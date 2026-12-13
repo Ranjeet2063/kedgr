@@ -738,11 +738,14 @@ func (c *Controller) runRemove(ctx context.Context, op state.Operation, actor Ac
 		switch r.app.Kind {
 		case "image":
 			for role, config := range r.app.Roles {
-				name := config.Service
-				if name == "" {
-					name = r.m.ServiceName(c.Environment, req.App, role)
+				if config.Service != "" {
+					claims = append(claims, state.Claim{Kind: state.ClaimService, Name: config.Service})
+					continue
 				}
-				claims = append(claims, state.Claim{Kind: state.ClaimService, Name: name})
+				want := r.m.RoleUnits(req.App, role)
+				for unit := 1; unit <= want; unit++ {
+					claims = append(claims, state.Claim{Kind: state.ClaimService, Name: r.m.UnitServiceName(c.Environment, req.App, role, unit)})
+				}
 			}
 			if req.Volumes {
 				for _, name := range declaredVolumes(r.app, func(v string) string { return r.m.VolumeName(c.Environment, v) }) {
