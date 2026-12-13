@@ -50,15 +50,15 @@ type ocContainer struct {
 }
 
 type overlayCheckFake struct {
-	images     map[string]string
-	containers map[string]*ocContainer
-	names      map[string]string
-	calls      []string
-	created    []*ocContainer
-	nextID     int
-	assignAddr map[string]string
-	failCreate error
-	failStart  error
+	images         map[string]string
+	containers     map[string]*ocContainer
+	names          map[string]string
+	calls          []string
+	created        []*ocContainer
+	nextID         int
+	assignAddr     map[string]string
+	failCreate     error
+	failStart      error
 	waitExit       int
 	waitErr        error
 	importDeadline time.Time
