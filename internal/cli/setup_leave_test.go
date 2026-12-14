@@ -222,8 +222,10 @@ func TestLeaveUsageValidation(t *testing.T) {
 		want string
 	}{
 		{"missing --server", []string{"--leave", "-e", "p5", "--manifest-dir", dir}, "--leave requires --server"},
-		{"with --host", []string{"--leave", "-e", "p5", "--host", "ops@api1", "--manifest-dir", dir}, "--leave requires --server"},
+		{"unmatched --host", []string{"--leave", "-e", "p5", "--host", "ops@unlisted", "--manifest-dir", dir}, "--leave requires --server"},
 		{"with --local", []string{"--leave", "-e", "p5", "--local", "--manifest-dir", dir}, "--leave requires --server"},
+		{"host targeting agent server", []string{"--leave", "-e", "p5", "--host", "ops@pg", "--manifest-dir", dir}, "agent's server"},
+		{"ambiguous host", []string{"--leave", "-e", "dev", "--host", "op@c", "--manifest-dir", manifestWithServers(t, "pi op@c 172.31.250.10", "other op@c 172.31.250.11")}, "other, pi; use --server"},
 		{"targeting agent server", []string{"--leave", "-e", "p5", "--server", "pg", "--manifest-dir", dir}, "agent's server"},
 		{"with --remove", []string{"--leave", "--remove", "-e", "p5", "--server", "api1", "--manifest-dir", dir}, "--leave"},
 		{"with --new-token", []string{"--leave", "--new-token", "-e", "p5", "--server", "api1", "--manifest-dir", dir}, "--new-token"},
@@ -357,37 +359,48 @@ func TestLeaveExecutesStepsInOrder(t *testing.T) {
 
 func TestLeaveDryRunListsStepsWithoutMutating(t *testing.T) {
 	const joinNodeID = "nodeapi100000000000000001"
-	dir := writeClusterManifest(t, twoServerNodeOverlay)
-	_, _, _, events, _ := makeLeavePair(t, joinNodeID)
+	for _, selector := range [][]string{{"--server", "api1"}, {"--host", "ops@api1"}} {
+		t.Run(selector[0], func(t *testing.T) {
+			dir := writeClusterManifest(t, twoServerNodeOverlay)
+			_, _, _, events, _ := makeLeavePair(t, joinNodeID)
 
-	code, out, errout := runSetupCtx(t.Context(), "-e", "p5", "--server", "api1", "--leave", "--dry-run", "--manifest-dir", dir, "--json")
-	if code != 0 || errout != "" {
-		t.Fatalf("exit %d, stderr %q\nstdout:\n%s", code, errout, out)
-	}
-	var report struct {
-		Server string             `json:"server"`
-		DryRun bool               `json:"dry_run"`
-		Leave  bool               `json:"leave"`
-		Steps  []setup.StepResult `json:"steps"`
-		OK     bool               `json:"ok"`
-	}
-	if err := json.Unmarshal([]byte(out), &report); err != nil {
-		t.Fatalf("decode report: %v\n%s", err, out)
-	}
-	if !report.OK || !report.DryRun || !report.Leave {
-		t.Fatalf("report = %+v", report)
-	}
-	byName := map[string]setup.StepResult{}
-	for _, st := range report.Steps {
-		byName[st.Step] = st
-	}
-	for _, step := range []string{"drain", "swarm", "node", "unregister", "remove"} {
-		if byName[step].Status != setup.StatusWouldChange {
-			t.Errorf("dry-run step %s = %+v, want would_change", step, byName[step])
-		}
-	}
-	if !slices.Equal(*events, []string{"drain-dry-run"}) {
-		t.Fatalf("dry-run events = %v, want [drain-dry-run]", *events)
+			code, out, errout := runSetupCtx(t.Context(), append([]string{"-e", "p5", "--leave", "--dry-run", "--manifest-dir", dir, "--json"}, selector...)...)
+			if code != 0 || errout != "" {
+				t.Fatalf("exit %d, stderr %q\nstdout:\n%s", code, errout, out)
+			}
+			var report struct {
+				Server string             `json:"server"`
+				DryRun bool               `json:"dry_run"`
+				Leave  bool               `json:"leave"`
+				Steps  []setup.StepResult `json:"steps"`
+				OK     bool               `json:"ok"`
+			}
+			if err := json.Unmarshal([]byte(out), &report); err != nil {
+				t.Fatalf("decode report: %v\n%s", err, out)
+			}
+			if !report.OK || !report.DryRun || !report.Leave || report.Server != "api1" {
+				t.Fatalf("report = %+v", report)
+			}
+			var steps []string
+			for _, step := range report.Steps {
+				steps = append(steps, step.Step)
+			}
+			if !slices.Equal(steps, []string{"connect", "cluster", "placement", "drain", "swarm", "node", "unregister", "remove"}) {
+				t.Fatalf("leave steps = %v", steps)
+			}
+			byName := map[string]setup.StepResult{}
+			for _, st := range report.Steps {
+				byName[st.Step] = st
+			}
+			for _, step := range []string{"drain", "swarm", "node", "unregister", "remove"} {
+				if byName[step].Status != setup.StatusWouldChange {
+					t.Errorf("dry-run step %s = %+v, want would_change", step, byName[step])
+				}
+			}
+			if !slices.Equal(*events, []string{"drain-dry-run"}) {
+				t.Fatalf("dry-run events = %v, want [drain-dry-run]", *events)
+			}
+		})
 	}
 }
 

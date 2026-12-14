@@ -10,7 +10,7 @@
 # - remove refused on ready api2;
 # - stopping api2's fakeserver and running remove deletes it from Swarm (docker node ls) and unregisters it from the
 #   agent (kedgr server list);
-# - after removing web and cache's retained volume, setup --server api1 --leave drains, leaves, unregisters and removes
+# - after removing web and cache's retained volume, setup --host matching api1 --leave drains, leaves, unregisters and removes
 #   api1 cleanly from both docker node ls and kedgr server list.
 set -uo pipefail
 . "$(dirname "$0")/../lib.sh"
@@ -304,10 +304,10 @@ expect_code "remove web before api1 leave succeeds" 0 "$code" "$out"
 out=$(cli remove cache --volumes </dev/null 2>&1); code=$?
 expect_code "remove cache retained volume before api1 leave succeeds" 0 "$code" "$out"
 
-"$BIN" setup -e "$ENVN" --server api1 --leave --manifest-dir "$mdir" --json </dev/null \
+"$BIN" setup -e "$ENVN" --host "ops@$s2" --leave --manifest-dir "$mdir" --json </dev/null \
   >"$LOG/server-ops-leave-api1.json" 2>"$LOG/server-ops-leave-api1.stderr"; code=$?
 leave_diag=$(jq -r '.steps[]? | "\(.step): \(.status) - \(.detail)"' "$LOG/server-ops-leave-api1.json" 2>/dev/null || cat "$LOG/server-ops-leave-api1.json")
-expect_code "setup --server api1 --leave succeeds" 0 "$code" "$leave_diag $(cat "$LOG/server-ops-leave-api1.stderr")"
+expect_code "setup --host matching api1 --leave succeeds" 0 "$code" "$leave_diag $(cat "$LOG/server-ops-leave-api1.stderr")"
 expect_eq "setup --leave reports ok" true "$(jq -r '.ok // false' "$LOG/server-ops-leave-api1.json")"
 
 nodes_after_leave=$(complete_listing inside "$s1" docker node ls --format '{{.ID}}') || die "cannot list Swarm nodes after leave"

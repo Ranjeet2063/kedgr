@@ -674,6 +674,7 @@ What you give up:
 | `--cluster-alerts FILE\|none` | Replace the server's alert destinations from YAML, or clear them with `none`. Omitting the flag keeps the saved settings. |
 | `--cluster-secret NAME` | Write one server alert credential on an installed agent. This maintenance command uses the setup host selector and briefly stops and starts `kedgr.service`. |
 | `--remove` | Remove one hosted environment after destroying its applied apps. The server must still host another environment. |
+| `--leave` | Drain and remove a non-agent server from the cluster. Select it with `--server NAME` or a `--host` matching exactly one listed server's `ssh`. Unmatched hosts and the agent's own server are refused; multiple SSH matches require `--server`. |
 | `--purge` | Delete the removed environment's state instead of archiving it. Requires `--remove`. |
 | `--dry-run` | Check and report what would change, without changing anything. |
 | `--json` | Report as JSON. |
@@ -3793,7 +3794,7 @@ Use this procedure to move a Berthy v1.0.1 server to Kedgr when an environment h
 
 #### Move an environment to another server
 
-When the old server still runs, `kedgr migrate` moves an environment to another server in one command. A `--host` matching exactly one listed server's `ssh` uses that server's name, default listen address and Swarm address, just like `--server`. Matching is byte for byte, without alias, DNS or user normalization. Duplicate matches are refused with exit 2 and the matching keys; use `--server` to choose. This also applies to `--abort` and `--cleanup`. An unmatched `--host` keeps its usual behavior. Use the same `--host` or `--server` and `--listen` you would give `kedgr setup` for the new server:
+When the old server still runs, `kedgr migrate` moves an environment to another server in one command. A `--host` matching exactly one listed server's `ssh` uses that server's name, default listen address and Swarm address, just like `--server`. Matching is byte for byte, without alias, DNS or user normalization. Duplicate matches are refused with exit 2 and the matching keys; use `--server` to choose. Name matching and ambiguity checks also apply to `--abort` and `--cleanup`. Abort reads the installed agent's listen address for its discard probe, even when it differs from the manifest defaults. An unmatched `--host` keeps its usual behavior. Use the same `--host` or `--server` and `--listen` you would give `kedgr setup` for the new server:
 
 ```bash
 kedgr migrate -e prod --host ops@192.168.50.6 --listen 192.168.50.6:7710 --dry-run

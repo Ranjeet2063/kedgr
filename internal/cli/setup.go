@@ -36,7 +36,7 @@ const setupUsage = "usage: kedgr setup -e ENV [--host USER@SERVER | --server NAM
 	"                    [--project NAME] [--manifest-dir DIR] [--dry-run] [--json] [--verbose]\n" +
 	"       kedgr setup --remove -e ENV [--host USER@SERVER | --server NAME | --local] [--project NAME]\n" +
 	"                    [--manifest-dir DIR] [--config PATH] [--purge] [--dry-run] [--json] [--verbose]\n" +
-	"       kedgr setup --leave -e ENV --server NAME [--project NAME] [--manifest-dir DIR]\n" +
+	"       kedgr setup --leave -e ENV (--server NAME | --host USER@SERVER) [--project NAME] [--manifest-dir DIR]\n" +
 	"                    [--dry-run] [--json] [--verbose]"
 
 // newSetupRunner makes the runner that reaches the server: ssh to host, or this server for local. Tests replace it.
@@ -606,8 +606,6 @@ func parseSetupFlags(args []string, errout io.Writer, fset *flag.FlagSet, opts *
 		return usage("--leave cannot be used with --remove, --cluster-secret, --cluster-alerts or --config")
 	case f.leave && installOnly != "":
 		return usage("--%s cannot be used with --leave", installOnly)
-	case f.leave && !serverGiven:
-		return usage("--leave requires --server NAME")
 	case f.env == "":
 		return usage("setup needs -e ENV: lowercase letters, digits and dashes")
 	case !scope.ValidEnvironment(f.env):
@@ -667,6 +665,9 @@ func parseSetupFlags(args []string, errout io.Writer, fset *flag.FlagSet, opts *
 		if name != "" {
 			f.server, hostGiven, serverGiven = name, false, true
 		}
+	}
+	if f.leave && !serverGiven {
+		return usage("--leave requires --server NAME or --host matching a listed server")
 	}
 	if !f.local && !hostGiven {
 		name, dest, err := setupDestination(from.manifest, f.env, f.server, serverGiven)

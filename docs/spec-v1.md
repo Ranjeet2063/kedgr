@@ -438,7 +438,7 @@ Run from the application's repository, setup reads these values from the merged 
 | `--host <user>@<server>` | Set up a remote server over SSH. An exact match to one listed server's `ssh` uses its name and address defaults |
 | `--server <name>` | Set up one server of that name from the manifest's `servers` (the agent's server or a joining node) |
 | `--local` | Set up the server the command runs on. Use at most one of `--host`, `--server` and `--local` |
-| `--listen <address>:<port>` | The private address the agent's API listens on. Required on the first run unless setup picks the server from the manifest and that entry has `address` (`--host` and `--local` still need it); later runs keep the agent's own. It must be one specific address of the server, not `0.0.0.0` or `::`, and a loopback, private or VPN address. |
+| `--listen <address>:<port>` | The private address the agent's API listens on. On an agent first install, required unless the selected manifest entry supplies an address, including when `--host` uniquely matches its `ssh`. Defaults to that entry's `kedgr_address`, else its `address`, on port `7710`. An unmatched `--host` and `--local` need it on first install; later agent runs keep the installed address. A joining node uses its manifest address on port `7711` and does not take `--listen`. It must be one specific address of the server, not `0.0.0.0` or `::`, and a loopback, private or VPN address. |
 | `--project <name>` | The project, required when the directory has no manifest |
 | `--network <name>` | The shared network, when the directory has no manifest |
 | `--protected` | Mark the environment as protected, when the directory has no manifest |
@@ -447,6 +447,7 @@ Run from the application's repository, setup reads these values from the merged 
 | `--cluster-alerts FILE\|none` | Replace the server's Telegram and webhook settings from a YAML mapping of `reminder`, `telegram` and `webhook`, or clear them with `none`. Omitting the flag preserves them. |
 | `--cluster-secret NAME` | Write one server alert credential through privileged setup. The value comes from hidden input or a pipe. Setup stops the agent, writes the credential, and starts and verifies the service again. |
 | `--remove` | Unhost one pair after its applied apps have been destroyed |
+| `--leave` | Drain and remove a non-agent server from the cluster. Select it with `--server NAME` or a `--host` matching exactly one listed server's `ssh`. Unmatched hosts and the agent's own server are refused; multiple SSH matches require `--server`. |
 | `--purge` | Delete that removal's state directory instead of archiving it. Requires `--remove`. |
 | `--dry-run`, `--json` | Report what would change without changing it; report as JSON |
 | `--verbose` | Print each command setup sends, and its exit status, on standard error. With `--dry-run`, also the commands a real run would send. Never the token or the key. |
