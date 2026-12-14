@@ -91,6 +91,7 @@ type Host interface {
 	RemoveImageRef(ctx context.Context, ref string) error
 	RemoveUnusedImage(ctx context.Context, ref string) error
 	ImportImage(ctx context.Context, repo, tag string, changes []string, archive []byte) error
+	TagImage(ctx context.Context, source, repo, tag string) error
 	CreateVolume(ctx context.Context, name string, labels map[string]string) error
 	RemoveVolume(ctx context.Context, name string) error
 	InspectVolume(ctx context.Context, name string) (VolumeInfo, error)

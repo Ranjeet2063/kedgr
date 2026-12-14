@@ -85,6 +85,45 @@ func TestRemoveUnusedImageNeverForces(t *testing.T) {
 	}
 }
 
+func TestTagImageSendsRepoAndTag(t *testing.T) {
+	const src = "ghcr.io/acme/db@sha256:3333333333333333333333333333333333333333333333333333333333333333"
+	var got *http.Request
+	e := fakeEngine(func(r *http.Request) (*http.Response, error) {
+		got = r
+		return response(201, ""), nil
+	})
+	if err := e.TagImage(context.Background(), src, "ghcr.io/acme/db", "1"); err != nil {
+		t.Fatal(err)
+	}
+	wantPath := "/v1.44/images/" + strings.ReplaceAll(src, "/", "%2F") + "/tag"
+	q := got.URL.Query()
+	if got.Method != "POST" || got.URL.EscapedPath() != wantPath || q.Get("repo") != "ghcr.io/acme/db" || q.Get("tag") != "1" {
+		t.Fatalf("request %s %s?%s", got.Method, got.URL.EscapedPath(), got.URL.RawQuery)
+	}
+}
+
+func TestTagImageRefusesEmptyOrInvalidArguments(t *testing.T) {
+	requests := 0
+	e := fakeEngine(func(r *http.Request) (*http.Response, error) {
+		requests++
+		return response(201, ""), nil
+	})
+	for _, tc := range []struct{ source, repo, tag string }{
+		{"", "ghcr.io/acme/db", "1"},
+		{"ghcr.io/acme/db:1", "", "1"},
+		{"ghcr.io/acme/db:1", "ghcr.io/acme/db", ""},
+		{"bad?ref", "ghcr.io/acme/db", "1"},
+		{"ghcr.io/acme/db:1", "ghcr.io/acme/db", "bad?tag"},
+	} {
+		if err := e.TagImage(context.Background(), tc.source, tc.repo, tc.tag); err == nil {
+			t.Errorf("TagImage(%q, %q, %q) accepted", tc.source, tc.repo, tc.tag)
+		}
+	}
+	if requests != 0 {
+		t.Fatalf("%d requests sent", requests)
+	}
+}
+
 func TestInspectContainerDetailReadsWhatTheHelperIsCheckedAgainst(t *testing.T) {
 	e := fakeEngine(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Path != "/v1.44/containers/kedgr-helper-lab/json" {

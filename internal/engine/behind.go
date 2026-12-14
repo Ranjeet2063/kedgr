@@ -24,3 +24,7 @@ func (b behindNode) RunCompose(context.Context, ComposeRun) ([]byte, []byte, err
 func (b behindNode) LocalNetwork(context.Context, string) (Network, error) {
 	return Network{}, b.ComposeRefusal()
 }
+
+func (b behindNode) TagImage(context.Context, string, string, string) error {
+	return b.ComposeRefusal()
+}

@@ -487,6 +487,22 @@ func (e *daemon) InspectImage(ctx context.Context, ref string) (Image, error) {
 	return image, err
 }
 
+// TagImage tags the local image source as repo:tag.
+func (e *daemon) TagImage(ctx context.Context, source, repo, tag string) error {
+	p, err := refPath(source)
+	if err != nil {
+		return err
+	}
+	if repo == "" || tag == "" {
+		return fmt.Errorf("image repository and tag required")
+	}
+	if _, err := refPath(repo + ":" + tag); err != nil {
+		return err
+	}
+	q := url.Values{"repo": {repo}, "tag": {tag}}
+	return e.jsonRequest(ctx, "POST", "/images/"+p+"/tag?"+q.Encode(), nil, nil, nil)
+}
+
 // ServiceTasks reads only the live service's tasks, so retained tasks elsewhere cannot exhaust the response limit.
 func (e *manager) ServiceTasks(ctx context.Context, serviceID string) ([]ServiceTask, error) {
 	if _, err := pathID(serviceID); err != nil {
