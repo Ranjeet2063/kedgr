@@ -46,6 +46,8 @@ type setupServer struct {
 	labelAnswer   func(context.Context, []byte) (setup.Result, error)
 	probe         string
 	config        string // what reading the agent's configuration returns
+	onConfig      func()
+	handoffState  []byte // the installed moved state
 	stagedConfig  string // written to agent.json.new, promoted on activation
 	nodeConfig    string // what reading /etc/kedgr/node.json returns
 	nodeInstalled bool
@@ -165,10 +167,15 @@ func (s *setupServer) Run(ctx context.Context, script string, stdin io.Reader) (
 		return setup.Result{Stdout: []byte(s.nodeConfig)}, nil
 	case strings.Contains(script, "mv -f /usr/local/bin/kedgr.new /usr/local/bin/kedgr"):
 		return setup.Result{Stdout: []byte("prev_bin=no\n")}, nil
+	case strings.HasPrefix(script, "# read handoff state\n"):
+		return setup.Result{Stdout: s.handoffState}, nil
 	case script == "cat /etc/kedgr/agent.json":
 		return setup.Result{Stdout: []byte(s.config)}, nil
 	case strings.Contains(script, "cat > /etc/kedgr/agent.json.new"):
 		s.stagedConfig = string(in)
+		if s.onConfig != nil {
+			s.onConfig()
+		}
 		return setup.Result{}, nil
 	case strings.Contains(script, "mv -f /etc/kedgr/agent.json.new /etc/kedgr/agent.json"):
 		if s.stagedConfig != "" {
@@ -503,6 +510,7 @@ func TestSetupResolvesTheHostFromTheEnvironmentManifest(t *testing.T) {
 	}{
 		{name: "environment overlay", host: "ops@p5", server: "pg"},
 		{name: "base", args: []string{"--manifest-dir", baseOnly}, host: "ops@base", server: "pg"},
+		{name: "matching host", args: []string{"--host", "ops@p5"}, host: "ops@p5", server: "pg"},
 		{name: "override", args: []string{"--host", "ops@replacement"}, host: "ops@replacement"},
 		{name: "local", args: []string{"--local"}, local: true},
 		{name: "explicitly empty host", args: []string{"--host="}, problem: "invalid --host"},
@@ -548,7 +556,7 @@ func TestSetupResolvesTheHostFromTheEnvironmentManifest(t *testing.T) {
 		pg := installedManagerBox(t, "ops@base", "172.31.250.10")
 		db := freshServerAt(t, "ops@db", "172.31.250.11")
 		order := withMultiSetupRunners(t, map[string]*setupServer{"ops@base": pg, "ops@db": db})
-		code, out, errout := runSetupCmd("--manifest-dir", cluster, "--server", "db", "--dry-run", "--json")
+		code, out, errout := runSetupCmd("--manifest-dir", cluster, "--host", "ops@db", "--dry-run", "--json")
 		if code != 0 || errout != "" {
 			t.Fatalf("exit %d, stderr %q\nstdout:\n%s", code, errout, out)
 		}
@@ -865,10 +873,10 @@ func TestSetupDefaultsListenFromTheManifestAddress(t *testing.T) {
 	if check.Status != "ok" || !strings.Contains(check.Detail, "172.31.250.10 assigned") {
 		t.Fatalf("check = %+v\nreport = %s", check, out)
 	}
-	// --host and --local do not take the manifest address: a first install still needs --listen.
+	// An unlisted --host and --local still need --listen on a first install.
 	needListen := "--listen ADDRESS:PORT is needed: this server has no agent configuration yet and the manifest gives no address for it"
 	withSetupRunner(t, freshServer(t, "ops@s1"))
-	code, out, _ = runSetupCmd("-e", "p5", "--host", "ops@s1", "--manifest-dir", dir, "--dry-run", "--json")
+	code, out, _ = runSetupCmd("-e", "p5", "--host", "ops@unlisted", "--manifest-dir", dir, "--dry-run", "--json")
 	if code != 1 || !strings.Contains(out, needListen) {
 		t.Fatalf("--host: exit %d:\n%s", code, out)
 	}
