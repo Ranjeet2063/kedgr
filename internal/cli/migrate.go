@@ -76,29 +76,37 @@ type migrateCommand struct {
 	listenPort      int
 	defaultListenIP net.IP
 	swarmIP         net.IP
-	agentServer     string // the selected server's key in the manifest, with --server, which setup writes to agent.json
+	agentServer     string // the selected server's key in the manifest, which setup writes to agent.json
 	manifestProject bool   // the project may come from the manifest in --manifest-dir
 }
 
 // errNoDestination is a run that needs the selected server without --host or --server.
 var errNoDestination = &migrateUsageError{text: "migrate needs --host USER@SERVER or --server NAME"}
 
-// destination resolves the selected server once a run needs it: --host as given, or --server's entry in the manifest. One
-// server in the manifest is not taken without --server, as the usage says. A failure is a usage mistake (review S8-F2).
+// destination resolves an explicit selector. A missing selector is refused only when a run needs a destination.
 func (c *migrateCommand) destination() error {
+	name := c.f.server
 	switch c.selector {
 	case "--host":
-		return nil
-	case "--server":
-		name, dest, err := setupDestination(c.manifest, c.f.env, c.f.server, true)
+		var err error
+		name, err = setupHostServer(c.manifest, c.f.host)
 		if err != nil {
 			return &migrateUsageError{text: err.Error()}
 		}
-		c.host, c.agentServer = dest.SSH, name
-		c.defaultListenIP, c.swarmIP = serverAddrs(dest)
-		return nil
+		if name == "" {
+			return nil
+		}
+	case "--server":
+	default:
+		return errNoDestination
 	}
-	return errNoDestination
+	name, dest, err := setupDestination(c.manifest, c.f.env, name, true)
+	if err != nil {
+		return &migrateUsageError{text: err.Error()}
+	}
+	c.host, c.agentServer = dest.SSH, name
+	c.defaultListenIP, c.swarmIP = serverAddrs(dest)
+	return nil
 }
 
 // parseMigrate checks the command line and the manifest, before any configuration, credential or request (AGENTS.md). It
@@ -185,8 +193,8 @@ func parseMigrate(args []string, errout io.Writer) (migrateCommand, int) {
 		c.selector, c.host = "--host", f.host
 	case serverGiven:
 		c.selector = "--server"
-		// A --server the manifest does not list is a usage mistake, refused before the configuration, a credential or a
-		// request. Only a missing selector waits until the run knows it needs one (review r2 F8).
+	}
+	if c.selector != "" {
 		if err := c.destination(); err != nil {
 			return usage("%s", err.Error())
 		}
@@ -436,10 +444,15 @@ func migrateSummary(r migrateReport, selector string, s cliStyle) string {
 // migrateSessionOptions are the selected server's setup options: the environment's network, protected flag and key copy,
 // set before the probe so that check judges the source's network (R6-4), and the command's install flags.
 func migrateSessionOptions(cmd migrateCommand, id scope.ID, src migrateSourceEntry, c api.HandoffStatus, keyFile string) setup.Options {
-	return setup.Options{Env: id.Environment, Project: id.Project, CLIConfig: cmd.f.config, Network: c.Network, Protected: c.Protected,
+	opts := setup.Options{Env: id.Environment, Project: id.Project, CLIConfig: cmd.f.config, Network: c.Network, Protected: c.Protected,
 		KeyFile: keyFile, ListenIP: cmd.listenIP, ListenPort: cmd.listenPort, DefaultListenIP: cmd.defaultListenIP, SwarmIP: cmd.swarmIP, Server: cmd.agentServer, Binary: cmd.f.binary,
 		NoInstallDocker: cmd.f.noInstall, Build: setupBuild(), ReleaseURL: os.Getenv("KEDGR_RELEASE_URL"), Doctor: setupDoctor,
 		Tokens: src.store}
+	if cmd.f.abort {
+		// Discard reads the installed agent, which may have used an explicit --listen during the move.
+		opts.DefaultListenIP, opts.SwarmIP = nil, nil
+	}
+	return opts
 }
 
 // migrateSourceEntry is the configured agent as the CLI entry names it, with the token and where it came from.

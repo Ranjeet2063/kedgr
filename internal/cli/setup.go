@@ -36,7 +36,7 @@ const setupUsage = "usage: kedgr setup -e ENV [--host USER@SERVER | --server NAM
 	"                    [--project NAME] [--manifest-dir DIR] [--dry-run] [--json] [--verbose]\n" +
 	"       kedgr setup --remove -e ENV [--host USER@SERVER | --server NAME | --local] [--project NAME]\n" +
 	"                    [--manifest-dir DIR] [--config PATH] [--purge] [--dry-run] [--json] [--verbose]\n" +
-	"       kedgr setup --leave -e ENV --server NAME [--project NAME] [--manifest-dir DIR]\n" +
+	"       kedgr setup --leave -e ENV (--server NAME | --host USER@SERVER) [--project NAME] [--manifest-dir DIR]\n" +
 	"                    [--dry-run] [--json] [--verbose]"
 
 // newSetupRunner makes the runner that reaches the server: ssh to host, or this server for local. Tests replace it.
@@ -606,8 +606,8 @@ func parseSetupFlags(args []string, errout io.Writer, fset *flag.FlagSet, opts *
 		return usage("--leave cannot be used with --remove, --cluster-secret, --cluster-alerts or --config")
 	case f.leave && installOnly != "":
 		return usage("--%s cannot be used with --leave", installOnly)
-	case f.leave && !serverGiven:
-		return usage("--leave requires --server NAME")
+	case f.leave && !serverGiven && !hostGiven:
+		return usage("--leave requires --server NAME or --host matching a listed server")
 	case f.env == "":
 		return usage("setup needs -e ENV: lowercase letters, digits and dashes")
 	case !scope.ValidEnvironment(f.env):
@@ -658,6 +658,18 @@ func parseSetupFlags(args []string, errout io.Writer, fset *flag.FlagSet, opts *
 	from, err := setupSettings(f.dir, f.env, opts.project, opts.network, opts.protected, m)
 	if err != nil {
 		return usage("%v", err)
+	}
+	if hostGiven {
+		name, err := setupHostServer(from.manifest, f.host)
+		if err != nil {
+			return usage("%v", err)
+		}
+		if name != "" {
+			f.server, hostGiven, serverGiven = name, false, true
+		}
+	}
+	if f.leave && !serverGiven {
+		return usage("--leave requires --server NAME or --host matching a listed server")
 	}
 	if !f.local && !hostGiven {
 		name, dest, err := setupDestination(from.manifest, f.env, f.server, serverGiven)
@@ -735,6 +747,28 @@ func setupSettings(dir, env, project, network string, protected bool, m *manifes
 		return setupFrom{}, fmt.Errorf("invalid --network %q: lowercase letters, digits, - and _", network)
 	}
 	return setupFrom{project: project, network: network, protected: protected}, nil
+}
+
+// setupHostServer matches the SSH destination exactly, without resolving aliases or normalizing users or hosts.
+func setupHostServer(m *manifest.Manifest, host string) (string, error) {
+	if m == nil {
+		return "", nil
+	}
+	var names []string
+	for name, server := range m.Servers {
+		if server.SSH == host {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	switch len(names) {
+	case 0:
+		return "", nil
+	case 1:
+		return names[0], nil
+	default:
+		return "", fmt.Errorf("--host matches multiple servers: %s; use --server", strings.Join(names, ", "))
+	}
 }
 
 // setupDestination selects the server entry from the manifest's servers, and its key: the one named by --server, the only

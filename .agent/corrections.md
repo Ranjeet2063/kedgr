@@ -557,3 +557,21 @@
 - Proven: A 59-second confirmation mutation fails with "confirmation wait = 59s, want 1m0s". Mutations deriving diagnosis, recovery or both contexts from setup fail the live-context and recovery assertions.
 - Existing violations: 2 test coverage gaps fixed, 0 baselined; production timeout and cancellation behavior preserved.
 - Follow-up: none.
+
+## 2026-12-14: Probe the installed address when aborting a move
+
+- Rule: In migrate abort, resolve the manifest selector and ambiguity first, but probe the installed listen address because the move may have overridden the manifest defaults with --listen.
+- Level: 2. The installed address and parked attempt are runtime facts, so command-level tests enforce the contract rather than a type.
+- Enforced by: TestMigrateHostAbortUsesInstalledAddress in internal/cli/host_server_review_test.go. TestMigrateHostThenSetupKeepsNodeName also checks the installed name against the next setup label request.
+- Proven: On d835a716, abort exited 0 while skipping discard after an address mismatch. Restoring abort defaults fails the test; dropping migrate's name makes the sequence test fail at label with the hostname fallback.
+- Existing violations: 1 abort option-construction site fixed, 0 baselined; command sequence coverage added.
+- Follow-up: none.
+
+## 2026-12-14: Resolve host selectors before checking leave eligibility
+
+- Rule: In setup leave, require a host or server selector before loading the manifest, then match an explicit host before checking server eligibility, because malformed configuration must not hide a usage error and a unique worker host must use the same leave path as --server.
+- Level: 2. Command tests cover selector presence before manifest loading and host eligibility after matching; types alone cannot enforce command-line validation order.
+- Enforced by: TestLeaveDryRunListsStepsWithoutMutating and TestLeaveUsageValidation in internal/cli/setup_leave_test.go, plus TestSetupHostServer/multi-server_agent.
+- Proven: The worker-host, own-agent diagnostic and duplicate-host diagnostic cases failed on d835a716. Restoring the early named-server check fails the worker case; skipping setup matching fails the multi-server agent case. The two malformed-manifest selector cases fail on 12512ce2 with exit 1 and a YAML diagnostic instead of usage and exit 2.
+- Existing violations: 1 eligibility check moved after matching and 1 missing selector-presence check restored before manifest loading, 0 baselined. The spec's first-install listen guidance and leave usage were updated with their tests.
+- Follow-up: none.
