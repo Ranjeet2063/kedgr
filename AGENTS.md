@@ -340,6 +340,10 @@
   `docs/spec-v1.md` on `main` every day, one page per heading. Renaming or
   renumbering a `##` or `###` heading, or an anchor a link points to, breaks
   the site build until berthy-web's split map is updated.
+- A run against real services goes in `docs/real-service-verification.md`,
+  with its date and version. In the guide, "Not verified against real
+  services" stays a short list of what has not run. Update that list, and
+  add no dated run there.
 
 ## Releases
 
