@@ -4618,4 +4618,4 @@ If you rely on any of these scenarios, test them in a non-production environment
 - **OpenTelemetry** — Sending data to a collector over HTTPS, backend authorization and whether the agent meets its 30 MB memory target with telemetry enabled.
 - **Approvals** — Expiry after the default 15 minutes and an agent restart while an approval is pending.
 - **MCP** — Connections over standard input and output with clients such as Claude Code and Claude Desktop.
-- **TUI** — Display in Windows Terminal, macOS Terminal and iTerm2, including visual checks with light backgrounds and `NO_COLOR`.
+- **TUI** — Display in macOS Terminal and iTerm2, plus visual checks with light backgrounds and `NO_COLOR`.

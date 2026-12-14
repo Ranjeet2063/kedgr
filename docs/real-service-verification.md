@@ -2,6 +2,8 @@
 
 See the [user guide](user-guide.md#not-verified-against-real-services) for remaining verification gaps.
 
+The TUI was tested in Windows Terminal.
+
 The runs below up to 2026-12-05 predate the rename to Kedgr and name commands and files as they were then.
 
 Berthy's own tests and the phase verification records (`docs/phase-*-verification.md`) ran against a real Docker Swarm, a real registry and fixtures. On 2026-11-17 the owner also ran Berthy by hand against real services:
