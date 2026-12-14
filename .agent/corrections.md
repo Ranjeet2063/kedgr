@@ -569,9 +569,9 @@
 
 ## 2026-12-14: Resolve host selectors before checking leave eligibility
 
-- Rule: In setup leave, match a host to its manifest server before checking eligibility because a unique worker host must use the same leave path as --server.
-- Level: 2. Host matching and cluster membership need runtime command tests; selector validation remains shared after matching.
+- Rule: In setup leave, require a host or server selector before loading the manifest, then match an explicit host before checking server eligibility, because malformed configuration must not hide a usage error and a unique worker host must use the same leave path as --server.
+- Level: 2. Command tests cover selector presence before manifest loading and host eligibility after matching; types alone cannot enforce command-line validation order.
 - Enforced by: TestLeaveDryRunListsStepsWithoutMutating and TestLeaveUsageValidation in internal/cli/setup_leave_test.go, plus TestSetupHostServer/multi-server_agent.
-- Proven: The worker-host, own-agent diagnostic and duplicate-host diagnostic cases failed on d835a716. Restoring the early leave check fails the worker case; skipping setup matching fails the multi-server agent case.
-- Existing violations: 1 early eligibility check moved, 0 baselined. The spec's first-install listen guidance and leave usage were updated with their tests.
+- Proven: The worker-host, own-agent diagnostic and duplicate-host diagnostic cases failed on d835a716. Restoring the early named-server check fails the worker case; skipping setup matching fails the multi-server agent case. The two malformed-manifest selector cases fail on 12512ce2 with exit 1 and a YAML diagnostic instead of usage and exit 2.
+- Existing violations: 1 eligibility check moved after matching and 1 missing selector-presence check restored before manifest loading, 0 baselined. The spec's first-install listen guidance and leave usage were updated with their tests.
 - Follow-up: none.

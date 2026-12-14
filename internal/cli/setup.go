@@ -606,6 +606,8 @@ func parseSetupFlags(args []string, errout io.Writer, fset *flag.FlagSet, opts *
 		return usage("--leave cannot be used with --remove, --cluster-secret, --cluster-alerts or --config")
 	case f.leave && installOnly != "":
 		return usage("--%s cannot be used with --leave", installOnly)
+	case f.leave && !serverGiven && !hostGiven:
+		return usage("--leave requires --server NAME or --host matching a listed server")
 	case f.env == "":
 		return usage("setup needs -e ENV: lowercase letters, digits and dashes")
 	case !scope.ValidEnvironment(f.env):

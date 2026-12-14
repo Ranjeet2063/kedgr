@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -216,11 +218,17 @@ func makeLeavePair(t *testing.T, joinNodeID string) (*leaveFakeHost, *leaveFakeH
 
 func TestLeaveUsageValidation(t *testing.T) {
 	dir := writeClusterManifest(t, twoServerNodeOverlay)
+	malformed := t.TempDir()
+	if err := os.WriteFile(filepath.Join(malformed, "kedgr.yml"), []byte("project: [\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name string
 		args []string
 		want string
 	}{
+		{"malformed manifest without selector", []string{"--leave", "-e", "dev", "--manifest-dir", malformed}, "--leave requires --server"},
+		{"malformed manifest with --local", []string{"--leave", "-e", "dev", "--local", "--manifest-dir", malformed}, "--leave requires --server"},
 		{"missing --server", []string{"--leave", "-e", "p5", "--manifest-dir", dir}, "--leave requires --server"},
 		{"unmatched --host", []string{"--leave", "-e", "p5", "--host", "ops@unlisted", "--manifest-dir", dir}, "--leave requires --server"},
 		{"with --local", []string{"--leave", "-e", "p5", "--local", "--manifest-dir", dir}, "--leave requires --server"},
