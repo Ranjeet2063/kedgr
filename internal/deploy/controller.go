@@ -49,11 +49,12 @@ type Request struct {
 	move string
 
 	// handoffServices and handoffPins make a rollback a handoff start (plan-39 slice 4, R5-1, R6-1, A6-6). The run starts
-	// only handoffServices, the app's services that had a container at park, sorted, with up --no-deps --pull never; an
-	// override sets the image of each such service that has no container now, or one an earlier override made, to its pin
-	// in handoffPins. handoffServices is non-nil for a handoff start, even when no service had a container. Only the
-	// handoff start sets them, after its own checks; they are unexported, so they are not public, not in the request hash
-	// and not persisted.
+	// only handoffServices, the app's services that had a container at park, sorted, with up --no-deps --pull never; each
+	// pinned image is tagged under the service's own reference when its normalized repository matches so containers keep
+	// the plain config hash, falling back to a pins override only when retagging is unsafe or when retrying a container an
+	// earlier override made. handoffServices is non-nil for a handoff start, even when no service had a container. Only
+	// the handoff start sets them, after its own checks; they are unexported, so they are not public, not in the request
+	// hash and not persisted.
 	handoffServices []string
 	handoffPins     map[string]string
 }

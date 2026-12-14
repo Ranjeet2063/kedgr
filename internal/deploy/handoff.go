@@ -47,6 +47,13 @@ type handoffEngine interface {
 
 var _ handoffEngine = engine.Host(nil)
 
+// imageTagger is the part of a Host that tags a pinned image under a Compose service's own reference.
+type imageTagger interface {
+	TagImage(ctx context.Context, source, repo, tag string) error
+}
+
+var _ imageTagger = engine.Host(nil)
+
 // appliedApp is one applied app with its release and the manifest that release recorded.
 type appliedApp struct {
 	release state.Release
@@ -478,42 +485,154 @@ func (c *Controller) runHandoffPull(ctx context.Context, req Request) state.Outc
 	return state.Outcome{State: "succeeded"}
 }
 
-// handoffOverride returns the pins the override of a handoff start of req sets: those of the named services that have no
-// container in project now. A container whose image is already its pin was made by an earlier handoff start, so its
-// service stays in the override and keeps the hash it was created with (plan-39 R5-1, n2). Any other container keeps
-// its service out: its plan keeps the hash it was created with. A container gone by its inspect counts as none.
-func (c *Controller) handoffOverride(ctx context.Context, project string, req Request) (map[string]string, error) {
+type handoffImageMode int
+
+const (
+	handoffImageOverride handoffImageMode = iota // reference cannot be retagged safely; fall back to pins.yaml
+	handoffImagePinned                           // configured image already carries the pin's repository and digest
+	handoffImageRetag                            // configured image is a tag (or untagged) in the pin's repository
+)
+
+type handoffTag struct {
+	pin, repo, tag string
+}
+
+// classifyHandoffImage decides how a handoff start makes configured resolve to pin without changing the service's
+// Compose config hash when possible. When configured already carries pin's repository and digest, nothing is needed.
+// When configured is not digested and its normalized repository equals pin's, tagging pin as repo:tag lets up --pull
+// never run the pinned image with the plain hash. Any other reference (repository differs, different digest, or
+// unparsable) falls back to the pins.yaml override because Docker cannot retag a digest or safely retarget another
+// repository.
+func classifyHandoffImage(configured, pin string) (handoffImageMode, handoffTag) {
+	pinRef, err := reference.ParseNormalizedNamed(pin)
+	if err != nil {
+		return handoffImageOverride, handoffTag{}
+	}
+	pinCanonical, ok := pinRef.(reference.Canonical)
+	if !ok {
+		return handoffImageOverride, handoffTag{}
+	}
+	cfgRef, err := reference.ParseNormalizedNamed(configured)
+	if err != nil || cfgRef.Name() != pinRef.Name() {
+		return handoffImageOverride, handoffTag{}
+	}
+	if cfgCanonical, digested := cfgRef.(reference.Canonical); digested {
+		if cfgCanonical.Digest() == pinCanonical.Digest() {
+			return handoffImagePinned, handoffTag{}
+		}
+		return handoffImageOverride, handoffTag{}
+	}
+	tagged, ok := reference.TagNameOnly(cfgRef).(reference.NamedTagged)
+	if !ok {
+		return handoffImageOverride, handoffTag{}
+	}
+	return handoffImageRetag, handoffTag{pin: pin, repo: tagged.Name(), tag: tagged.Tag()}
+}
+
+// handoffOverride returns the pins override and local image tags for a handoff start of req.
+//
+// Each named service whose configured image resolves in the pin's repository is left out of the override and tagged
+// locally after ensureHandoffImages makes the pin present, so Compose computes the plain config hash that later normal
+// plans and drift checks expect. A service whose configured image already carries the pin's digest needs neither.
+//
+// The pins.yaml override is kept only as a fallback when a service's reference cannot be retagged safely (repository
+// differs, different digest, unparsable reference, or two services sharing one tag with different pins), and when
+// retrying a service whose existing containers were created by an earlier override (ct.Image == pin while the Compose
+// file does not itself name that digest), so the retry keeps their hash and does not recreate them (plan-39 R5-1, n2).
+// Any other existing container keeps its service out of the override so its plain hash is preserved. A container gone
+// by its inspect counts as none.
+func (c *Controller) handoffOverride(ctx context.Context, project string, cfg composeConfigFile, req Request) (map[string]string, []handoffTag, error) {
 	ce, ok := c.agentHostOr().(interface {
 		ComposeContainers(context.Context, string) ([]engine.ComposeContainer, error)
 		ComposeContainerImages(context.Context, []engine.ComposeContainer) ([]engine.ComposeContainer, error)
 	})
 	if !ok {
-		return nil, errComposeUnavailable
+		return nil, nil, errComposeUnavailable
 	}
 	containers, err := ce.ComposeContainers(ctx, project)
 	if err != nil {
-		return nil, errComposePlan
+		return nil, nil, errComposePlan
 	}
 	containers = slices.DeleteFunc(slices.Clone(containers), func(ct engine.ComposeContainer) bool {
 		_, named := req.handoffPins[ct.Service]
 		return ct.OneOff || !named
 	})
 	if containers, err = ce.ComposeContainerImages(ctx, containers); err != nil {
-		return nil, errComposePlan
+		return nil, nil, errComposePlan
 	}
-	kept := map[string]bool{}
+	hasPlain := map[string]bool{}
+	hasPinned := map[string]bool{}
 	for _, ct := range containers {
-		if ct.Image != req.handoffPins[ct.Service] {
-			kept[ct.Service] = true
+		if ct.Image == req.handoffPins[ct.Service] {
+			hasPinned[ct.Service] = true
+		} else {
+			hasPlain[ct.Service] = true
+		}
+	}
+	modes := make(map[string]handoffImageMode, len(req.handoffServices))
+	targets := make(map[string]handoffTag, len(req.handoffServices))
+	// Two services sharing the same repo:tag with different pins cannot both use that single local tag; fall back to
+	// pins.yaml for those services.
+	tagPin := map[string]string{}
+	tagConflict := map[string]bool{}
+	for _, name := range req.handoffServices {
+		mode, tag := classifyHandoffImage(cfg.Services[name].Image, req.handoffPins[name])
+		modes[name], targets[name] = mode, tag
+		if mode != handoffImageRetag || (!hasPlain[name] && hasPinned[name]) {
+			continue
+		}
+		key := tag.repo + ":" + tag.tag
+		if prev, seen := tagPin[key]; seen && prev != tag.pin {
+			tagConflict[key] = true
+		} else {
+			tagPin[key] = tag.pin
 		}
 	}
 	pins := map[string]string{}
+	var tags []handoffTag
+	seenTag := map[string]bool{}
 	for _, name := range req.handoffServices {
-		if !kept[name] {
-			pins[name] = req.handoffPins[name]
+		pin := req.handoffPins[name]
+		mode := modes[name]
+		tag := targets[name]
+		if mode == handoffImageRetag && tagConflict[tag.repo+":"+tag.tag] {
+			mode = handoffImageOverride
+		}
+		switch mode {
+		case handoffImagePinned:
+		case handoffImageRetag:
+			if !hasPlain[name] && hasPinned[name] {
+				pins[name] = pin
+			} else if key := tag.repo + ":" + tag.tag; !seenTag[key] {
+				seenTag[key] = true
+				tags = append(tags, tag)
+			}
+		case handoffImageOverride:
+			if !hasPlain[name] {
+				pins[name] = pin
+			}
 		}
 	}
-	return pins, nil
+	return pins, tags, nil
+}
+
+// tagHandoffImages tags each pinned image under its Compose service's configured repo:tag so up --pull never runs the
+// pinned image with the service's plain Compose config hash.
+func (c *Controller) tagHandoffImages(ctx context.Context, host Host, tags []handoffTag) error {
+	if len(tags) == 0 {
+		return nil
+	}
+	tagger, ok := host.(imageTagger)
+	if !ok {
+		return errComposeUnavailable
+	}
+	for _, t := range tags {
+		if err := tagger.TagImage(ctx, t.pin, t.repo, t.tag); err != nil {
+			logctx.From(ctx, c.Log).WarnContext(ctx, "handoff image tag failed")
+			return errComposeFailed
+		}
+	}
+	return nil
 }
 
 // namedContainers returns the containers of the services in names.
