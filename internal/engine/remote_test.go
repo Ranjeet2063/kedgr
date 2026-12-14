@@ -73,7 +73,7 @@ func TestHostOfAnUnregisteredNode(t *testing.T) {
 	d := nodesDocker()
 	e := d.engine()
 	hs := e.Hosts()
-	if h, err := hs.Host(ctx, "agent"); err != nil || h != Host(e.daemon) || d.asked("/v1.44/info")+d.asked("/v1.44/nodes") != 0 {
+	if h, err := hs.Host(ctx, "agent"); err != nil || h != Host(e.localDaemon) || d.asked("/v1.44/info")+d.asked("/v1.44/nodes") != 0 {
 		t.Fatalf("Host(agent) = %v, %v after %d info and %d node reads", h, err, d.asked("/v1.44/info"), d.asked("/v1.44/nodes"))
 	}
 	var unregistered *ServerError

@@ -38,6 +38,7 @@ var dockerEndpoints = map[string]string{
 	"images/json":         "/images/json",
 	"images/*":            "/images/{ref}",
 	"images/*/json":       "/images/{ref}/json",
+	"images/*/tag":        "/images/{ref}/tag",
 	"info":                "/info",
 	"networks":            "/networks",
 	"networks/*":          "/networks/{id}",

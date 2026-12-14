@@ -1194,27 +1194,44 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 			return err
 		}
 	}
-	// A handoff start passes the override that pins the images of the services it creates (plan-39 R5-1).
+	// A handoff start tags each pinned image under the service's own reference when safe so containers keep the plain
+	// config hash, and passes a pins override only for fallback services or retries of earlier override containers
+	// (plan-39 R5-1).
 	var files []string
+	var handoffTags []handoffTag
 	handoff := req.handoffServices != nil
 	if handoff {
 		// A handoff start keeps what runs and starts what is missing: it never recreates by --allow-recreate (R5-1).
 		req.AllowRecreate = false
-		pins, err := c.handoffOverride(ctx, project, req)
-		if err != nil {
-			return failPreflight(err)
-		}
-		if len(pins) > 0 {
-			tmp, err := c.newComposeDir(".pins-")
+		if len(req.handoffServices) > 0 {
+			site, err := c.composeOn(ctx, req.Manifest, req.App)
 			if err != nil {
 				return failPreflight(err)
 			}
-			defer c.cleanupCompose(ctx, tmp)
-			file := filepath.Join(tmp, "pins.yaml")
-			if os.WriteFile(file, pinsOverride(pins), 0600) != nil {
-				return failPreflight(errComposeFiles)
+			cfg, err := c.composeConfigOn(ctx, site, stage, project)
+			if err != nil {
+				return failPreflight(err)
 			}
-			files = []string{file}
+			if len(cfg.Services) == 0 {
+				return failPreflight(errComposeConfig)
+			}
+			pins, tags, err := c.handoffOverride(ctx, project, cfg, req)
+			if err != nil {
+				return failPreflight(err)
+			}
+			handoffTags = tags
+			if len(pins) > 0 {
+				tmp, err := c.newComposeDir(".pins-")
+				if err != nil {
+					return failPreflight(err)
+				}
+				defer c.cleanupCompose(ctx, tmp)
+				file := filepath.Join(tmp, "pins.yaml")
+				if os.WriteFile(file, pinsOverride(pins), 0600) != nil {
+					return failPreflight(errComposeFiles)
+				}
+				files = []string{file}
+			}
 		}
 	}
 	checked, err := c.composePlanIn(ctx, stage, actor, req, req.Adopt, files, req.handoffServices, reserve)
@@ -1235,8 +1252,11 @@ func (c *Controller) runCompose(ctx context.Context, op state.Operation, actor A
 	}
 	if handoff {
 		// Each pinned image is present before anything changes: on the target the pull put it there, on the source it never
-		// left, so this needs no registry (plan-39 a F1).
+		// left, so this needs no registry (plan-39 a F1). Retagging runs after the pins are present and before up --pull never.
 		if err := c.ensureHandoffImages(ctx, req); err != nil {
+			return failPreflight(err)
+		}
+		if err := c.tagHandoffImages(ctx, checked.Site.host, handoffTags); err != nil {
 			return failPreflight(err)
 		}
 	}

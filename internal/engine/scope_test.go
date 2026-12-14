@@ -82,7 +82,7 @@ func TestNewEngineIsTheHostOfItsAgentServer(t *testing.T) {
 		t.Fatalf("own servers %v, agent server %q; want [box], box", got, hs.AgentServer())
 	}
 	h, err := hs.Host(t.Context(), hs.AgentServer())
-	if d, ok := h.(*daemon); err != nil || !ok || d.client != e.Cluster().(*manager).client {
+	if d, ok := h.(localDaemon); err != nil || !ok || d.client != e.Cluster().(*manager).client {
 		t.Fatalf("the agent server's host is %v, %v; want the daemon of the engine's connection", h, err)
 	}
 	if again := e.Hosts(); again != hs {
@@ -97,7 +97,7 @@ func TestAppsReadsTheEnginesHosts(t *testing.T) {
 		t.Fatal("an Engine built without New has no Hosts")
 	}
 	h, err := hs.Host(t.Context(), hs.AgentServer())
-	if d, ok := h.(*daemon); err != nil || !ok || d.client != e.client {
+	if d, ok := h.(localDaemon); err != nil || !ok || d.client != e.client {
 		t.Fatalf("the agent server's host is %v, %v; want the daemon of the engine's connection", h, err)
 	}
 	// The cached lookup's host is swapped for one with an inventory of its own. Only an Apps that reads this lookup sees it.

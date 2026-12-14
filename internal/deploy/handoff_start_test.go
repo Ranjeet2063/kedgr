@@ -27,31 +27,52 @@ const (
 // startPins are the pins a park recorded for the project of startConfig: migrate had no container, so it has none.
 var startPins = map[string]string{"database": dbPin, "worker": workerPin}
 
-// startDocker is the Docker of a handoff start: it holds only the digest references in local, records each pull, refuses
-// every pull when registryDown is set, and answers each container's Config.Image from images.
+type imageTag struct {
+	source, repo, tag string
+}
+
+// startDocker is the Docker of a handoff start: it holds only the digest references in local and the tags in tagged or
+// tagIDs, records each pull and tag, refuses every pull when registryDown is set, and answers each container's
+// Config.Image from images.
 type startDocker struct {
 	*composeDocker
 	mu           sync.Mutex
 	local        map[string]bool
 	pulls        []string
+	tags         []imageTag
+	tagged       map[string]string // repo:tag -> source ref
+	tagIDs       map[string]string // pre-existing repo:tag -> image ID
+	tagErr       error
 	registryDown bool
 	images       map[string]string // container ID -> Config.Image
 }
 
 func newStartDocker(containers ...engine.ComposeContainer) *startDocker {
-	return &startDocker{composeDocker: newComposeDocker(containers...), local: map[string]bool{}, images: map[string]string{}}
+	return &startDocker{
+		composeDocker: newComposeDocker(containers...),
+		local:         map[string]bool{},
+		tagged:        map[string]string{},
+		tagIDs:        map[string]string{},
+		images:        map[string]string{},
+	}
 }
 
-func (d *startDocker) InspectImage(ctx context.Context, ref string) (engine.Image, error) {
-	if !strings.Contains(ref, "@sha256:") {
-		return d.composeDocker.InspectImage(ctx, ref)
-	}
+func (d *startDocker) InspectImage(_ context.Context, ref string) (engine.Image, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if !d.local[ref] {
-		return engine.Image{}, &engine.StatusError{Code: 404}
+	if strings.Contains(ref, "@sha256:") {
+		if !d.local[ref] {
+			return engine.Image{}, &engine.StatusError{Code: 404}
+		}
+		return engine.Image{ID: "id-" + ref}, nil
 	}
-	return engine.Image{ID: "id-" + ref}, nil
+	if src, ok := d.tagged[ref]; ok {
+		return engine.Image{ID: "id-" + src}, nil
+	}
+	if id, ok := d.tagIDs[ref]; ok {
+		return engine.Image{ID: id}, nil
+	}
+	return engine.Image{}, &engine.StatusError{Code: 404}
 }
 
 func (d *startDocker) PullImage(_ context.Context, ref string, _ *engine.RegistryAuth) error {
@@ -80,6 +101,33 @@ func (d *startDocker) pulled() []string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return slices.Clone(d.pulls)
+}
+
+func (d *startDocker) TagImage(_ context.Context, source, repo, tag string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.tagErr != nil {
+		return d.tagErr
+	}
+	if !d.local[source] {
+		return &engine.StatusError{Code: 404}
+	}
+	d.tags = append(d.tags, imageTag{source: source, repo: repo, tag: tag})
+	d.tagged[repo+":"+tag] = source
+	delete(d.tagIDs, repo+":"+tag)
+	return nil
+}
+
+func (d *startDocker) recordedTags() []imageTag {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return slices.Clone(d.tags)
+}
+
+func (d *startDocker) tagTarget(ref string) string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.tagged[ref]
 }
 
 // startFixture is a Compose app deployed once, ready for a handoff start of that release.
@@ -182,27 +230,52 @@ func pinsYAML(pins map[string]string) string {
 	return b.String()
 }
 
-// A handoff start passes the pins file to both config reads, to config --hash and to up. The file sets each pinned
-// service's image to its pin and nothing else. An ordinary rollback passes no file (plan-39 C39-10).
+// A handoff start tags each pinned image under the service's own reference when its normalized repository matches, so
+// config, config --hash and up run without a pins file. When a service falls back to the override (here, repository
+// mismatch), the pins file is passed to the plan's config, config --hash and up, setting only that service's image. An
+// ordinary rollback passes no file and tags nothing (plan-39 C39-10, #587).
 func TestHandoffRollbackUsesPinsOverride(t *testing.T) {
 	f := newStartFixture(t, false)
 	f.docker.local = map[string]bool{dbPin: true, workerPin: true}
 	if failed := f.start("start", startPins); failed != "" {
 		t.Fatalf("handoff start %s", failed)
 	}
-	want := pinsYAML(startPins)
-	configs := f.composeRuns("config")
-	if len(configs) < 2 {
-		t.Fatalf("%d config runs, want the configuration and its hashes", len(configs))
+	for _, r := range append(f.composeRuns("config"), f.composeRuns("up")...) {
+		if len(r.Files) != 0 {
+			t.Fatalf("compose %v ran with files %v, want none when references are retagged", r.Args(), r.Files)
+		}
 	}
-	for _, r := range append(configs, f.composeRuns("up")...) {
+	wantTags := []imageTag{
+		{source: dbPin, repo: "ghcr.io/acme/db", tag: "1"},
+		{source: workerPin, repo: "ghcr.io/acme/worker", tag: "1"},
+	}
+	if got := f.docker.recordedTags(); !slices.Equal(got, wantTags) {
+		t.Fatalf("tags = %+v, want %+v", got, wantTags)
+	}
+
+	// Fallback override: when neither service's repository matches its pin, pins.yaml is passed to the plan's config,
+	// config --hash and up.
+	fb := newStartFixture(t, false)
+	fb.runner.config = `{"services":{"database":{"image":"ghcr.io/other/db:1"},"worker":{"image":"ghcr.io/other/worker:1"}}}`
+	fb.runner.hashes = "database hash-0000000000000001\nworker hash-0000000000000002\n"
+	fb.docker.local = map[string]bool{dbPin: true, workerPin: true}
+	if failed := fb.start("fallback", startPins); failed != "" {
+		t.Fatalf("fallback handoff start %s", failed)
+	}
+	want := pinsYAML(startPins)
+	configs := fb.composeRuns("config")
+	// configs[0] reads the plain staged config to classify images; the plan's config and config --hash follow with pins.yaml.
+	if len(configs) < 3 {
+		t.Fatalf("%d config runs, want initial plain config plus plan config and hashes", len(configs))
+	}
+	for _, r := range append(configs[1:], fb.composeRuns("up")...) {
 		if len(r.Files) == 0 || baseName(r.Files[0]) != "pins.yaml" {
 			t.Fatalf("compose %v ran with files %v, want the pins file first", r.Args(), r.Files)
 		}
 	}
-	f.runner.mu.Lock()
-	got := f.runner.pinsFile
-	f.runner.mu.Unlock()
+	fb.runner.mu.Lock()
+	got := fb.runner.pinsFile
+	fb.runner.mu.Unlock()
 	if got != want {
 		t.Fatalf("pins file\n%s\nwant\n%s", got, want)
 	}
@@ -210,6 +283,9 @@ func TestHandoffRollbackUsesPinsOverride(t *testing.T) {
 	f.runner.mu.Lock()
 	f.runner.runs = nil
 	f.runner.mu.Unlock()
+	f.docker.mu.Lock()
+	f.docker.tags = nil
+	f.docker.mu.Unlock()
 	if failed := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "back", App: "db", Kind: "rollback", Manifest: f.m}}); failed != "" {
 		t.Fatalf("ordinary rollback %s", failed)
 	}
@@ -219,6 +295,9 @@ func TestHandoffRollbackUsesPinsOverride(t *testing.T) {
 				t.Fatalf("ordinary rollback ran compose %v with files %v", r.Args(), r.Files)
 			}
 		}
+	}
+	if got := f.docker.recordedTags(); len(got) != 0 {
+		t.Fatalf("ordinary rollback tagged %+v, want none", got)
 	}
 	if args := f.upArgs(); !slices.Equal(args, []string{"up", "-d", "--remove-orphans"}) {
 		t.Fatalf("ordinary rollback up %v", args)
@@ -334,8 +413,11 @@ func TestStatefulStartJudgesKeptContainersAgainstTheirPins(t *testing.T) {
 		if failed := f.start("restore", startPins); failed != "" {
 			t.Fatalf("restore %s", failed)
 		}
-		if ups := f.composeRuns("up"); len(ups) != 1 || f.runner.pinsFile != pinsYAML(map[string]string{"worker": workerPin}) {
-			t.Fatalf("%d up runs with pins %q, want one that recreates the worker only", len(ups), f.runner.pinsFile)
+		if ups := f.composeRuns("up"); len(ups) != 1 || len(ups[0].Files) != 0 {
+			t.Fatalf("%d up runs with files %v, want one with no override", len(ups), ups[0].Files)
+		}
+		if got := f.docker.tagTarget("ghcr.io/acme/worker:1"); got != workerPin {
+			t.Fatalf("worker tag target = %q, want %q", got, workerPin)
 		}
 	})
 	t.Run("a worker up made off its pin", func(t *testing.T) {
@@ -370,7 +452,11 @@ func TestOverrideCoversOnlyServicesWithoutContainer(t *testing.T) {
 		return ups[0].Files
 	}
 	t.Run("worker removed", func(t *testing.T) {
+		// Fallback services whose repository differs from the pin: a service that kept its container stays out of the
+		// override so it keeps its plain hash, while a missing service enters pins.yaml.
 		f := newStartFixture(t, true, db)
+		f.runner.config = `{"services":{"database":{"image":"ghcr.io/other/db:1"},"worker":{"image":"ghcr.io/other/worker:1"}}}`
+		f.runner.hashes = "database hash-0000000000000001\nworker hash-0000000000000002\n"
 		f.docker.local = map[string]bool{dbPin: true, workerPin: true}
 		if failed := f.start("start", startPins); failed != "" {
 			t.Fatalf("handoff start %s", failed)
@@ -489,4 +575,439 @@ func TestHandoffFieldsStayOutOfTheRequest(t *testing.T) {
 	if err1 != nil || err2 != nil || string(a) != string(b) {
 		t.Fatalf("public request %s, with the handoff fields %s", a, b)
 	}
+}
+
+// hashLineFor builds Compose `config --hash` output where any service present in pins.yaml receives a pinned hash that
+// differs from its plain hash, just as real Compose folds an override's image: into com.docker.compose.config-hash.
+func hashLineFor(plain map[string]string, pinsContent string) string {
+	var b strings.Builder
+	for _, name := range sortedKeys(plain) {
+		h := plain[name]
+		if strings.Contains(pinsContent, `"`+name+`":`) {
+			h = "pinned-" + h
+		}
+		b.WriteString(name + " " + h + "\n")
+	}
+	return b.String()
+}
+
+// A handoff start of a stateful Compose app whose services use tags makes each pin present, tags it under the service's
+// own reference before up, and runs up with no pins override. The container therefore gets the plain hash and the pinned
+// image, so an ordinary deploy plan right after keeps every service with no blocker (#587).
+func TestHandoffTagsPinnedImageAndKeepsPlainHash(t *testing.T) {
+	t.Run("tagged services keep plain hash on next normal plan", func(t *testing.T) {
+		plainHashes := map[string]string{
+			"database": "hash-0000000000000001",
+			"worker":   "hash-0000000000000002",
+			"migrate":  "hash-0000000000000003",
+		}
+		f := newStartFixture(t, true)
+		// Only dbPin is local initially; workerPin must be pulled before it is tagged.
+		f.docker.local = map[string]bool{dbPin: true}
+		// Before handoff, local tags point to a stale image (or are absent), while pins resolve to their pinned content.
+		f.docker.imageContent = func(ref string) (engine.ImageContent, error) {
+			if strings.Contains(ref, "@sha256:") {
+				return engine.ImageContent{ID: "content-" + ref}, nil
+			}
+			if src := f.docker.tagTarget(ref); src != "" {
+				return engine.ImageContent{ID: "content-" + src}, nil
+			}
+			return engine.ImageContent{ID: "content-stale"}, nil
+		}
+		f.runner.hashesFor = func(files []string) string {
+			var pins string
+			for _, file := range files {
+				if baseName(file) == "pins.yaml" {
+					pins = f.runner.pinsFile
+				}
+			}
+			return hashLineFor(plainHashes, pins)
+		}
+		var tagsAtUp []imageTag
+		var pullsAtUp []string
+		f.runner.onUpRun = func(_ context.Context, r engine.ComposeRun) error {
+			tagsAtUp = f.docker.recordedTags()
+			pullsAtUp = f.docker.pulled()
+			pins := ""
+			for _, file := range r.Files {
+				if baseName(file) == "pins.yaml" {
+					pins = f.runner.pinsFile
+				}
+			}
+			f.docker.containers = nil
+			for _, svc := range []struct {
+				name, id, configured, pin string
+			}{
+				{"database", "database", "ghcr.io/acme/db:1", dbPin},
+				{"worker", workerID, "ghcr.io/acme/worker:1", workerPin},
+			} {
+				overridden := strings.Contains(pins, `"`+svc.name+`":`)
+				hash := plainHashes[svc.name]
+				imgRef := svc.configured
+				imgLabel := "content-stale"
+				if overridden {
+					hash = "pinned-" + hash
+					imgRef = svc.pin
+					imgLabel = "content-" + svc.pin
+				} else if src := f.docker.tagTarget(svc.configured); src != "" {
+					imgLabel = "content-" + src
+				} else {
+					return errors.New("image not present locally for --pull never")
+				}
+				f.docker.containers = append(f.docker.containers, engine.ComposeContainer{
+					ID: svc.id, Service: svc.name, State: "running", ConfigHash: hash, ImageLabel: imgLabel,
+				})
+				f.docker.mu.Lock()
+				f.docker.images[svc.id] = imgRef
+				f.docker.mu.Unlock()
+			}
+			return nil
+		}
+		f.runner.ps = []string{psRunning + "\n" + psWorker}
+		if failed := f.start("start", startPins); failed != "" {
+			t.Fatalf("handoff start: %s", failed)
+		}
+		ups := f.composeRuns("up")
+		if len(ups) != 1 {
+			t.Fatalf("%d up runs, want 1", len(ups))
+		}
+		if len(ups[0].Files) != 0 {
+			t.Fatalf("up ran with override files %v, want none", ups[0].Files)
+		}
+		if !slices.Equal(pullsAtUp, []string{workerPin}) {
+			t.Fatalf("pulls before up = %v, want [%s]", pullsAtUp, workerPin)
+		}
+		wantTags := []imageTag{
+			{source: dbPin, repo: "ghcr.io/acme/db", tag: "1"},
+			{source: workerPin, repo: "ghcr.io/acme/worker", tag: "1"},
+		}
+		if !slices.Equal(tagsAtUp, wantTags) {
+			t.Fatalf("tags before up = %+v, want %+v", tagsAtUp, wantTags)
+		}
+		// A normal deploy plan right after (without --allow-recreate) must keep both services with no blocker.
+		plan, err := f.ctrl.Plan(t.Context(), Actor{ID: "admin", Admin: true}, composeReq("deploy", composeFileOne, f.m))
+		if err != nil {
+			t.Fatalf("normal plan after handoff: %v", err)
+		}
+		if plan.Compose == nil {
+			t.Fatal("normal plan has no Compose plan")
+		}
+		if len(plan.Compose.Blockers) != 0 {
+			t.Fatalf("normal plan blockers = %v, want none", plan.Compose.Blockers)
+		}
+		actions := map[string]string{}
+		for _, s := range plan.Compose.Services {
+			actions[s.Name] = s.Action
+		}
+		if actions["database"] != "keep" || actions["worker"] != "keep" {
+			t.Fatalf("normal plan actions = %v, want database=keep and worker=keep", actions)
+		}
+	})
+
+	t.Run("docker hub short name and untagged image normalize to repo and latest", func(t *testing.T) {
+		pgPin := "docker.io/library/postgres@sha256:" + "5555555555555555555555555555555555555555555555555555555555555555"
+		redisPin := "docker.io/library/redis@sha256:" + "6666666666666666666666666666666666666666666666666666666666666666"
+		f := newStartFixture(t, false)
+		f.runner.config = `{"services":{"database":{"image":"postgres:16"},"worker":{"image":"redis"}}}`
+		f.runner.hashes = "database hash-0000000000000001\nworker hash-0000000000000002\n"
+		f.docker.local = map[string]bool{pgPin: true, redisPin: true}
+		if failed := f.start("start", map[string]string{"database": pgPin, "worker": redisPin}); failed != "" {
+			t.Fatalf("handoff start: %s", failed)
+		}
+		if ups := f.composeRuns("up"); len(ups) != 1 || len(ups[0].Files) != 0 {
+			t.Fatalf("up runs = %+v, want one with no override files", ups)
+		}
+		wantTags := []imageTag{
+			{source: pgPin, repo: "docker.io/library/postgres", tag: "16"},
+			{source: redisPin, repo: "docker.io/library/redis", tag: "latest"},
+		}
+		if got := f.docker.recordedTags(); !slices.Equal(got, wantTags) {
+			t.Fatalf("tags = %+v, want %+v", got, wantTags)
+		}
+	})
+}
+
+// A service whose configured image already carries the pin's digest needs neither TagImage nor a pins override (#587).
+func TestHandoffDigestImageSkipsTagAndOverride(t *testing.T) {
+	f := newStartFixture(t, true)
+	f.runner.config = `{"services":{"database":{"image":"` + dbPin + `"},"worker":{"image":"ghcr.io/acme/worker:1@sha256:` +
+		`4444444444444444444444444444444444444444444444444444444444444444"}}}`
+	f.runner.hashes = "database hash-0000000000000001\nworker hash-0000000000000002\n"
+	f.docker.local = map[string]bool{dbPin: true, workerPin: true}
+	if failed := f.start("start", startPins); failed != "" {
+		t.Fatalf("handoff start: %s", failed)
+	}
+	if ups := f.composeRuns("up"); len(ups) != 1 || len(ups[0].Files) != 0 {
+		t.Fatalf("up runs = %+v, want one with no override files", ups)
+	}
+	if got := f.docker.recordedTags(); len(got) != 0 {
+		t.Fatalf("tags = %+v, want none for already-digested references", got)
+	}
+}
+
+// Services whose configured image cannot be retagged safely (repository mismatch, different digest, unparsable reference,
+// or two services sharing one tag with different pins) fall back to pins.yaml while safe services stay out of it (#587).
+func TestHandoffFallsBackToOverrideWhenRetagUnsafe(t *testing.T) {
+	otherDigest := "ghcr.io/acme/worker@sha256:" + "9999999999999999999999999999999999999999999999999999999999999999"
+	for _, tc := range []struct {
+		name         string
+		config       string
+		pins         map[string]string
+		wantOverride map[string]string
+		wantTags     []imageTag
+	}{
+		{
+			name:         "repository mismatch",
+			config:       `{"services":{"database":{"image":"ghcr.io/acme/db:1"},"worker":{"image":"ghcr.io/other/worker:1"}}}`,
+			pins:         startPins,
+			wantOverride: map[string]string{"worker": workerPin},
+			wantTags:     []imageTag{{source: dbPin, repo: "ghcr.io/acme/db", tag: "1"}},
+		},
+		{
+			name:         "unparsable reference",
+			config:       `{"services":{"database":{"image":"ghcr.io/acme/db:1"},"worker":{"image":"BAD::REF"}}}`,
+			pins:         startPins,
+			wantOverride: map[string]string{"worker": workerPin},
+			wantTags:     []imageTag{{source: dbPin, repo: "ghcr.io/acme/db", tag: "1"}},
+		},
+		{
+			name:         "different digest in compose file",
+			config:       `{"services":{"database":{"image":"ghcr.io/acme/db:1"},"worker":{"image":"` + otherDigest + `"}}}`,
+			pins:         startPins,
+			wantOverride: map[string]string{"worker": workerPin},
+			wantTags:     []imageTag{{source: dbPin, repo: "ghcr.io/acme/db", tag: "1"}},
+		},
+		{
+			name:   "shared tag with conflicting pins",
+			config: `{"services":{"database":{"image":"ghcr.io/acme/db:1"},"worker":{"image":"ghcr.io/acme/db:1"}}}`,
+			pins: map[string]string{
+				"database": dbPin,
+				"worker":   "ghcr.io/acme/db@sha256:7777777777777777777777777777777777777777777777777777777777777777",
+			},
+			wantOverride: map[string]string{
+				"database": dbPin,
+				"worker":   "ghcr.io/acme/db@sha256:7777777777777777777777777777777777777777777777777777777777777777",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newStartFixture(t, false)
+			f.runner.config = tc.config
+			f.runner.hashes = "database hash-0000000000000001\nworker hash-0000000000000002\n"
+			for _, pin := range tc.pins {
+				f.docker.local[pin] = true
+			}
+			if failed := f.start("start", tc.pins); failed != "" {
+				t.Fatalf("handoff start: %s", failed)
+			}
+			ups := f.composeRuns("up")
+			if len(ups) != 1 || len(ups[0].Files) != 1 || baseName(ups[0].Files[0]) != "pins.yaml" {
+				t.Fatalf("up runs = %+v, want one with pins.yaml", ups)
+			}
+			if got, want := f.runner.pinsFile, pinsYAML(tc.wantOverride); got != want {
+				t.Fatalf("pins.yaml:\n%s\nwant:\n%s", got, want)
+			}
+			if got := f.docker.recordedTags(); !slices.Equal(got, tc.wantTags) {
+				t.Fatalf("tags = %+v, want %+v", got, tc.wantTags)
+			}
+		})
+	}
+}
+
+// Retrying a handoff start after an earlier plain-hash start already created the container keeps its plain hash and does
+// not recreate it (#587, plan-39 R5-1).
+func TestHandoffRetryAfterPlainStartDoesNotRecreate(t *testing.T) {
+	plainHashes := map[string]string{
+		"database": "hash-0000000000000001",
+		"worker":   "hash-0000000000000002",
+		"migrate":  "hash-0000000000000003",
+	}
+	db := engine.ComposeContainer{ID: "database", Service: "database", State: "running", ConfigHash: plainHashes["database"], ImageLabel: "pinned"}
+	f := newStartFixture(t, true, db)
+	f.docker.images["database"] = "ghcr.io/acme/db:1"
+	f.docker.local = map[string]bool{dbPin: true, workerPin: true}
+	f.docker.imageContent = func(ref string) (engine.ImageContent, error) {
+		if strings.Contains(ref, "@sha256:") || f.docker.tagTarget(ref) != "" {
+			return engine.ImageContent{ID: "pinned"}, nil
+		}
+		return engine.ImageContent{ID: "stale"}, nil
+	}
+	f.runner.hashesFor = func(files []string) string {
+		pins := ""
+		for _, file := range files {
+			if baseName(file) == "pins.yaml" {
+				pins = f.runner.pinsFile
+			}
+		}
+		return hashLineFor(plainHashes, pins)
+	}
+	f.runner.onUpRun = func(_ context.Context, r engine.ComposeRun) error {
+		f.docker.containers = append(f.docker.containers, engine.ComposeContainer{
+			ID: workerID, Service: "worker", State: "running", ConfigHash: plainHashes["worker"], ImageLabel: "pinned",
+		})
+		return nil
+	}
+	f.runner.ps = []string{psRunning + "\n" + psWorker}
+	if failed := f.start("retry", startPins); failed != "" {
+		t.Fatalf("retried handoff start: %s", failed)
+	}
+	if ups := f.composeRuns("up"); len(ups) != 1 || len(ups[0].Files) != 0 {
+		t.Fatalf("retry up runs = %+v, want one with no override files", ups)
+	}
+	if len(f.docker.containers) != 2 || f.docker.containers[0].ID != "database" {
+		t.Fatalf("containers after retry = %+v, want database kept and worker created", f.docker.containers)
+	}
+}
+
+// A TagImage failure fails preflight before crossing the point of no return or running up (#587).
+func TestHandoffTagFailureStopsBeforeUp(t *testing.T) {
+	f := newStartFixture(t, false)
+	f.docker.local = map[string]bool{dbPin: true, workerPin: true}
+	f.docker.tagErr = errors.New("docker tag failed")
+	if failed := f.start("start", startPins); failed != "failed: "+string(errComposeFailed) {
+		t.Fatalf("handoff start = %q, want %q", failed, "failed: "+string(errComposeFailed))
+	}
+	if ups := f.composeRuns("up"); len(ups) != 0 {
+		t.Fatalf("up ran %d times after tag failure, want 0", len(ups))
+	}
+}
+
+// A handoff start never moves a local tag that already exists with other content (F1):
+//   - If another project on the same daemon already holds db:stable at another digest, moving this project leaves that
+//     tag untouched and falls back to pins.yaml for that service.
+//   - If the tag already resolves to the pin's image ID, no TagImage write is sent and no override is used.
+//   - If the tag exists while the pin has not been pulled yet, it cannot match the pin, so it falls back to pins.yaml
+//     without moving the tag.
+func TestHandoffNeverMovesAnExistingTag(t *testing.T) {
+	t.Run("another project holds tag at another digest", func(t *testing.T) {
+		f := newStartFixture(t, false)
+		f.runner.config = `{"services":{"database":{"image":"ghcr.io/acme/db:stable"},"worker":{"image":"ghcr.io/acme/worker:1"}}}`
+		f.runner.hashes = "database hash-0000000000000001\nworker hash-0000000000000002\n"
+		f.docker.local = map[string]bool{dbPin: true, workerPin: true}
+		// Project B on the same daemon already holds ghcr.io/acme/db:stable at a different digest.
+		const projectBImageID = "id-ghcr.io/acme/db@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		f.docker.tagIDs["ghcr.io/acme/db:stable"] = projectBImageID
+
+		if failed := f.start("start", startPins); failed != "" {
+			t.Fatalf("handoff start: %s", failed)
+		}
+		img, err := f.docker.InspectImage(t.Context(), "ghcr.io/acme/db:stable")
+		if err != nil || img.ID != projectBImageID {
+			t.Fatalf("project B tag now resolves to %+v (%v), want %s untouched", img, err, projectBImageID)
+		}
+		wantTags := []imageTag{{source: workerPin, repo: "ghcr.io/acme/worker", tag: "1"}}
+		if got := f.docker.recordedTags(); !slices.Equal(got, wantTags) {
+			t.Fatalf("tags = %+v, want only absent worker tagged %+v", got, wantTags)
+		}
+		ups := f.composeRuns("up")
+		if len(ups) != 1 || len(ups[0].Files) != 1 || baseName(ups[0].Files[0]) != "pins.yaml" {
+			t.Fatalf("up runs = %+v, want pins.yaml fallback for database", ups)
+		}
+		if got, want := f.runner.pinsFile, pinsYAML(map[string]string{"database": dbPin}); got != want {
+			t.Fatalf("pins.yaml:\n%s\nwant:\n%s", got, want)
+		}
+	})
+
+	t.Run("tag already resolves to pin image ID skips write", func(t *testing.T) {
+		f := newStartFixture(t, false)
+		f.docker.local = map[string]bool{dbPin: true, workerPin: true}
+		f.docker.tagIDs["ghcr.io/acme/db:1"] = "id-" + dbPin
+
+		if failed := f.start("start", startPins); failed != "" {
+			t.Fatalf("handoff start: %s", failed)
+		}
+		wantTags := []imageTag{{source: workerPin, repo: "ghcr.io/acme/worker", tag: "1"}}
+		if got := f.docker.recordedTags(); !slices.Equal(got, wantTags) {
+			t.Fatalf("tags = %+v, want no write for database and only %+v", got, wantTags)
+		}
+		if ups := f.composeRuns("up"); len(ups) != 1 || len(ups[0].Files) != 0 {
+			t.Fatalf("up runs = %+v, want one with no override files", ups)
+		}
+	})
+
+	t.Run("existing tag with pin not yet pulled falls back without moving tag", func(t *testing.T) {
+		f := newStartFixture(t, false)
+		// dbPin is absent until ensureHandoffImages pulls it, while ghcr.io/acme/db:1 already holds another image.
+		f.docker.local = map[string]bool{workerPin: true}
+		const otherID = "id-other"
+		f.docker.tagIDs["ghcr.io/acme/db:1"] = otherID
+
+		if failed := f.start("start", startPins); failed != "" {
+			t.Fatalf("handoff start: %s", failed)
+		}
+		img, err := f.docker.InspectImage(t.Context(), "ghcr.io/acme/db:1")
+		if err != nil || img.ID != otherID {
+			t.Fatalf("existing tag now resolves to %+v (%v), want %s untouched", img, err, otherID)
+		}
+		if got, want := f.runner.pinsFile, pinsYAML(map[string]string{"database": dbPin}); got != want {
+			t.Fatalf("pins.yaml:\n%s\nwant:\n%s", got, want)
+		}
+	})
+}
+
+// Retrying a stateful handoff start keeps an earlier pins override's hash even when the Compose file itself names the
+// same digest under another spelling (e.g. postgres:16@sha256:D vs docker.io/library/postgres@sha256:D), while a fresh
+// start on that file still uses the plain file with no override (F3).
+func TestHandoffRetryOfDigestFileAfterEarlierOverride(t *testing.T) {
+	const (
+		pgDigest  = "sha256:5555555555555555555555555555555555555555555555555555555555555555"
+		pgFileRef = "postgres:16@" + pgDigest
+		pgPin     = "docker.io/library/postgres@" + pgDigest
+	)
+	plainHashes := map[string]string{"database": "hash-0000000000000001"}
+	pgConfig := `{"services":{"database":{"image":"` + pgFileRef + `"}}}`
+
+	t.Run("retry after earlier override keeps container without recreate", func(t *testing.T) {
+		earlier := engine.ComposeContainer{
+			ID: "database", Service: "database", State: "running",
+			ConfigHash: "pinned-hash-0000000000000001", ImageLabel: "pinned",
+		}
+		f := newStartFixture(t, true, earlier)
+		f.runner.config = pgConfig
+		f.runner.hashesFor = func(files []string) string {
+			pins := ""
+			for _, file := range files {
+				if baseName(file) == "pins.yaml" {
+					pins = f.runner.pinsFile
+				}
+			}
+			return hashLineFor(plainHashes, pins)
+		}
+		f.docker.local = map[string]bool{pgPin: true}
+		f.docker.images["database"] = pgPin
+		f.docker.imageContent = func(ref string) (engine.ImageContent, error) {
+			return engine.ImageContent{ID: "pinned"}, nil
+		}
+
+		if failed := f.start("retry", map[string]string{"database": pgPin}); failed != "" {
+			t.Fatalf("retried handoff start: %s", failed)
+		}
+		ups := f.composeRuns("up")
+		if len(ups) != 1 || len(ups[0].Files) != 1 || baseName(ups[0].Files[0]) != "pins.yaml" {
+			t.Fatalf("up runs = %+v, want pins.yaml kept for earlier override container", ups)
+		}
+		if got, want := f.runner.pinsFile, pinsYAML(map[string]string{"database": pgPin}); got != want {
+			t.Fatalf("pins.yaml:\n%s\nwant:\n%s", got, want)
+		}
+		if got := f.docker.recordedTags(); len(got) != 0 {
+			t.Fatalf("tags = %+v, want none", got)
+		}
+	})
+
+	t.Run("fresh start on matching digest uses plain file", func(t *testing.T) {
+		f := newStartFixture(t, true)
+		f.runner.config = pgConfig
+		f.runner.hashes = "database hash-0000000000000001\n"
+		f.docker.local = map[string]bool{pgPin: true}
+
+		if failed := f.start("fresh", map[string]string{"database": pgPin}); failed != "" {
+			t.Fatalf("fresh handoff start: %s", failed)
+		}
+		if ups := f.composeRuns("up"); len(ups) != 1 || len(ups[0].Files) != 0 {
+			t.Fatalf("up runs = %+v, want one with no override files", ups)
+		}
+		if got := f.docker.recordedTags(); len(got) != 0 {
+			t.Fatalf("tags = %+v, want none", got)
+		}
+	})
 }

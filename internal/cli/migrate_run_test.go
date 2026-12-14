@@ -319,7 +319,8 @@ func TestMigrateMovesAnEnvironment(t *testing.T) {
 		t.Fatalf("steps = %s\nwant    %s", got, want)
 	}
 	h.assertMoved()
-	if want := []string{migrateNextSteps, migrateStatefulLine + "db"}; !slices.Equal(m.lines, want) {
+	const wantStateful = "if kedgr doctor reports drift for a stateful Compose app after the move, deploy it once with --allow-recreate"
+	if want := []string{migrateNextSteps, wantStateful}; !slices.Equal(m.lines, want) {
 		t.Fatalf("lines = %q, want %q", m.lines, want)
 	}
 	// The selected server's session probes and provisions with the source's network and the key copy (R6-4), and installs
@@ -478,8 +479,8 @@ func TestRestoreAfterPartialParkKeepsStatefulDependency(t *testing.T) {
 // when the target cannot be read again or its discard fails (plan-39 slice 8, automatic restore range; R5-3; plan-472
 // slice 4, F3).
 func TestMigrateRestoresBeforeTheFence(t *testing.T) {
-	restoredLeft := []string{migrateRestored, migrateParkedLeft, migrateStatefulLine + "db"}
-	restored := []string{migrateRestored, migrateStatefulLine + "db"}
+	restoredLeft := []string{migrateRestored, migrateParkedLeft, migrateStatefulLine}
+	restored := []string{migrateRestored, migrateStatefulLine}
 	for _, tc := range []struct {
 		name, step, detail string
 		edit               func(h *moveHarness)
@@ -672,7 +673,7 @@ func TestRestoreInterruptedIsResumedByAbort(t *testing.T) {
 	if !abort.run(context.Background()) {
 		t.Fatalf("abort failed: %s %v", h.stepLine(), abort.lines)
 	}
-	if want := []string{migrateStatefulLine + "db"}; !slices.Equal(abort.lines, want) {
+	if want := []string{migrateStatefulLine}; !slices.Equal(abort.lines, want) {
 		t.Fatalf("abort lines = %q", abort.lines)
 	}
 	rest := h.src.requests()[n:]
@@ -839,7 +840,7 @@ func TestMigrateFinishesUnsealedArrivalWithSourceGone(t *testing.T) {
 				}
 				return
 			}
-			want := []string{migrateRowZeroLine, "--host was not used: " + migrateRowZeroAgain, migrateStatefulLine + "db"}
+			want := []string{migrateRowZeroLine, "--host was not used: " + migrateRowZeroAgain, migrateStatefulLine}
 			if !slices.Equal(m.lines, want) || !h.src.row.Completed {
 				t.Fatalf("lines = %q, row %+v", m.lines, h.src.row)
 			}
@@ -864,7 +865,7 @@ func TestNewMoveFromSealedArrival(t *testing.T) {
 			check: func(t *testing.T, h *moveHarness, m *migrateRun) {
 				h.assertMoved()
 			},
-			lines: []string{migrateNextSteps, migrateStatefulLine + "db"},
+			lines: []string{migrateNextSteps, migrateStatefulLine},
 		},
 		{
 			name: "restored before the fence",
@@ -875,7 +876,7 @@ func TestNewMoveFromSealedArrival(t *testing.T) {
 				}
 			},
 			// The install confirmed the new server's parked copy, which stays there.
-			lines: []string{migrateRestored, migrateParkedLeft, migrateStatefulLine + "db"},
+			lines: []string{migrateRestored, migrateParkedLeft, migrateStatefulLine},
 		},
 		{
 			name: "stopped after the fence",
@@ -1113,7 +1114,7 @@ func TestAbortDiscardsTheTargetCopy(t *testing.T) {
 				lines = append(lines, migrateParkedLeft)
 			}
 			if tc.parked {
-				lines = append(lines, migrateStatefulLine+"db")
+				lines = append(lines, migrateStatefulLine)
 			}
 			if !slices.Equal(m.lines, lines) {
 				t.Fatalf("lines = %q, want %q", m.lines, lines)
@@ -1405,7 +1406,7 @@ func TestMigrateResumedParkSaysTheCopyStays(t *testing.T) {
 	if got := h.stepLine(); strings.Contains(got, "state=") || !strings.Contains(got, "pull=failed") || !strings.HasSuffix(got, "discard=changed") {
 		t.Fatalf("steps = %s", got)
 	}
-	if want := []string{migrateRestored, migrateParkedLeft, migrateStatefulLine + "db"}; !slices.Equal(m.lines, want) {
+	if want := []string{migrateRestored, migrateParkedLeft, migrateStatefulLine}; !slices.Equal(m.lines, want) {
 		t.Fatalf("lines = %q, want %q", m.lines, want)
 	}
 }

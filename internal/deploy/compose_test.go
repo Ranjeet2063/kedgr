@@ -49,10 +49,13 @@ type fakeCompose struct {
 	refMode   os.FileMode
 	refPath   string
 	// pinsFile is the content of the last pins override a run passed (a handoff start's pins.yaml).
-	pinsFile   string
+	pinsFile string
+	// hashesFor, when set, answers `config --hash` given the run's extra files (such as pins.yaml).
+	hashesFor  func(files []string) string
 	upErr      error
 	upStderr   string
 	onUp       func(context.Context)
+	onUpRun    func(context.Context, engine.ComposeRun) error
 	restartErr error
 	runs       []engine.ComposeRun
 	upFile     string
@@ -121,6 +124,9 @@ func (f *fakeCompose) Run(ctx context.Context, r engine.ComposeRun) ([]byte, []b
 			return []byte(f.refHashes), nil, f.refErr
 		}
 		if len(r.Args()) > 1 && r.Args()[1] == "--hash" {
+			if f.hashesFor != nil {
+				return []byte(f.hashesFor(r.Files)), nil, nil
+			}
 			return []byte(f.hashes), nil, nil
 		}
 		if f.configIn != nil {
@@ -140,6 +146,11 @@ func (f *fakeCompose) Run(ctx context.Context, r engine.ComposeRun) ([]byte, []b
 		}
 		if f.onUp != nil {
 			f.onUp(ctx)
+		}
+		if f.onUpRun != nil {
+			if err := f.onUpRun(ctx, r); err != nil {
+				return nil, []byte(f.upStderr), err
+			}
 		}
 		return nil, []byte(f.upStderr), f.upErr
 	case "ps":

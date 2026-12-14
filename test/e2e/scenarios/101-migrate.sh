@@ -202,6 +202,19 @@ volume_labels() { inside "$1" docker volume inspect --format '{{json .Labels}}' 
 # doctor CONFIG: the doctor's JSON report; the doctor exits 1 when a check fails, which some steps expect.
 doctor() { on "$1" doctor --json || [ $? -eq 1 ]; }
 handoff_check() { doctor "$1" | jq -c '[.checks[] | select(.name == "handoff")]'; }
+# assert_no_compose_drift CONFIG LABEL: doctor reports no failing drift check for the Compose apps, and a plain
+# deploy --dry-run of the stateful Compose app plans keep with no blocker.
+assert_no_compose_drift() {
+  local config=$1 label=$2 doc plan
+  doc=$(doctor "$config") || die "$label: could not read doctor JSON"
+  [ -n "$doc" ] || die "$label: doctor returned empty output"
+  jq -e 'any(.checks[]; .name == "drift:notes" and .ok) and all(.checks[]; (.name | startswith("drift:") | not) or .ok)' <<<"$doc" >/dev/null ||
+    die "$label: doctor reported drift: $(jq -c '[.checks[] | select(.name | startswith("drift:"))]' <<<"$doc")"
+  plan=$(on "$config" deploy notes --dry-run --json) || die "$label: plain deploy --dry-run of notes failed"
+  [ -n "$plan" ] || die "$label: plain deploy --dry-run of notes returned empty output"
+  jq -e '.compose.services == [{"name":"notes","action":"keep"}] and ((.compose.blockers // []) | length == 0) and ((.blockers // []) | length == 0)' <<<"$plan" >/dev/null ||
+    die "$label: plain deploy --dry-run of notes did not plan keep with no blocker: $plan"
+}
 # entries SERVER DIR: the names in DIR on SERVER, one per line. It fails unless DIR exists and its listing is complete
 # (complete_listing), so an absence is read from a complete listing of a known directory, never from a failed command.
 entries() {
@@ -224,7 +237,7 @@ listing() {
   printf '%s\n' "$out"
 }
 history_of() { on "$1" history "$2" --json | jq -cS .; }
-stateful_line="a stateful Compose app's next deploy needs --allow-recreate from an admin, once: notes"
+stateful_line="if kedgr doctor reports drift for a stateful Compose app after the move, deploy it once with --allow-recreate"
 
 # 1. Setup and both apps on A, with seeds in both volumes.
 setup_on "$server_a" "$ip_a"
@@ -287,6 +300,7 @@ assert_restored() {
   read_notes "$server_a" seed.bin > "$private/served" && cmp -s "$private/notes-seed" "$private/served" ||
     die "$1: A's notes lost its seed"
   [ "$(notes_image "$server_a")" = "$img_a" ] || die "$1: A's notes runs another image"
+  assert_no_compose_drift "$cfg" "$1"
 }
 
 # 4. A failure before the fence restores A: a pull B cannot make. A volume B already holds then stops the move before A
@@ -389,7 +403,7 @@ pass "a volume B already holds stops the dry run and the move before A stops any
 migrate move --host "ops@$server_b" --listen "$ip_b:7710"
 [ "$code" -eq 0 ] || die "the move exited $code: $(jq -c '[.steps[] | select(.status == "failed")]' "$private/move.json")"
 grep -Fq "replaced a stopped copy of an earlier attempt" "$private/move.json" || die "B's install did not replace the earlier copy"
-[ "$(messages move | grep -Fx -- "$stateful_line")" = "$stateful_line" ] || die "the move does not name notes for --allow-recreate"
+[ "$(messages move | grep -Fx -- "$stateful_line")" = "$stateful_line" ] || die "the move does not print the stateful drift guidance"
 [ "$(entry_url)" = "http://$ip_b:7710" ] || die "the CLI configuration does not name B"
 cli doctor >/dev/null || die "the CLI cannot use B with its token"
 networks=$(listing "$server_b" networks network ls --format '{{.Name}}')
@@ -424,7 +438,8 @@ doctor "$cfg_a" | jq -e --arg to "$ip_b:7710" 'any(.checks[]; .name == "handoff"
   die "A's doctor does not say B took over"
 if out=$(on "$cfg_a" deploy web --version "$WEB_V1_DIGEST" 2>&1); then die "A accepted a deploy after the move"; fi
 grep -Fq "the environment moved to another server" <<<"$out" || die "A's deploy refusal: $out"
-pass "B took over with A's images, volumes, secret and history, and A refuses deploys"
+assert_no_compose_drift "$cfg" "after move to B"
+pass "B took over with A's images, volumes, secret and history, no Compose drift, and A refuses deploys"
 
 # 6. Running the move again finds it done.
 release_before=$(history_of "$cfg" web | jq -c 'max_by(.id).id')
@@ -514,7 +529,8 @@ migrate back2 --host "ops@$server_a" --listen "$ip_a:7710"
 [ "$(notes_image "$server_a")" = "$img_a" ] || die "A's notes runs another image after the move back"
 read_web "$cfg" seed.bin > "$private/served" && cmp -s "$private/web-seed" "$private/served" || die "A lost the web seed"
 read_notes "$server_a" seed.bin > "$private/served" && cmp -s "$private/notes-seed" "$private/served" || die "A's notes lost the seed"
-pass "B accepted A's seal after two key rotations, and A serves the seeds and images"
+assert_no_compose_drift "$cfg" "after move back to A"
+pass "B accepted A's seal after two key rotations, and A serves the seeds and images with no Compose drift"
 
 # 10. --cleanup on B purges the second move's copy.
 migrate cleanup-b --cleanup --host "ops@$server_b"

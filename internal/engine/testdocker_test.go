@@ -10,7 +10,7 @@ import (
 type testDocker struct {
 	*client
 	*manager
-	*daemon
+	localDaemon
 	*Engine
 }
 
@@ -32,5 +32,5 @@ func testDockerOf(e *Engine) *testDocker {
 		panic(err)
 	}
 	m := e.cluster.(*manager)
-	return &testDocker{client: m.client, manager: m, daemon: h.(*daemon), Engine: e}
+	return &testDocker{client: m.client, manager: m, localDaemon: h.(localDaemon), Engine: e}
 }
