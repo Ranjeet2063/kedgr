@@ -38,7 +38,7 @@ func TestInterruptDuringCopyRestoresTheSource(t *testing.T) {
 	if m.run(ctx) {
 		t.Fatal("an interrupted move succeeded")
 	}
-	if want := []string{migrateRestored, migrateParkedLeft, migrateStatefulLine + "db"}; !slices.Equal(m.lines, want) {
+	if want := []string{migrateRestored, migrateParkedLeft, migrateStatefulLine}; !slices.Equal(m.lines, want) {
 		t.Fatalf("lines = %q, want %q", m.lines, want)
 	}
 	got := posts(h.src)
@@ -333,7 +333,7 @@ func stepOf(steps []setup.StepResult, name string) setup.StepResult {
 // The stateful Compose line comes from the unsealed target's recorded status, and is replaced, never appended: a retry
 // that goes straight to the seal keeps it, and a seal refused once and made on the next pass lists db once (review S8-F4).
 func TestStatefulLineAtTheSeal(t *testing.T) {
-	want := migrateStatefulLine + "db"
+	want := migrateStatefulLine
 	t.Run("an interruption just before the seal", func(t *testing.T) {
 		h := newMoveHarness(t)
 		h.dst.drop = "POST handoff/seal"
@@ -357,7 +357,7 @@ func TestStatefulLineAtTheSeal(t *testing.T) {
 		}
 		var stateful []string
 		for _, line := range m.lines {
-			if strings.HasPrefix(line, migrateStatefulLine) {
+			if line == migrateStatefulLine {
 				stateful = append(stateful, line)
 			}
 		}

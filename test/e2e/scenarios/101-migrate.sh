@@ -237,7 +237,7 @@ listing() {
   printf '%s\n' "$out"
 }
 history_of() { on "$1" history "$2" --json | jq -cS .; }
-stateful_line="a stateful Compose app's next deploy needs --allow-recreate from an admin, once: notes"
+stateful_line="if kedgr doctor reports drift for a stateful Compose app after the move, deploy it once with --allow-recreate"
 
 # 1. Setup and both apps on A, with seeds in both volumes.
 setup_on "$server_a" "$ip_a"
@@ -403,7 +403,7 @@ pass "a volume B already holds stops the dry run and the move before A stops any
 migrate move --host "ops@$server_b" --listen "$ip_b:7710"
 [ "$code" -eq 0 ] || die "the move exited $code: $(jq -c '[.steps[] | select(.status == "failed")]' "$private/move.json")"
 grep -Fq "replaced a stopped copy of an earlier attempt" "$private/move.json" || die "B's install did not replace the earlier copy"
-[ "$(messages move | grep -Fx -- "$stateful_line")" = "$stateful_line" ] || die "the move does not name notes for --allow-recreate"
+[ "$(messages move | grep -Fx -- "$stateful_line")" = "$stateful_line" ] || die "the move does not print the stateful drift guidance"
 [ "$(entry_url)" = "http://$ip_b:7710" ] || die "the CLI configuration does not name B"
 cli doctor >/dev/null || die "the CLI cannot use B with its token"
 networks=$(listing "$server_b" networks network ls --format '{{.Name}}')

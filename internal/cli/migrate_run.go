@@ -30,7 +30,7 @@ const (
 	migrateTargetWrong  = "the selected server does not hold this move's copy"
 	migrateStateKey     = "the state snapshot is not sealed with the environment's key"
 	migrateNextSteps    = "The environment runs on the new server. The old server keeps a stopped copy and its volumes; remove them with kedgr migrate --cleanup when you no longer need them."
-	migrateStatefulLine = "a stateful Compose app's next deploy needs --allow-recreate from an admin, once: "
+	migrateStatefulLine = "if kedgr doctor reports drift for a stateful Compose app after the move, deploy it once with --allow-recreate"
 	// migrateRowZeroLine is row 0's line only: a new move cannot know whether an earlier move's source was told (A8-22 superseded by #470).
 	migrateRowZeroLine   = "the move finished on this server; the old server was not told, so its stopped copy stays there until you remove it by hand"
 	migrateRowZeroAgain  = "the earlier move is finished: run kedgr migrate again to start the new move"
@@ -927,9 +927,9 @@ func (m *migrateRun) dryVolumeReport(step migrationStep, live *api.HandoffStatus
 	return r
 }
 
-// statefulLine adds the stateful Compose line when a handoff start restarted such an app (R5-3).
+// statefulLine adds fixed drift guidance when a handoff start restarted a stateful Compose app (R5-3, #587).
 func (m *migrateRun) statefulLine() {
 	if len(m.stateful) > 0 {
-		m.lines = append(m.lines, migrateStatefulLine+strings.Join(m.stateful, ", "))
+		m.lines = append(m.lines, migrateStatefulLine)
 	}
 }
