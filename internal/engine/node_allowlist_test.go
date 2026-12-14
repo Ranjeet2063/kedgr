@@ -418,9 +418,6 @@ func allowRows() []allowRow {
 				return err
 			}},
 			allowRow{method: "RemoveUnusedImage", name: form, call: func(ctx context.Context, h engine.Host) error { return h.RemoveUnusedImage(ctx, ref) }},
-			allowRow{method: "TagImage", name: form, call: func(ctx context.Context, h engine.Host) error {
-				return h.TagImage(ctx, ref, "127.0.0.1:5000/shop/web", "v1")
-			}},
 		)
 	}
 	rows = append(rows,

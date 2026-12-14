@@ -64,8 +64,6 @@ var Routes = []Route{
 	{"GET", "v1.48", []string{"images", "{id}", "json"}, []string{"manifests"}, false, ScopeImage},
 	// RemoveImageRef and RemoveUnusedImage.
 	{"DELETE", "v1.44", []string{"images", "{id}"}, nil, false, ScopeImage},
-	// TagImage.
-	{"POST", "v1.44", []string{"images", "{id}", "tag"}, []string{"repo", "tag"}, false, ScopeImage},
 	// ResolveImage.
 	{"GET", "v1.44", []string{"distribution", "{id}", "json"}, nil, false, ScopeImage},
 

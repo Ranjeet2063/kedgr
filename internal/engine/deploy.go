@@ -487,8 +487,8 @@ func (e *daemon) InspectImage(ctx context.Context, ref string) (Image, error) {
 	return image, err
 }
 
-// TagImage tags the local image source as repo:tag.
-func (e *daemon) TagImage(ctx context.Context, source, repo, tag string) error {
+// TagImage tags the local image source as repo:tag on the agent's own Docker daemon.
+func (e localDaemon) TagImage(ctx context.Context, source, repo, tag string) error {
 	p, err := refPath(source)
 	if err != nil {
 		return err

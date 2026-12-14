@@ -76,9 +76,16 @@ type daemon struct {
 	compose *Compose
 }
 
+// localDaemon is the Host of the agent's own Docker daemon. It embeds *daemon and adds local-only methods (such as
+// TagImage) that never cross kedgr node, keeping remote hosts and nodeproto.Routes unchanged.
+type localDaemon struct {
+	*daemon
+}
+
 var (
 	_ Cluster = (*manager)(nil)
 	_ Host    = (*daemon)(nil)
+	_ Host    = localDaemon{}
 )
 
 // agentServerName names the agent's server in an Engine built without New, as the tests of this package build one.
@@ -160,7 +167,7 @@ func dialTransport(dial dialFunc) *http.Transport {
 // engineOf is the Engine whose manager and the daemon of its one server, named server or else "agent", both use c.
 func engineOf(c *client, server string) *Engine {
 	server = cmp.Or(server, agentServerName)
-	return Assemble(&manager{client: c}, &Hosts{agent: server, byName: map[string]Host{server: &daemon{client: c}}})
+	return Assemble(&manager{client: c}, &Hosts{agent: server, byName: map[string]Host{server: localDaemon{daemon: &daemon{client: c}}}})
 }
 func (e *client) get(ctx context.Context, path string, out any) error {
 	req, err := http.NewRequestWithContext(ctx, "GET", "http://docker"+func() string {

@@ -22,7 +22,10 @@ var errComposeUnavailable = errors.New("compose unavailable")
 // UseCompose makes the agent's own Host run Compose commands with c. The agent calls it once, before any request, with
 // the same Compose its deploy controller runs, so the two never differ.
 func (h *Hosts) UseCompose(c Compose) {
-	if d, ok := h.byName[h.agent].(*daemon); ok {
+	switch d := h.byName[h.agent].(type) {
+	case *daemon:
+		d.compose = &c
+	case localDaemon:
 		d.compose = &c
 	}
 }

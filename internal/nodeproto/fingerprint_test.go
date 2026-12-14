@@ -24,7 +24,7 @@ import (
 // that changes them updates the entry.
 var fingerprints = map[int]string{
 	1: "b53c108ad5405e6ed59cf1f2b4a0bd1ca2d593bb27a744bd8edfb64e6a59badb", // shipped with kedgr node in #473
-	2: "d2e7eed9a72ead46573812f70dc931c14db211bb3d7025cade72f6f66b1dd430",
+	2: "3748aa23ee5cce59c63c47fb292f529b46a0054ea60249219f7897e76861ad8b",
 }
 
 // fingerprintRoutes holds the Routes of each earlier protocol. The agent accepts a node one protocol behind, so Routes stays

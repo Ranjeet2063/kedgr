@@ -91,19 +91,14 @@ func TestRemoteHostOneProtocolBehind(t *testing.T) {
 	runHostContract(t, func(t *testing.T) engine.Host { return contractNode(t, sock, protocol1Routes(t), "contract") })
 }
 
-// protocol1Routes is Routes without the routes protocol 2 added (LocalNetwork and TagImage): the routes of protocol 1,
-// which fingerprintRoutes[1] in nodeproto pins.
+// protocol1Routes is Routes without LocalNetwork's route, which protocol 2 added: the routes of protocol 1, which
+// fingerprintRoutes[1] in nodeproto pins.
 func protocol1Routes(t *testing.T) []nodeproto.Route {
 	t.Helper()
-	added := []nodeproto.Route{
-		{Method: "GET", Version: "v1.44", Path: []string{"networks", "{id}"}, Scope: nodeproto.ScopeNetwork},
-		{Method: "POST", Version: "v1.44", Path: []string{"images", "{id}", "tag"}, Query: []string{"repo", "tag"}, Scope: nodeproto.ScopeImage},
-	}
-	routes := slices.DeleteFunc(slices.Clone(nodeproto.Routes), func(r nodeproto.Route) bool {
-		return slices.ContainsFunc(added, func(a nodeproto.Route) bool { return reflect.DeepEqual(r, a) })
-	})
-	if len(routes) != len(nodeproto.Routes)-len(added) {
-		t.Fatalf("Routes holds protocol 2 routes %d times, want %d", len(nodeproto.Routes)-len(routes), len(added))
+	localNetwork := nodeproto.Route{Method: "GET", Version: "v1.44", Path: []string{"networks", "{id}"}, Scope: nodeproto.ScopeNetwork}
+	routes := slices.DeleteFunc(slices.Clone(nodeproto.Routes), func(r nodeproto.Route) bool { return reflect.DeepEqual(r, localNetwork) })
+	if len(routes) != len(nodeproto.Routes)-1 {
+		t.Fatalf("Routes holds LocalNetwork's route %d times, want once", len(nodeproto.Routes)-len(routes))
 	}
 	return routes
 }
@@ -405,7 +400,7 @@ func volumeSteps() []contractStep {
 
 func imageSteps() []contractStep {
 	return []contractStep{
-		{[]string{"ImportImage", "InspectImage", "InspectImageContent", "InventoryImages", "TagImage"}, func(t *testing.T, c *contract) {
+		{[]string{"ImportImage", "InspectImage", "InspectImageContent", "InventoryImages"}, func(t *testing.T, c *contract) {
 			repo, tag, _ := strings.Cut(c.image, ":")
 			changes := []string{"LABEL kedgr.project=" + c.project, "LABEL kedgr.environment=" + contractEnvironment, `CMD ["/x"]`}
 			if err := c.h.ImportImage(c.ctx, repo, tag, changes, contractArchive(t)); err != nil {
@@ -432,21 +427,6 @@ func imageSteps() []contractStep {
 				return i.ID == img.ID && slices.Contains(i.RepoTags, c.image)
 			}) {
 				t.Errorf("InventoryImages: %v, without %s as %s", err, img.ID, c.image)
-			}
-			if c.behind {
-				refusedAsBehind(t, "TagImage", c.h.TagImage(c.ctx, c.image, repo, "retagged"))
-			} else {
-				retagged := repo + ":retagged"
-				if err := c.h.TagImage(c.ctx, c.image, repo, "retagged"); err != nil {
-					t.Errorf("TagImage = %v", err)
-				} else {
-					if tagged, err := c.h.InspectImage(c.ctx, retagged); err != nil || tagged.ID != img.ID {
-						t.Errorf("InspectImage(%s) = %+v, %v, want %s", retagged, tagged, err, img.ID)
-					}
-					if err := c.h.RemoveUnusedImage(c.ctx, retagged); err != nil {
-						t.Errorf("RemoveUnusedImage(%s) = %v", retagged, err)
-					}
-				}
 			}
 		}},
 		{[]string{"ResolveImage", "PullImage", "RemoveImageRef"}, func(t *testing.T, c *contract) {

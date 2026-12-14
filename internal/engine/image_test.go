@@ -124,6 +124,26 @@ func TestTagImageRefusesEmptyOrInvalidArguments(t *testing.T) {
 	}
 }
 
+func TestTagImageIsLocalHostOnly(t *testing.T) {
+	type tagger interface {
+		TagImage(context.Context, string, string, string) error
+	}
+	e := fakeEngine(func(r *http.Request) (*http.Response, error) {
+		return response(201, ""), nil
+	})
+	local, err := e.Hosts().Host(t.Context(), e.Hosts().AgentServer())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := local.(tagger); !ok {
+		t.Fatal("agent local host does not implement TagImage")
+	}
+	remote := newRemoteHost(Remote{NodeID: "n2", Token: []byte("token")}, nil)
+	if _, ok := Host(remote).(tagger); ok {
+		t.Fatal("remote host implements TagImage; tagging must stay local to the agent")
+	}
+}
+
 func TestInspectContainerDetailReadsWhatTheHelperIsCheckedAgainst(t *testing.T) {
 	e := fakeEngine(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Path != "/v1.44/containers/kedgr-helper-lab/json" {
