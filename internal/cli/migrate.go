@@ -444,10 +444,15 @@ func migrateSummary(r migrateReport, selector string, s cliStyle) string {
 // migrateSessionOptions are the selected server's setup options: the environment's network, protected flag and key copy,
 // set before the probe so that check judges the source's network (R6-4), and the command's install flags.
 func migrateSessionOptions(cmd migrateCommand, id scope.ID, src migrateSourceEntry, c api.HandoffStatus, keyFile string) setup.Options {
-	return setup.Options{Env: id.Environment, Project: id.Project, CLIConfig: cmd.f.config, Network: c.Network, Protected: c.Protected,
+	opts := setup.Options{Env: id.Environment, Project: id.Project, CLIConfig: cmd.f.config, Network: c.Network, Protected: c.Protected,
 		KeyFile: keyFile, ListenIP: cmd.listenIP, ListenPort: cmd.listenPort, DefaultListenIP: cmd.defaultListenIP, SwarmIP: cmd.swarmIP, Server: cmd.agentServer, Binary: cmd.f.binary,
 		NoInstallDocker: cmd.f.noInstall, Build: setupBuild(), ReleaseURL: os.Getenv("KEDGR_RELEASE_URL"), Doctor: setupDoctor,
 		Tokens: src.store}
+	if cmd.f.abort {
+		// Discard reads the installed agent, which may have used an explicit --listen during the move.
+		opts.DefaultListenIP, opts.SwarmIP = nil, nil
+	}
+	return opts
 }
 
 // migrateSourceEntry is the configured agent as the CLI entry names it, with the token and where it came from.

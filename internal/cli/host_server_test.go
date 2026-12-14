@@ -75,16 +75,22 @@ func TestSetupHostServer(t *testing.T) {
 	for _, tc := range []struct {
 		name, host, server string
 		listen             bool
+		cluster            bool
 	}{
-		{"matched name", "op@c", "pi", true},
-		{"matched default address", "op@c", "pi", false},
-		{"unmatched", "other@c", "", true},
-		{"no normalization", "op@C", "", true},
+		{"multi-server agent", "op@c", "pi", false, true},
+		{"matched name", "op@c", "pi", true, false},
+		{"matched default address", "op@c", "pi", false, false},
+		{"unmatched", "other@c", "", true, false},
+		{"no normalization", "op@C", "", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := freshServer(t, tc.host)
 			withSetupRunner(t, srv)
-			args := []string{"-e", "dev", "--host", tc.host, "--config", filepath.Join(t.TempDir(), "config.json"), "--manifest-dir", manifestWithServers(t, "pi op@c 172.31.250.10"), "--json"}
+			servers := []string{"pi op@c 172.31.250.10"}
+			if tc.cluster {
+				servers = append(servers, "worker op@worker 172.31.250.11")
+			}
+			args := []string{"-e", "dev", "--host", tc.host, "--config", filepath.Join(t.TempDir(), "config.json"), "--manifest-dir", manifestWithServers(t, servers...), "--json"}
 			if tc.listen {
 				args = append(args, "--listen", "172.31.250.10:7710")
 			}
