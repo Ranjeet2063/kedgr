@@ -78,6 +78,16 @@ func (h *nodeFakeHost) Run(ctx context.Context, script string, stdin io.Reader) 
 	}
 	h.mu.Lock()
 	switch {
+	case script == "systemctl is-active --quiet kedgr-node":
+		code := 3
+		if h.nodeActive {
+			code = 0
+		}
+		h.mu.Unlock()
+		return setup.Result{Code: code}, nil
+	case strings.Contains(script, " agent reach ") && strings.Contains(script, ":7711"):
+		h.mu.Unlock()
+		return setup.Result{Code: 2}, nil
 	case strings.Contains(script, " agent node-protocol"):
 		p := h.agentProtocol
 		if p == 0 {
