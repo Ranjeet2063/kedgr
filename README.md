@@ -211,7 +211,7 @@ The latest release is [v3.0.0](https://github.com/fredimachado/kedgr/releases/ta
 
 Kedgr was called Berthy up to v1.0.1. The dated runs below and the verification records under docs/ use the name as it was then.
 
-Kedgr's tests run against a real Docker Swarm, a real registry and fixtures. On 2026-11-17 the owner ran Berthy on an Ubuntu server with Cloudflare and GHCR. On 2026-12-04 the owner ran v1.0.0-rc.1 on two Ubuntu VMs on a LAN, restored encrypted PostgreSQL backups from Cloudflare R2, and rebuilt the second server from an R2 state snapshot. The rebuilt agent reused the existing Cloudflare tunnel and delivered Telegram and webhook alerts. See the [real-service verification record](docs/user-guide.md#not-verified-against-real-services) for the full run and remaining gaps. Try a non-production environment first.
+Kedgr's tests run against a real Docker Swarm, a real registry and fixtures. See the [real-service verification record](docs/real-service-verification.md) for manual runs and the [user guide](docs/user-guide.md#not-verified-against-real-services) for remaining gaps. Try a non-production environment first.
 
 ## License
 
