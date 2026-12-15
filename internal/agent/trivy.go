@@ -30,16 +30,20 @@ const (
 )
 
 type trivyCollector struct {
-	host  *Host
-	local *trivyscan.Worker
-	cfg   trivy.Config
+	host *Host
+	cfg  trivy.Config
 
-	mu           sync.RWMutex
-	current      trivy.Checkpoint
-	hasCurrent   bool
-	storageFail  bool
-	requireAfter time.Time
-	wake         chan struct{}
+	localInitMu      sync.Mutex
+	mu               sync.RWMutex
+	local            *trivyscan.Worker
+	localUnavailable bool
+	workerCtx        context.Context
+	workerDone       chan struct{}
+	current          trivy.Checkpoint
+	hasCurrent       bool
+	storageFail      bool
+	requireAfter     time.Time
+	wake             chan struct{}
 
 	collectEvery time.Duration
 	remoteBudget time.Duration
@@ -132,52 +136,131 @@ func (h *Host) initTrivy(ctx context.Context) {
 		col.requireAfter = now
 	}
 
-	if h.cluster != nil && h.cluster.shared.Engine != nil {
-		hs := h.cluster.shared.Engine.Hosts()
-		localDocker, hostErr := agentHost(h.cluster.shared.Engine)
-		if hs != nil && hostErr == nil {
-			agentServer := hs.AgentServer()
-			idCtx, cancelID := context.WithTimeout(ctx, trivyStoreTimeout)
-			agentNodeID, idErr := hs.NodeIDOf(idCtx, agentServer)
-			cancelID()
-			if idErr == nil && agentNodeID != "" && manifest.ValidServerName(agentServer) {
-				loc := h.trivyLocation
-				if loc == nil {
-					loc = time.Local
-				}
-				scanner := h.trivyScanner
-				if scanner == nil {
-					scanner = trivy.Runner{Socket: h.dockerSocket, Dir: h.trivyDir}
-				}
-				worker := &trivyscan.Worker{
-					Config:   *h.trivyCfg,
-					Server:   agentServer,
-					NodeID:   agentNodeID,
-					Location: loc,
-					Inventory: trivyscan.Inventory{
-						Docker: localDocker,
-						Ownership: func(ctx context.Context) (trivy.Ownership, error) {
-							read := h.trivyOwnership(ctx)
-							entry, ok := read.Servers[agentNodeID]
-							if !ok || entry.Err != nil {
-								return trivy.Ownership{}, errServerOwnershipUnavailable
-							}
-							return entry.Ownership, nil
-						},
-					},
-					Scanner:    scanner,
-					Dir:        h.trivyDir,
-					OnComplete: col.notifyLocalComplete,
-				}
-				if err := worker.Load(now); err != nil {
-					col.logWarn(ctx, "trivy worker initialization failed")
-				} else {
-					col.local = worker
-				}
-			}
-		}
-	}
+	col.ensureLocalWorker(ctx)
 	h.trivyCol = col
+}
+
+func (c *trivyCollector) localWorker() *trivyscan.Worker {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.local
+}
+
+func (c *trivyCollector) agentServerName() string {
+	if c.host == nil || c.host.cluster == nil || c.host.cluster.shared.Engine == nil {
+		return ""
+	}
+	hs := c.host.cluster.shared.Engine.Hosts()
+	if hs == nil {
+		return ""
+	}
+	return hs.AgentServer()
+}
+
+func (c *trivyCollector) ensureLocalWorker(ctx context.Context) *trivyscan.Worker {
+	if w := c.localWorker(); w != nil {
+		return w
+	}
+	c.localInitMu.Lock()
+	defer c.localInitMu.Unlock()
+	if w := c.localWorker(); w != nil {
+		return w
+	}
+	if ctx.Err() != nil || c.host == nil || c.host.cluster == nil || c.host.cluster.shared.Engine == nil {
+		return nil
+	}
+	hs := c.host.cluster.shared.Engine.Hosts()
+	localDocker, hostErr := agentHost(c.host.cluster.shared.Engine)
+	if hs == nil || hostErr != nil {
+		return nil
+	}
+	agentServer := hs.AgentServer()
+	if !manifest.ValidServerName(agentServer) {
+		return nil
+	}
+	idCtx, cancelID := context.WithTimeout(ctx, trivyStoreTimeout)
+	agentNodeID, idErr := hs.NodeIDOf(idCtx, agentServer)
+	cancelID()
+	if idErr != nil || agentNodeID == "" {
+		return nil
+	}
+	loc := c.host.trivyLocation
+	if loc == nil {
+		loc = time.Local
+	}
+	scanner := c.host.trivyScanner
+	if scanner == nil {
+		scanner = trivy.Runner{Socket: c.host.dockerSocket, Dir: c.host.trivyDir}
+	}
+	worker := &trivyscan.Worker{
+		Config:   c.cfg,
+		Server:   agentServer,
+		NodeID:   agentNodeID,
+		Location: loc,
+		Inventory: trivyscan.Inventory{
+			Docker: localDocker,
+			Ownership: func(ctx context.Context) (trivy.Ownership, error) {
+				read := c.host.trivyOwnership(ctx)
+				entry, ok := read.Servers[agentNodeID]
+				if !ok || entry.Err != nil {
+					return trivy.Ownership{}, errServerOwnershipUnavailable
+				}
+				return entry.Ownership, nil
+			},
+		},
+		Scanner:    scanner,
+		Dir:        c.host.trivyDir,
+		OnComplete: c.notifyLocalComplete,
+	}
+	if err := worker.Load(trivy.Now().UTC()); err != nil {
+		c.logWarn(ctx, "trivy worker initialization failed")
+		return nil
+	}
+	var (
+		runCtx context.Context
+		done   chan struct{}
+	)
+	c.mu.Lock()
+	c.local = worker
+	c.localUnavailable = false
+	if c.workerCtx != nil && c.workerCtx.Err() == nil && c.workerDone == nil {
+		runCtx = c.workerCtx
+		done = make(chan struct{})
+		c.workerDone = done
+		c.host.trivyWorkerDone = done
+	}
+	c.mu.Unlock()
+	if done != nil {
+		go func() {
+			defer close(done)
+			worker.Run(runCtx)
+		}()
+	}
+	return worker
+}
+
+func (c *trivyCollector) startLocal(ctx context.Context) {
+	c.localInitMu.Lock()
+	defer c.localInitMu.Unlock()
+	var (
+		worker *trivyscan.Worker
+		done   chan struct{}
+	)
+	c.mu.Lock()
+	c.workerCtx = ctx
+	if c.local != nil && c.workerDone == nil && ctx.Err() == nil {
+		worker = c.local
+		done = make(chan struct{})
+		c.workerDone = done
+		c.host.trivyWorkerDone = done
+	}
+	c.mu.Unlock()
+	if done != nil {
+		go func() {
+			defer close(done)
+			worker.Run(ctx)
+		}()
+	}
 }
 
 func (h *Host) startTrivy(ctx context.Context) {
@@ -197,13 +280,7 @@ func (h *Host) startTrivy(ctx context.Context) {
 	}
 	trivyCtx, cancel := context.WithCancel(logctx.With(ctx, h.log))
 	h.trivyCancel = cancel
-	if h.trivyCol.local != nil {
-		h.trivyWorkerDone = make(chan struct{})
-		go func() {
-			defer close(h.trivyWorkerDone)
-			h.trivyCol.local.Run(trivyCtx)
-		}()
-	}
+	h.trivyCol.startLocal(trivyCtx)
 	h.trivyCollectorDone = make(chan struct{})
 	go func() {
 		defer close(h.trivyCollectorDone)
@@ -219,7 +296,21 @@ func (h *Host) stopTrivy() {
 		h.trivyCancel()
 	}
 	awaitWorker(h.trivyCollectorDone)
-	awaitWorker(h.trivyWorkerDone)
+	workerDone := h.trivyWorkerDone
+	if h.trivyCol != nil {
+		h.trivyCol.mu.RLock()
+		if h.trivyCol.workerDone != nil {
+			workerDone = h.trivyCol.workerDone
+		}
+		h.trivyCol.mu.RUnlock()
+	}
+	awaitWorker(workerDone)
+	if h.trivyCol != nil {
+		h.trivyCol.mu.Lock()
+		h.trivyCol.workerCtx = nil
+		h.trivyCol.workerDone = nil
+		h.trivyCol.mu.Unlock()
+	}
 	h.trivyCancel, h.trivyCollectorDone, h.trivyWorkerDone = nil, nil, nil
 }
 
@@ -284,33 +375,51 @@ func (c *trivyCollector) effectiveSnapshotLocked() trivy.Checkpoint {
 			Coverage:      []trivy.Coverage{},
 		}
 	}
-	if c.storageFail {
-		localNodeID, localServer := c.localIdentity()
-		if localNodeID != "" && localServer != "" {
-			updated := false
-			for i := range cp.Coverage {
-				if cp.Coverage[i].NodeID == localNodeID {
-					cp.Coverage[i].Status = trivy.Failed
-					cp.Coverage[i].Reason = trivyscan.ReasonUnavailableStorage
-					updated = true
-					break
-				}
+	localNodeID, localServer := c.localIdentityLocked()
+	if localServer == "" {
+		localServer = c.agentServerName()
+	}
+	if c.local == nil && c.localUnavailable && manifest.ValidServerName(localServer) {
+		hasLocal := false
+		for _, cov := range cp.Coverage {
+			if cov.Server == localServer {
+				hasLocal = true
+				break
 			}
-			if !updated {
-				cp.Coverage = append(cp.Coverage, trivy.Coverage{
-					Server:       localServer,
-					NodeID:       localNodeID,
-					Status:       trivy.Failed,
-					Reason:       trivyscan.ReasonUnavailableStorage,
-					RequireAfter: c.requireAfter,
-				})
+		}
+		if !hasLocal {
+			cp.Coverage = append(cp.Coverage, trivy.Coverage{
+				Server:       localServer,
+				Status:       trivy.Failed,
+				Reason:       trivyscan.ReasonInventory,
+				RequireAfter: c.requireAfter,
+			})
+		}
+	}
+	if c.storageFail && manifest.ValidServerName(localServer) {
+		updated := false
+		for i := range cp.Coverage {
+			if (localNodeID != "" && cp.Coverage[i].NodeID == localNodeID) || (localNodeID == "" && cp.Coverage[i].Server == localServer) {
+				cp.Coverage[i].Status = trivy.Failed
+				cp.Coverage[i].Reason = trivyscan.ReasonUnavailableStorage
+				updated = true
+				break
 			}
+		}
+		if !updated {
+			cp.Coverage = append(cp.Coverage, trivy.Coverage{
+				Server:       localServer,
+				NodeID:       localNodeID,
+				Status:       trivy.Failed,
+				Reason:       trivyscan.ReasonUnavailableStorage,
+				RequireAfter: c.requireAfter,
+			})
 		}
 	}
 	return cp
 }
 
-func (c *trivyCollector) localIdentity() (string, string) {
+func (c *trivyCollector) localIdentityLocked() (string, string) {
 	if c.local != nil {
 		return c.local.NodeID, c.local.Server
 	}
@@ -342,6 +451,11 @@ func (c *trivyCollector) collect(ctx context.Context) {
 	colCtx, cancelCol := context.WithTimeout(ctx, totalBudget)
 	defer cancelCol()
 
+	localWorker := c.ensureLocalWorker(colCtx)
+	if ctx.Err() != nil {
+		return
+	}
+
 	read := c.host.trivyOwnership(colCtx)
 	if ctx.Err() != nil {
 		return
@@ -367,9 +481,34 @@ func (c *trivyCollector) collect(ctx context.Context) {
 
 	eng := c.host.cluster.shared.Engine
 	hs := eng.Hosts()
-	localNodeID, localServer := c.localIdentity()
+	var localNodeID, localServer string
+	if localWorker != nil {
+		localNodeID, localServer = localWorker.NodeID, localWorker.Server
+	}
 	if localServer == "" && hs != nil {
 		localServer = hs.AgentServer()
+	}
+	registeredSet := map[string]bool{}
+	if hs != nil {
+		for _, id := range hs.RegisteredNodeIDs() {
+			registeredSet[id] = true
+		}
+	}
+	if localNodeID == "" && localServer != "" {
+		for id, entry := range read.Servers {
+			if entry.Ownership.Server == localServer {
+				localNodeID = id
+				break
+			}
+		}
+	}
+	if localNodeID == "" && localServer != "" {
+		for id, name := range prevServerNames {
+			if name == localServer && !registeredSet[id] {
+				localNodeID = id
+				break
+			}
+		}
 	}
 
 	expectedSet := map[string]bool{}
@@ -379,10 +518,8 @@ func (c *trivyCollector) collect(ctx context.Context) {
 	for id := range read.Servers {
 		expectedSet[id] = true
 	}
-	if hs != nil {
-		for _, id := range hs.RegisteredNodeIDs() {
-			expectedSet[id] = true
-		}
+	for id := range registeredSet {
+		expectedSet[id] = true
 	}
 	expectedIDs := make([]string, 0, len(expectedSet))
 	for id := range expectedSet {
@@ -420,8 +557,8 @@ func (c *trivyCollector) collect(ctx context.Context) {
 		if srvName == "" {
 			continue
 		}
-		if nodeID == localNodeID {
-			obsByNode[nodeID] = c.collectLocal(colCtx, srvName, nodeID, entry, hasEntry)
+		if (localNodeID != "" && nodeID == localNodeID) || (localServer != "" && srvName == localServer) {
+			obsByNode[nodeID] = c.collectLocal(colCtx, localWorker, srvName, nodeID, entry, hasEntry)
 			continue
 		}
 		if !hasEntry || entry.Err != nil {
@@ -571,13 +708,21 @@ func (c *trivyCollector) collect(ctx context.Context) {
 	c.current = cloneCheckpoint(next)
 	c.hasCurrent = true
 	c.storageFail = false
+	c.localUnavailable = localWorker == nil
 	newSnap := c.effectiveSnapshotLocked()
 	c.mu.Unlock()
 
 	c.kickChanged(oldSnap, newSnap)
 }
 
-func (c *trivyCollector) collectLocal(ctx context.Context, server, nodeID string, entry serverOwnership, hasEntry bool) trivy.Observation {
+func (c *trivyCollector) collectLocal(ctx context.Context, local *trivyscan.Worker, server, nodeID string, entry serverOwnership, hasEntry bool) trivy.Observation {
+	if local == nil {
+		return trivy.Observation{
+			Server: server,
+			NodeID: nodeID,
+			Reason: trivyscan.ReasonInventory,
+		}
+	}
 	if !hasEntry || entry.Err != nil {
 		return trivy.Observation{
 			Server: server,
@@ -585,19 +730,12 @@ func (c *trivyCollector) collectLocal(ctx context.Context, server, nodeID string
 			Reason: trivyscan.ReasonOwnershipUnavailable,
 		}
 	}
-	if c.local == nil {
-		return trivy.Observation{
-			Server: server,
-			NodeID: nodeID,
-			Reason: trivyscan.ReasonInventory,
-		}
-	}
-	report := c.local.Snapshot()
+	report := local.Snapshot()
 	// Always perform a fresh Inventory.Current read against the local Docker
 	// engine at collection time rather than reusing the worker's last inventory.
 	ownership := entry.Ownership
 	current, err := (trivyscan.Inventory{
-		Docker: c.local.Inventory.Docker,
+		Docker: local.Inventory.Docker,
 		Ownership: func(ctx context.Context) (trivy.Ownership, error) {
 			if err := ctx.Err(); err != nil {
 				return trivy.Ownership{}, err

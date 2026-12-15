@@ -2006,3 +2006,306 @@ func TestCollectorMalformedCheckpointGivesStorageWarningAndNeverClean(t *testing
 		}
 	})
 }
+
+type trivyHoldScanner struct {
+	mu      sync.Mutex
+	calls   int
+	holdAt  int
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *trivyHoldScanner) Update(ctx context.Context) error {
+	return ctx.Err()
+}
+
+func (s *trivyHoldScanner) Scan(ctx context.Context, _ string) ([]trivy.Finding, error) {
+	s.mu.Lock()
+	s.calls++
+	hold := s.holdAt > 0 && s.calls == s.holdAt
+	entered := s.entered
+	release := s.release
+	s.mu.Unlock()
+
+	if hold {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return []trivy.Finding{}, nil
+}
+
+func (s *trivyHoldScanner) scanCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls
+}
+
+func TestCollectorLazyLocalWorkerStartsWhenDockerAnswersLater(t *testing.T) {
+	t.Run("recovers from startup failure and scans next slot", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			env := scope.ID{Project: "shop", Environment: "prod"}
+			sh, f := hostedFile(t, env)
+			hour := trivy.Hour((trivy.Now().UTC().Hour() + 1) % 24)
+			f.Server = "box"
+			f.Cluster.Trivy = &trivy.Config{Hour: hour}
+
+			const localID = "node1aaaaaaaaaaaaaaaaaaaa"
+			local := newTrivySyncHost(localID)
+			local.nodeErr = errors.New("docker starting")
+			local.setRunning("ctr-local", trivyImgA, swarmLabels(env, "api", "web", "svc-web", "shop-prod-api-web", "task-1"))
+
+			cl := &trivyTestCluster{
+				nodes:    []engine.Node{{ID: localID, Hostname: "box", Role: "manager", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "box"}}},
+				services: map[string]engine.ServiceSnapshot{"shop-prod-api-web": serviceSnap("svc-web", "shop-prod-api-web")},
+			}
+			hs, err := engine.HostsOf("box", map[string]engine.Host{"box": local})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sh.Engine = engine.Assemble(cl, hs)
+
+			scanner := &trivyHoldScanner{}
+			collected := make(chan struct{}, 16)
+			h, err := Open(sh, f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer h.Close()
+
+			manifestJSON := `{"project":"shop","network":"overlay","apps":{"api":{"kind":"image","image":"example/api:v1"}}}`
+			recordStoredReleases(t, h.runtimes[env].deployment.Store, "r1", manifestJSON, []state.Binding{
+				{App: "api", Role: "web", Unit: 1, Name: "shop-prod-api-web", ServiceID: "svc-web"},
+			})
+
+			h.trivyScanner = scanner
+			h.trivyLocation = time.UTC
+			h.trivyOnCollect = func() {
+				select {
+				case collected <- struct{}{}:
+				default:
+				}
+			}
+
+			if err := h.Start(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			waitEvent(t, collected, "initial collection while Docker unavailable")
+
+			// While Docker cannot answer NodeIDOf, local coverage must fail with "inventory"
+			// (never routed through TrivyReport as "unregistered").
+			snap0 := h.trivyCol.snapshot()
+			var localCov0 trivy.Coverage
+			foundLocal0 := false
+			for _, cov := range snap0.Coverage {
+				if cov.Server == "box" {
+					localCov0 = cov
+					foundLocal0 = true
+					break
+				}
+			}
+			if !foundLocal0 || localCov0.Status != trivy.Failed || localCov0.Reason != trivyscan.ReasonInventory {
+				t.Fatalf("local coverage while Docker unavailable = %+v (found=%t), want Failed with reason %q", localCov0, foundLocal0, trivyscan.ReasonInventory)
+			}
+			if got := trivyHealth(localCov0, trivy.Now()); !strings.Contains(got.Detail, trivyscan.ReasonInventory) || strings.Contains(got.Detail, "unregistered") {
+				t.Fatalf("trivyHealth while Docker unavailable = %+v, want inventory warning", got)
+			}
+
+			// Docker now answers NodeIDOf; on the next scheduled collection tick the
+			// collector must lazily build and start the single local worker without
+			// restarting the agent.
+			local.mu.Lock()
+			local.nodeErr = nil
+			local.mu.Unlock()
+
+			if err := trivy.WaitUntil(context.Background(), trivy.Now().Add(trivyCollectInterval)); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			waitEvent(t, collected, "collection after Docker answers")
+
+			// Advance to the next scheduled daily slot; the late worker must run the scan
+			// and wake collection without restarting the agent.
+			slot1, err := trivy.Next(hour, time.UTC, trivy.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := trivy.WaitUntil(context.Background(), slot1); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+
+			if got := scanner.scanCount(); got != 1 {
+				t.Fatalf("late local worker scan count after slot1 = %d, want 1", got)
+			}
+			snap1 := h.trivyCol.snapshot()
+			if cov, ok := findCoverage(snap1, localID); !ok || cov.Status != trivy.Succeeded {
+				t.Fatalf("local coverage after late worker scan = %+v (ok=%t), want Succeeded", cov, ok)
+			}
+			wWeb := trivy.Workload{Project: "shop", Environment: "prod", App: "api", Role: "web", Kind: "image"}
+			if a, ok := findAssessment(snap1, wWeb); !ok || !a.Complete || a.Severity() != "ok" {
+				t.Fatalf("assessment after late worker scan = %+v (ok=%t), want complete ok", a, ok)
+			}
+		})
+	})
+
+	t.Run("shutdown joins late worker before closing stores", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			env := scope.ID{Project: "shop", Environment: "prod"}
+			sh, f := hostedFile(t, env)
+			hour := trivy.Hour((trivy.Now().UTC().Hour() + 1) % 24)
+			f.Server = "box"
+			f.Cluster.Trivy = &trivy.Config{Hour: hour}
+
+			const localID = "node1aaaaaaaaaaaaaaaaaaaa"
+			local := newTrivySyncHost(localID)
+			local.nodeErr = errors.New("docker starting")
+			local.setRunning("ctr-local", trivyImgA, swarmLabels(env, "api", "web", "svc-web", "shop-prod-api-web", "task-1"))
+
+			cl := &trivyTestCluster{
+				nodes:    []engine.Node{{ID: localID, Hostname: "box", Role: "manager", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "box"}}},
+				services: map[string]engine.ServiceSnapshot{"shop-prod-api-web": serviceSnap("svc-web", "shop-prod-api-web")},
+			}
+			hs, err := engine.HostsOf("box", map[string]engine.Host{"box": local})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sh.Engine = engine.Assemble(cl, hs)
+
+			scanEntered := make(chan struct{}, 2)
+			scanRelease := make(chan struct{})
+			releaseScan := sync.OnceFunc(func() { close(scanRelease) })
+			defer releaseScan()
+
+			scanner := &trivyHoldScanner{
+				holdAt:  1,
+				entered: scanEntered,
+				release: scanRelease,
+			}
+
+			collected := make(chan struct{}, 16)
+			h, err := Open(sh, f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				releaseScan()
+				h.Close()
+			}()
+
+			manifestJSON := `{"project":"shop","network":"overlay","apps":{"api":{"kind":"image","image":"example/api:v1"}}}`
+			recordStoredReleases(t, h.runtimes[env].deployment.Store, "r1", manifestJSON, []state.Binding{
+				{App: "api", Role: "web", Unit: 1, Name: "shop-prod-api-web", ServiceID: "svc-web"},
+			})
+
+			h.trivyScanner = scanner
+			h.trivyLocation = time.UTC
+			h.trivyOnCollect = func() {
+				select {
+				case collected <- struct{}{}:
+				default:
+				}
+			}
+
+			if err := h.Start(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			waitEvent(t, collected, "initial collection while Docker unavailable")
+
+			// Docker answers before the next collection tick, lazily starting the local worker.
+			local.mu.Lock()
+			local.nodeErr = nil
+			local.mu.Unlock()
+			if err := trivy.WaitUntil(context.Background(), trivy.Now().Add(trivyCollectInterval)); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			waitEvent(t, collected, "collection that lazily starts local worker")
+
+			// Advance to slot1 where the late worker holds inside Scan until released.
+			slot1, err := trivy.Next(hour, time.UTC, trivy.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := trivy.WaitUntil(context.Background(), slot1); err != nil {
+				t.Fatal(err)
+			}
+			waitEvent(t, scanEntered, "late local worker entering scan")
+
+			closeDone := make(chan struct{})
+			go func() {
+				defer close(closeDone)
+				h.Close()
+			}()
+			synctest.Wait()
+
+			select {
+			case <-closeDone:
+				t.Fatal("Host.Close returned before late local worker exited")
+			default:
+			}
+			if _, err := h.cluster.store.Checks(context.Background()); errors.Is(err, state.ErrClosed) {
+				t.Fatal("cluster store closed before late local worker joined")
+			}
+			if _, err := h.runtimes[env].deployment.Store.Checks(context.Background()); errors.Is(err, state.ErrClosed) {
+				t.Fatal("environment store closed before late local worker joined")
+			}
+
+			releaseScan()
+			waitEvent(t, closeDone, "Host.Close after releasing late local worker")
+			if _, err := h.cluster.store.Checks(context.Background()); !errors.Is(err, state.ErrClosed) {
+				t.Fatalf("cluster store after Host.Close = %v, want state.ErrClosed", err)
+			}
+			if _, err := h.runtimes[env].deployment.Store.Checks(context.Background()); !errors.Is(err, state.ErrClosed) {
+				t.Fatalf("env store after Host.Close = %v, want state.ErrClosed", err)
+			}
+			if got := scanner.scanCount(); got != 1 {
+				t.Fatalf("total scan count = %d, want 1 (only one worker)", got)
+			}
+		})
+	})
+
+	t.Run("missing local worker never routes agent node through TrivyReport", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			env := scope.ID{Project: "shop", Environment: "prod"}
+			sh, f := hostedFile(t, env)
+			f.Server = "box"
+			// Invalid hour causes worker.Load to fail while NodeIDOf succeeds in trivyOwnership.
+			f.Cluster.Trivy = &trivy.Config{Hour: trivy.Hour(99)}
+
+			const localID = "node1aaaaaaaaaaaaaaaaaaaa"
+			local := newTrivySyncHost(localID)
+			cl := &trivyTestCluster{
+				nodes: []engine.Node{{ID: localID, Hostname: "box", Role: "manager", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "box"}}},
+			}
+			hs, err := engine.HostsOf("box", map[string]engine.Host{"box": local})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sh.Engine = engine.Assemble(cl, hs)
+
+			h, err := Open(sh, f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer h.Close()
+			h.trivyScanner = newTrivyFakeScanner()
+			h.trivyLocation = time.UTC
+			h.initTrivy(context.Background())
+
+			if h.trivyCol.localWorker() != nil {
+				t.Fatal("expected nil local worker when Load fails")
+			}
+			h.trivyCol.collect(context.Background())
+			cov, ok := findCoverage(h.trivyCol.snapshot(), localID)
+			if !ok || cov.Status != trivy.Failed || cov.Reason != trivyscan.ReasonInventory {
+				t.Fatalf("local coverage with nil worker = %+v (ok=%t), want Failed with reason %q", cov, ok, trivyscan.ReasonInventory)
+			}
+		})
+	})
+}
