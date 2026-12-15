@@ -136,7 +136,7 @@ func remoteEngine(t *testing.T, asked *pathLog, docker http.Handler) *engine.Eng
 		return func(ctx context.Context) (net.Conn, error) { return (&net.Dialer{}).DialContext(ctx, "tcp", address) }
 	}
 	f := node.File{Listen: "127.0.0.1:7711", TokenDigest: nodeproto.TokenDigest(token)}
-	handler, err := node.Handler(f, allow, dial(dockerSrv.Listener.Addr().String()), statsHost{}, engine.Compose{}, t.TempDir())
+	handler, err := node.Handler(f, allow, dial(dockerSrv.Listener.Addr().String()), statsHost{}, engine.Compose{}, t.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

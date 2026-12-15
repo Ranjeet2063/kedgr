@@ -446,7 +446,7 @@ func TestComposeRootThatCannotBeRecoveredStopsTheNode(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := File{Listen: "127.0.0.1:7711", DockerSocket: DefaultDockerSocket, TokenDigest: nodeproto.TokenDigest(testToken)}
-	h, err := Handler(f, allow, newFakeDocker(t).dial, fakeHost{}, engine.Compose{}, root)
+	h, err := Handler(f, allow, newFakeDocker(t).dial, fakeHost{}, engine.Compose{}, root, nil)
 	if h != nil || !errors.Is(err, errComposeSweep) || err.Error() == "" {
 		t.Fatalf("Handler: %v %v, want no handler and errComposeSweep", h, err)
 	}
@@ -542,7 +542,7 @@ func TestComposeRootWithAnEntryBlockingTheRestoreStopsTheNode(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := File{Listen: "127.0.0.1:7711", DockerSocket: DefaultDockerSocket, TokenDigest: nodeproto.TokenDigest(testToken)}
-	h, err := Handler(f, allow, newFakeDocker(t).dial, fakeHost{}, engine.Compose{}, root)
+	h, err := Handler(f, allow, newFakeDocker(t).dial, fakeHost{}, engine.Compose{}, root, nil)
 	if h != nil || !errors.Is(err, errComposeSweep) {
 		t.Fatalf("Handler: %v %v, want no handler and errComposeSweep", h, err)
 	}

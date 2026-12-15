@@ -84,7 +84,7 @@ func serveNode(f node.File, allow nodeproto.Allowlist, composeRoot string, logge
 		return 1
 	}
 	defer ln.Close() //nolint:errcheck // Serve's result, or the recovery's, determines the exit code.
-	handler, err := node.Handler(f, allow, docker, metrics.NewHostReader(), engine.Compose{Command: f.ComposeCommand}, composeRoot)
+	handler, err := node.Handler(f, allow, docker, metrics.NewHostReader(), engine.Compose{Command: f.ComposeCommand}, composeRoot, nil)
 	if err != nil {
 		logger.Error("node cannot recover its Compose root")
 		return 1
