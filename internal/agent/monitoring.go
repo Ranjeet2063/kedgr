@@ -21,6 +21,7 @@ import (
 	"kedgr/internal/monitor"
 	"kedgr/internal/scope"
 	"kedgr/internal/state"
+	"kedgr/internal/trivy"
 )
 
 type jobScheduleSighting struct {
@@ -58,7 +59,8 @@ type Monitoring struct {
 	jobSightings map[string]jobScheduleSighting
 	now          func() time.Time
 	// beat sends the heartbeat pings, and remembers when one was last accepted across the monitor's rebuilds of its checks.
-	beat *monitor.Heartbeat
+	beat          *monitor.Heartbeat
+	trivySnapshot func() trivy.Checkpoint
 }
 
 // NewMonitoring returns the monitoring of an agent with state, or nil for an agent without state. log receives
@@ -146,6 +148,13 @@ func (w *Monitoring) followEvents(ctx context.Context, events <-chan engine.Even
 func (w *Monitoring) wakeChecks(prefixes ...string) {
 	w.readNow.Store(true)
 	w.mon.Kick(prefixes...)
+}
+
+func (w *Monitoring) kickTrivy() {
+	if w == nil || w.mon == nil {
+		return
+	}
+	w.mon.Kick("vulnerabilities:")
 }
 
 // eventPrefixes names the checks an event wakes, by the start of their names, or nil when the event wakes none. A container

@@ -60,13 +60,14 @@ var (
 // Worker runs daily local image scans on one server and publishes immutable
 // snapshots of its latest committed report.
 type Worker struct {
-	Config    trivy.Config
-	Server    string
-	NodeID    string
-	Location  *time.Location
-	Inventory Inventory
-	Scanner   Scanner
-	Dir       string
+	Config     trivy.Config
+	Server     string
+	NodeID     string
+	Location   *time.Location
+	Inventory  Inventory
+	Scanner    Scanner
+	Dir        string
+	OnComplete func()
 
 	initMu      sync.Mutex
 	mu          sync.RWMutex
@@ -309,6 +310,9 @@ func (w *Worker) runSlot(ctx context.Context, slot time.Time) error {
 			failedReport.Reason = ReasonUnavailableStorage
 		}
 		w.setState(slot, failedReport)
+		if w.OnComplete != nil {
+			w.OnComplete()
+		}
 		return cause
 	}
 
@@ -338,6 +342,9 @@ func (w *Worker) runSlot(ctx context.Context, slot time.Time) error {
 			return finishFailure(ReasonUnavailableStorage, saveErr)
 		}
 		w.setState(slot, succeededReport)
+		if w.OnComplete != nil {
+			w.OnComplete()
+		}
 		return nil
 	}
 

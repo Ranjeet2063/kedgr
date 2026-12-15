@@ -1,0 +1,1718 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"net/netip"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"kedgr/internal/api"
+	"kedgr/internal/engine"
+	"kedgr/internal/metrics"
+	"kedgr/internal/node"
+	"kedgr/internal/nodeproto"
+	"kedgr/internal/scope"
+	"kedgr/internal/state"
+	"kedgr/internal/trivy"
+	"kedgr/internal/trivyscan"
+)
+
+const (
+	trivyImgA = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	trivyImgB = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	trivyImgC = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+)
+
+var (
+	trivyCritFinding = trivy.Finding{
+		Advisory:  "CVE-2026-0001",
+		Package:   "openssl",
+		Installed: "1.1.1",
+		Fixed:     "1.1.2",
+		Severity:  "CRITICAL",
+	}
+	trivyHighFinding = trivy.Finding{
+		Advisory:  "CVE-2026-0002",
+		Package:   "zlib",
+		Installed: "1.2.1",
+		Fixed:     "1.2.2",
+		Severity:  "HIGH",
+	}
+)
+
+type trivyFakeScanner struct {
+	mu          sync.Mutex
+	findings    map[string][]trivy.Finding
+	updateCalls int
+	scanCalls   []string
+	blockScan   chan struct{}
+	scanEntered chan string
+}
+
+func newTrivyFakeScanner() *trivyFakeScanner {
+	return &trivyFakeScanner{
+		findings: map[string][]trivy.Finding{},
+	}
+}
+
+func (s *trivyFakeScanner) setFindings(imgID string, findings []trivy.Finding) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if findings == nil {
+		findings = []trivy.Finding{}
+	}
+	s.findings[imgID] = slices.Clone(findings)
+}
+
+func (s *trivyFakeScanner) Update(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.updateCalls++
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *trivyFakeScanner) Scan(ctx context.Context, imgID string) ([]trivy.Finding, error) {
+	s.mu.Lock()
+	s.scanCalls = append(s.scanCalls, imgID)
+	block := s.blockScan
+	entered := s.scanEntered
+	s.mu.Unlock()
+
+	if entered != nil {
+		select {
+		case entered <- imgID:
+		default:
+		}
+	}
+	if block != nil {
+		select {
+		case <-block:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := slices.Clone(s.findings[imgID])
+	if out == nil {
+		out = []trivy.Finding{}
+	}
+	return out, nil
+}
+
+func (s *trivyFakeScanner) scans() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.scanCalls)
+}
+
+type trivySyncHost struct {
+	engine.Host
+	mu           sync.Mutex
+	nodeID       string
+	nodeErr      error
+	containers   []engine.InventoryContainer
+	snapshots    map[string]engine.ContainerSnapshot
+	images       map[string]engine.Image
+	invCalls       int
+	shouldBlockInv func() bool
+	blockInv       chan struct{}
+	invEntered     chan struct{}
+	versionCalls   int
+}
+
+func newTrivySyncHost(nodeID string) *trivySyncHost {
+	return &trivySyncHost{
+		nodeID:     nodeID,
+		containers: []engine.InventoryContainer{},
+		snapshots:  map[string]engine.ContainerSnapshot{},
+		images:     map[string]engine.Image{},
+	}
+}
+
+func (h *trivySyncHost) setRunning(ctrID, imageID string, labels map[string]string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	lbl := map[string]string{}
+	for k, v := range labels {
+		lbl[k] = v
+	}
+	h.containers = append(h.containers, engine.InventoryContainer{
+		ID: ctrID, Image: "img:latest", ImageID: imageID, State: "running", Labels: lbl,
+	})
+	h.snapshots[ctrID] = engine.ContainerSnapshot{
+		ID: ctrID, ImageID: imageID, State: "running", Running: true, Labels: lbl,
+	}
+	h.images[imageID] = engine.Image{ID: imageID}
+}
+
+func (h *trivySyncHost) replaceContainers(ctrID, imageID string, labels map[string]string) {
+	h.mu.Lock()
+	h.containers = []engine.InventoryContainer{}
+	h.snapshots = map[string]engine.ContainerSnapshot{}
+	h.mu.Unlock()
+	h.setRunning(ctrID, imageID, labels)
+}
+
+func (h *trivySyncHost) NodeID(context.Context) (string, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.nodeErr != nil {
+		return "", h.nodeErr
+	}
+	return h.nodeID, nil
+}
+
+func (h *trivySyncHost) Version(context.Context) (engine.DaemonVersion, error) {
+	h.mu.Lock()
+	h.versionCalls++
+	h.mu.Unlock()
+	return engine.DaemonVersion{APIVersion: "1.45", MinAPIVersion: "1.24", Arch: "amd64"}, nil
+}
+
+func (h *trivySyncHost) Info(context.Context) (engine.DaemonInfo, error) {
+	return engine.DaemonInfo{DockerRootDir: "/var/lib/docker"}, nil
+}
+
+func (h *trivySyncHost) InventoryContainers(ctx context.Context) ([]engine.InventoryContainer, error) {
+	h.mu.Lock()
+	h.invCalls++
+	shouldBlock := h.shouldBlockInv == nil || h.shouldBlockInv()
+	block := h.blockInv
+	entered := h.invEntered
+	h.mu.Unlock()
+
+	if shouldBlock && entered != nil {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+	}
+	if shouldBlock && block != nil {
+		select {
+		case <-block:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.containers), nil
+}
+
+func (h *trivySyncHost) InspectContainer(_ context.Context, id string) (engine.ContainerSnapshot, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	snap, ok := h.snapshots[id]
+	if !ok {
+		return engine.ContainerSnapshot{}, &engine.StatusError{Code: 404}
+	}
+	return snap, nil
+}
+
+func (h *trivySyncHost) InspectImage(_ context.Context, ref string) (engine.Image, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	img, ok := h.images[ref]
+	if !ok {
+		return engine.Image{}, &engine.StatusError{Code: 404}
+	}
+	return img, nil
+}
+
+func (h *trivySyncHost) ReplicaInventory(context.Context) (engine.HostReplicas, error) {
+	return engine.HostReplicas{TaskContainers: map[string]string{}}, nil
+}
+
+func (h *trivySyncHost) FillReplicaDetails(context.Context, []*api.Replica) error { return nil }
+
+func (h *trivySyncHost) LoggingDriver(context.Context) (string, error) { return "json-file", nil }
+
+func (h *trivySyncHost) Pull(context.Context, string, string) error { return nil }
+
+func (h *trivySyncHost) InspectContainerDetail(context.Context, string) (engine.ContainerDetail, error) {
+	return engine.ContainerDetail{}, &engine.StatusError{Code: 404}
+}
+
+func (h *trivySyncHost) PublishedPorts(context.Context) ([]engine.PublishedPort, error) {
+	return nil, nil
+}
+
+func (h *trivySyncHost) DiskUsage(context.Context) (api.DockerDisk, error) {
+	return api.DockerDisk{}, nil
+}
+
+func (h *trivySyncHost) Containers(context.Context) ([]metrics.ContainerRef, error) {
+	return nil, nil
+}
+
+func (h *trivySyncHost) RemoveContainer(context.Context, string) error { return nil }
+
+func (h *trivySyncHost) InventoryImages(context.Context) ([]engine.InventoryImage, error) {
+	return nil, nil
+}
+
+func (h *trivySyncHost) inventoryCalls() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.invCalls
+}
+
+type trivyTestCluster struct {
+	engine.Cluster
+	mu          sync.Mutex
+	nodes       []engine.Node
+	services    map[string]engine.ServiceSnapshot
+	serviceErrs map[string]error
+	tasks       map[string][]engine.ServiceTask
+}
+
+func (c *trivyTestCluster) Nodes(context.Context) ([]engine.Node, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.nodes), nil
+}
+
+func (c *trivyTestCluster) InspectService(_ context.Context, name string) (engine.ServiceSnapshot, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.serviceErrs[name]; err != nil {
+		return engine.ServiceSnapshot{}, err
+	}
+	snap, ok := c.services[name]
+	if !ok {
+		return engine.ServiceSnapshot{}, &engine.StatusError{Code: 404}
+	}
+	return snap, nil
+}
+
+func (c *trivyTestCluster) ServiceTasks(_ context.Context, svcID string) ([]engine.ServiceTask, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.tasks[svcID]), nil
+}
+
+func (c *trivyTestCluster) SwarmApps(context.Context) ([]api.App, map[string]string, error) {
+	return []api.App{}, map[string]string{}, nil
+}
+
+func (c *trivyTestCluster) InventoryServices(context.Context) ([]engine.InventoryService, error) {
+	return nil, nil
+}
+
+func (c *trivyTestCluster) InspectNetwork(_ context.Context, name string) (engine.Network, error) {
+	return engine.Network{ID: "net-1", Name: name, Driver: "overlay", Scope: "swarm", Attachable: true}, nil
+}
+
+func (c *trivyTestCluster) Watch(func(engine.Event) bool) (<-chan engine.Event, func()) {
+	return make(chan engine.Event), func() {}
+}
+
+func (c *trivyTestCluster) EventsLive() bool { return false }
+
+func (c *trivyTestCluster) CreateService(_ context.Context, spec json.RawMessage, _ *engine.RegistryAuth) (string, error) {
+	var s struct{ Name string }
+	_ = json.Unmarshal(spec, &s)
+	id := "created-" + s.Name
+	c.mu.Lock()
+	if c.services == nil {
+		c.services = map[string]engine.ServiceSnapshot{}
+	}
+	c.services[s.Name] = serviceSnap(id, s.Name)
+	c.mu.Unlock()
+	return id, nil
+}
+
+// pipeListener serves an http.Handler over net.Pipe inside synctest.
+type pipeListener struct {
+	conns  chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newPipeListener() *pipeListener {
+	return &pipeListener{
+		conns:  make(chan net.Conn, 16),
+		closed: make(chan struct{}),
+	}
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.conns:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *pipeListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *pipeListener) Addr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 7711}
+}
+
+func (l *pipeListener) dial(ctx context.Context) (net.Conn, error) {
+	select {
+	case <-l.closed:
+		return nil, errors.New("node stopped")
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+	}
+	clientConn, serverConn := net.Pipe()
+	select {
+	case l.conns <- serverConn:
+		return clientConn, nil
+	case <-l.closed:
+		clientConn.Close()
+		serverConn.Close()
+		return nil, errors.New("node stopped")
+	case <-ctx.Done():
+		clientConn.Close()
+		serverConn.Close()
+		return nil, ctx.Err()
+	}
+}
+
+// trivyTestNode is a real authenticated node.Handler serving over pipeListener
+// with its own trivyscan.Worker and synthetic Docker daemon.
+type trivyTestNode struct {
+	server  string
+	nodeID  string
+	token   []byte
+	docker  *trivySyncHost
+	scanner *trivyFakeScanner
+	owners  *node.TrivyOwnership
+	worker  *trivyscan.Worker
+	ln      *pipeListener
+	srv     *http.Server
+	stopped atomic.Bool
+	cancel  context.CancelFunc
+	done    chan struct{}
+}
+
+func startTrivyTestNode(t *testing.T, server, nodeID string, cfg trivy.Config, loc *time.Location) *trivyTestNode {
+	t.Helper()
+	token := []byte("node-token-" + server)
+	docker := newTrivySyncHost(nodeID)
+	scanner := newTrivyFakeScanner()
+	owners := &node.TrivyOwnership{}
+	dir := filepath.Join(t.TempDir(), "node-trivy-"+server)
+
+	worker := &trivyscan.Worker{
+		Config:   cfg,
+		Server:   server,
+		NodeID:   nodeID,
+		Location: loc,
+		Inventory: trivyscan.Inventory{
+			Docker:    docker,
+			Ownership: owners.Get,
+		},
+		Scanner: scanner,
+		Dir:     dir,
+	}
+	if err := worker.Load(trivy.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Minimal fake Docker HTTP endpoint for node.Handler's /v1.44/info (localNodeID).
+	dockerMux := http.NewServeMux()
+	infoHandler := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"Swarm": map[string]any{"NodeID": nodeID},
+		})
+	}
+	dockerMux.HandleFunc("/v1.44/info", infoHandler)
+	dockerMux.HandleFunc("/v1.45/info", infoHandler)
+	dockerMux.HandleFunc("/info", infoHandler)
+	dockerLn := newPipeListener()
+	dockerSrv := &http.Server{Handler: dockerMux}
+	go func() { _ = dockerSrv.Serve(dockerLn) }()
+
+	allow, err := nodeproto.NewAllowlist(nodeproto.Routes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	composeRoot := filepath.Join(t.TempDir(), "compose")
+	exchange := node.TrivyExchange{
+		Server: server,
+		NodeID: nodeID,
+		Owners: owners,
+		Report: worker.Snapshot,
+		Docker: docker,
+	}
+	nf := node.File{
+		Listen:       "127.0.0.1:7711",
+		DockerSocket: node.DefaultDockerSocket,
+		TokenDigest:  nodeproto.TokenDigest(token),
+		Server:       server,
+		Trivy:        &cfg,
+	}
+	h, err := node.Handler(nf, allow, dockerLn.dial, fixedHost{}, engine.Compose{}, composeRoot, exchange)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ln := newPipeListener()
+	srv := &http.Server{Handler: h}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		worker.Run(ctx)
+	}()
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		_ = srv.Serve(ln)
+	}()
+
+	tn := &trivyTestNode{
+		server:  server,
+		nodeID:  nodeID,
+		token:   token,
+		docker:  docker,
+		scanner: scanner,
+		owners:  owners,
+		worker:  worker,
+		ln:      ln,
+		srv:     srv,
+		cancel:  cancel,
+		done:    done,
+	}
+	t.Cleanup(func() {
+		tn.stop()
+		_ = dockerSrv.Close()
+		_ = dockerLn.Close()
+		<-srvDone
+	})
+	return tn
+}
+
+func (tn *trivyTestNode) dial(ctx context.Context) (net.Conn, error) {
+	if tn.stopped.Load() {
+		return nil, errors.New("connection refused")
+	}
+	return tn.ln.dial(ctx)
+}
+
+func (tn *trivyTestNode) stop() {
+	tn.stopped.Store(true)
+	tn.cancel()
+	_ = tn.srv.Close()
+	_ = tn.ln.Close()
+	<-tn.done
+}
+
+func swarmLabels(id scope.ID, app, role, svcID, svcName, taskID string) map[string]string {
+	return map[string]string{
+		"com.docker.swarm.service.id":   svcID,
+		"com.docker.swarm.service.name": svcName,
+		"com.docker.swarm.task.id":      taskID,
+		"kedgr.project":                 id.Project,
+		"kedgr.environment":             id.Environment,
+		"kedgr.app":                     app,
+		"kedgr.role":                    role,
+	}
+}
+
+func waitEvent(t *testing.T, ch <-chan struct{}, label string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for %s", label)
+	}
+}
+
+func findAssessment(cp trivy.Checkpoint, w trivy.Workload) (trivy.Assessment, bool) {
+	for _, a := range cp.Assessments {
+		if a.Workload == w {
+			return a, true
+		}
+	}
+	return trivy.Assessment{}, false
+}
+
+func findCoverage(cp trivy.Checkpoint, nodeID string) (trivy.Coverage, bool) {
+	for _, c := range cp.Coverage {
+		if c.NodeID == nodeID {
+			return c, true
+		}
+	}
+	return trivy.Coverage{}, false
+}
+
+func TestHostStartsOneScannerForAllEnvironments(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		envA := scope.ID{Project: "shop", Environment: "prod"}
+		envB := scope.ID{Project: "shop", Environment: "staging"}
+		sh, f := hostedFile(t, envA, envB)
+		hour := trivy.Hour((trivy.Now().UTC().Hour() + 1) % 24)
+		f.Server = "box"
+		f.Cluster.Trivy = &trivy.Config{Hour: hour}
+
+		local := newTrivySyncHost("node1aaaaaaaaaaaaaaaaaaaa")
+		local.setRunning("ctr-prod", trivyImgA, swarmLabels(envA, "api", "web", "svc-prod", "shop-prod-api-web", "task-1"))
+		local.setRunning("ctr-stage", trivyImgA, swarmLabels(envB, "api", "web", "svc-stage", "shop-staging-api-web", "task-2"))
+
+		cl := &trivyTestCluster{
+			nodes: []engine.Node{{ID: "node1aaaaaaaaaaaaaaaaaaaa", Hostname: "box", Role: "manager", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "box"}}},
+			services: map[string]engine.ServiceSnapshot{
+				"shop-prod-api-web":    serviceSnap("svc-prod", "shop-prod-api-web"),
+				"shop-staging-api-web": serviceSnap("svc-stage", "shop-staging-api-web"),
+			},
+		}
+		hs, err := engine.HostsOf("box", map[string]engine.Host{"box": local})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sh.Engine = engine.Assemble(cl, hs)
+
+		scanner := newTrivyFakeScanner()
+		scanner.setFindings(trivyImgA, []trivy.Finding{trivyCritFinding})
+
+		h, err := Open(sh, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close()
+
+		manifestJSON := `{"project":"shop","network":"overlay","apps":{"api":{"kind":"image","image":"example/api:v1"}}}`
+		recordStoredReleases(t, h.runtimes[envA].deployment.Store, "r1", manifestJSON, []state.Binding{
+			{App: "api", Role: "web", Unit: 1, Name: "shop-prod-api-web", ServiceID: "svc-prod"},
+		})
+		recordStoredReleases(t, h.runtimes[envB].deployment.Store, "r2", manifestJSON, []state.Binding{
+			{App: "api", Role: "web", Unit: 1, Name: "shop-staging-api-web", ServiceID: "svc-stage"},
+		})
+
+		h.trivyScanner = scanner
+		h.trivyLocation = time.UTC
+		collected := make(chan struct{}, 16)
+		h.trivyOnCollect = func() {
+			select {
+			case collected <- struct{}{}:
+			default:
+			}
+		}
+
+		if err := h.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		// Wait for initial collection (pending before slot).
+		waitEvent(t, collected, "initial collection")
+
+		// Advance virtual clock to the daily slot so the one shared worker scans trivyImgA.
+		nextSlot, err := trivy.Next(hour, time.UTC, trivy.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := trivy.WaitUntil(context.Background(), nextSlot); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		waitEvent(t, collected, "post-scan collection")
+
+		scans := scanner.scans()
+		if len(scans) != 1 || scans[0] != trivyImgA {
+			t.Fatalf("scanner calls = %v, want exactly 1 scan of %s", scans, trivyImgA)
+		}
+		snap := h.trivyCol.snapshot()
+		for _, env := range []scope.ID{envA, envB} {
+			w := trivy.Workload{Project: env.Project, Environment: env.Environment, App: "api", Role: "web", Kind: "image"}
+			a, ok := findAssessment(snap, w)
+			if !ok || !a.Complete || a.Severity() != "critical" || len(a.Findings) != 1 {
+				t.Fatalf("%s assessment = %+v (ok=%t), want complete critical with 1 finding", env, a, ok)
+			}
+		}
+	})
+}
+
+func TestCollectorContinuesAfterNodeFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		env := scope.ID{Project: "shop", Environment: "prod"}
+		sh, f := hostedFile(t, env)
+		hour := trivy.Hour((trivy.Now().UTC().Hour() + 1) % 24)
+		f.Server = "box"
+		f.Cluster.Trivy = &trivy.Config{Hour: hour}
+
+		const (
+			localID   = "node1aaaaaaaaaaaaaaaaaaaa"
+			healthyID = "node2bbbbbbbbbbbbbbbbbbbb"
+			stalledID = "node3cccccccccccccccccccc"
+		)
+		local := newTrivySyncHost(localID)
+		local.setRunning("ctr-local", trivyImgA, swarmLabels(env, "api", "web", "svc-web", "shop-prod-api-web", "task-1"))
+
+		healthyNode := startTrivyTestNode(t, "worker1", healthyID, *f.Cluster.Trivy, time.UTC)
+		healthyNode.docker.setRunning("ctr-remote", trivyImgB, swarmLabels(env, "api", "worker", "svc-worker", "shop-prod-api-worker", "task-2"))
+		healthyNode.scanner.setFindings(trivyImgB, []trivy.Finding{trivyHighFinding})
+
+		stalled := &silentNodes{}
+		defer stalled.close()
+
+		cl := &trivyTestCluster{
+			nodes: []engine.Node{
+				{ID: localID, Hostname: "box", Role: "manager", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "box"}},
+				{ID: healthyID, Hostname: "worker1", Role: "worker", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "worker1"}},
+				{ID: stalledID, Hostname: "worker2", Role: "worker", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "worker2"}},
+			},
+			services: map[string]engine.ServiceSnapshot{
+				"shop-prod-api-web":    serviceSnap("svc-web", "shop-prod-api-web"),
+				"shop-prod-api-worker": serviceSnap("svc-worker", "shop-prod-api-worker"),
+			},
+		}
+		hs, err := engine.HostsOf("box", map[string]engine.Host{"box": local})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hs.RegisterForTest(engine.Remote{NodeID: healthyID, Address: netip.MustParseAddrPort("127.0.0.1:7711"), Token: healthyNode.token}, healthyNode.dial)
+		hs.RegisterForTest(engine.Remote{NodeID: stalledID, Address: netip.MustParseAddrPort("127.0.0.1:7712"), Token: []byte("stalled-token")}, stalled.dial)
+		sh.Engine = engine.Assemble(cl, hs)
+
+		localScanner := newTrivyFakeScanner()
+		localScanner.setFindings(trivyImgA, []trivy.Finding{trivyCritFinding})
+
+		h, err := Open(sh, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close()
+
+		manifestJSON := `{"project":"shop","network":"overlay","apps":{"api":{"kind":"image","image":"example/api:v1"}}}`
+		recordStoredReleases(t, h.runtimes[env].deployment.Store, "r1", manifestJSON, []state.Binding{
+			{App: "api", Role: "web", Unit: 1, Name: "shop-prod-api-web", ServiceID: "svc-web"},
+			{App: "api", Role: "worker", Unit: 1, Name: "shop-prod-api-worker", ServiceID: "svc-worker"},
+		})
+
+		h.trivyScanner = localScanner
+		h.trivyLocation = time.UTC
+		h.initTrivy(context.Background())
+
+		// Run the local worker goroutine while driving collections directly.
+		wCtx, cancelW := context.WithCancel(context.Background())
+		wDone := make(chan struct{})
+		go func() {
+			defer close(wDone)
+			h.trivyCol.local.Run(wCtx)
+		}()
+		defer func() {
+			cancelW()
+			<-wDone
+		}()
+
+		// First collect populates ownership on healthyNode despite stalledNode timing out at 5s.
+		h.trivyCol.collect(context.Background())
+
+		// Advance clock to next slot so both local and healthyNode workers run their slot.
+		nextSlot, err := trivy.Next(hour, time.UTC, trivy.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := trivy.WaitUntil(context.Background(), nextSlot); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+
+		h.trivyCol.collect(context.Background())
+
+		snap := h.trivyCol.snapshot()
+		covLocal, okL := findCoverage(snap, localID)
+		covHealthy, okH := findCoverage(snap, healthyID)
+		covStalled, okS := findCoverage(snap, stalledID)
+		if !okL || covLocal.Status != trivy.Succeeded {
+			t.Fatalf("local coverage = %+v (ok=%t), want succeeded", covLocal, okL)
+		}
+		if !okH || covHealthy.Status != trivy.Succeeded {
+			t.Fatalf("healthy remote coverage = %+v (ok=%t), want succeeded", covHealthy, okH)
+		}
+		if !okS || covStalled.Status != trivy.Failed {
+			t.Fatalf("stalled remote coverage = %+v (ok=%t), want failed", covStalled, okS)
+		}
+
+		// Both healthy servers still contributed their findings even though worker2 stalled.
+		wWeb := trivy.Workload{Project: "shop", Environment: "prod", App: "api", Role: "web", Kind: "image"}
+		wWorker := trivy.Workload{Project: "shop", Environment: "prod", App: "api", Role: "worker", Kind: "image"}
+		if a, ok := findAssessment(snap, wWeb); !ok || a.Severity() != "critical" || len(a.Findings) != 1 {
+			t.Fatalf("web assessment = %+v (ok=%t), want critical finding", a, ok)
+		}
+		if a, ok := findAssessment(snap, wWorker); !ok || a.Severity() != "warning" || len(a.Findings) != 1 {
+			t.Fatalf("worker assessment = %+v (ok=%t), want warning finding", a, ok)
+		}
+	})
+}
+
+func TestCollectorContinuesWithUnreachableRemoteCompose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		env := scope.ID{Project: "shop", Environment: "prod"}
+		sh, f := hostedFile(t, env)
+		hour := trivy.Hour((trivy.Now().UTC().Hour() + 1) % 24)
+		f.Server = "box"
+		f.Cluster.Trivy = &trivy.Config{Hour: hour}
+
+		const (
+			localID  = "node1aaaaaaaaaaaaaaaaaaaa"
+			remoteID = "node2bbbbbbbbbbbbbbbbbbbb"
+		)
+		local := newTrivySyncHost(localID)
+		local.setRunning("ctr-local", trivyImgA, swarmLabels(env, "api", "web", "svc-web", "shop-prod-api-web", "task-1"))
+
+		stoppedDial := func(context.Context) (net.Conn, error) {
+			return nil, errors.New("connection refused")
+		}
+		cl := &trivyTestCluster{
+			nodes: []engine.Node{
+				{ID: localID, Hostname: "box", Role: "manager", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "box"}},
+				{ID: remoteID, Hostname: "worker", Role: "worker", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "worker"}},
+			},
+			services: map[string]engine.ServiceSnapshot{
+				"shop-prod-api-web": serviceSnap("svc-web", "shop-prod-api-web"),
+			},
+		}
+		hs, err := engine.HostsOf("box", map[string]engine.Host{"box": local})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hs.RegisterForTest(engine.Remote{NodeID: remoteID, Address: netip.MustParseAddrPort("127.0.0.1:7711"), Token: []byte("tok")}, stoppedDial)
+		sh.Engine = engine.Assemble(cl, hs)
+
+		localScanner := newTrivyFakeScanner()
+		localScanner.setFindings(trivyImgA, []trivy.Finding{trivyCritFinding})
+
+		h, err := Open(sh, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close()
+
+		manifestJSON := `{
+			"project": "shop",
+			"network": "overlay",
+			"apps": {
+				"api": {"kind": "image", "image": "example/api:v1"},
+				"db": {"kind": "compose", "file": "compose.yml", "placement": {"server": "worker"}}
+			}
+		}`
+		recordStoredReleases(t, h.runtimes[env].deployment.Store, "r1", manifestJSON, []state.Binding{
+			{App: "api", Role: "web", Unit: 1, Name: "shop-prod-api-web", ServiceID: "svc-web"},
+		})
+
+		h.trivyScanner = localScanner
+		h.trivyLocation = time.UTC
+		h.initTrivy(context.Background())
+
+		wCtx, cancelW := context.WithCancel(context.Background())
+		wDone := make(chan struct{})
+		go func() {
+			defer close(wDone)
+			h.trivyCol.local.Run(wCtx)
+		}()
+		defer func() {
+			cancelW()
+			<-wDone
+		}()
+
+		nextSlot, err := trivy.Next(hour, time.UTC, trivy.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := trivy.WaitUntil(context.Background(), nextSlot); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		h.trivyCol.collect(context.Background())
+
+		snap := h.trivyCol.snapshot()
+		wWeb := trivy.Workload{Project: "shop", Environment: "prod", App: "api", Role: "web", Kind: "image"}
+		a, ok := findAssessment(snap, wWeb)
+		if !ok || a.Severity() != "critical" || len(a.Findings) != 1 || a.Complete {
+			t.Fatalf("web assessment = %+v (ok=%t), want critical finding with incomplete cluster coverage", a, ok)
+		}
+		covRemote, okR := findCoverage(snap, remoteID)
+		if !okR || covRemote.Status != trivy.Failed {
+			t.Fatalf("remote coverage = %+v (ok=%t), want failed", covRemote, okR)
+		}
+	})
+}
+
+func TestCollectorReplacementAfterReportCommitSameServiceID(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		env := scope.ID{Project: "shop", Environment: "prod"}
+		sh, f := hostedFile(t, env)
+		hour := trivy.Hour((trivy.Now().UTC().Hour() + 1) % 24)
+		f.Server = "box"
+		f.Cluster.Trivy = &trivy.Config{Hour: hour}
+
+		const (
+			localID  = "node1aaaaaaaaaaaaaaaaaaaa"
+			remoteID = "node2bbbbbbbbbbbbbbbbbbbb"
+		)
+		local := newTrivySyncHost(localID)
+		local.setRunning("ctr-local-a", trivyImgA, swarmLabels(env, "api", "web", "svc-web", "shop-prod-api-web", "task-1"))
+
+		remoteNode := startTrivyTestNode(t, "worker1", remoteID, *f.Cluster.Trivy, time.UTC)
+		remoteNode.docker.setRunning("ctr-remote-a", trivyImgA, swarmLabels(env, "api", "worker", "svc-worker", "shop-prod-api-worker", "task-2"))
+		remoteNode.scanner.setFindings(trivyImgA, []trivy.Finding{trivyCritFinding})
+
+		cl := &trivyTestCluster{
+			nodes: []engine.Node{
+				{ID: localID, Hostname: "box", Role: "manager", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "box"}},
+				{ID: remoteID, Hostname: "worker1", Role: "worker", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "worker1"}},
+			},
+			services: map[string]engine.ServiceSnapshot{
+				"shop-prod-api-web":    serviceSnap("svc-web", "shop-prod-api-web"),
+				"shop-prod-api-worker": serviceSnap("svc-worker", "shop-prod-api-worker"),
+			},
+		}
+		hs, err := engine.HostsOf("box", map[string]engine.Host{"box": local})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hs.RegisterForTest(engine.Remote{NodeID: remoteID, Address: netip.MustParseAddrPort("127.0.0.1:7711"), Token: remoteNode.token}, remoteNode.dial)
+		sh.Engine = engine.Assemble(cl, hs)
+
+		localScanner := newTrivyFakeScanner()
+		localScanner.setFindings(trivyImgA, []trivy.Finding{}) // clean on local web
+
+		h, err := Open(sh, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close()
+
+		manifestJSON := `{"project":"shop","network":"overlay","apps":{"api":{"kind":"image","image":"example/api:v1"}}}`
+		recordStoredReleases(t, h.runtimes[env].deployment.Store, "r1", manifestJSON, []state.Binding{
+			{App: "api", Role: "web", Unit: 1, Name: "shop-prod-api-web", ServiceID: "svc-web"},
+			{App: "api", Role: "worker", Unit: 1, Name: "shop-prod-api-worker", ServiceID: "svc-worker"},
+		})
+
+		h.trivyScanner = localScanner
+		h.trivyLocation = time.UTC
+		h.initTrivy(context.Background())
+
+		wCtx, cancelW := context.WithCancel(context.Background())
+		wDone := make(chan struct{})
+		go func() {
+			defer close(wDone)
+			h.trivyCol.local.Run(wCtx)
+		}()
+		defer func() {
+			cancelW()
+			<-wDone
+		}()
+
+		// Initial collection pushes ownership to remoteNode.
+		h.trivyCol.collect(context.Background())
+
+		// Advance to slot so both local (clean A) and remote (critical A) commit their reports.
+		nextSlot, err := trivy.Next(hour, time.UTC, trivy.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := trivy.WaitUntil(context.Background(), nextSlot); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		h.trivyCol.collect(context.Background())
+
+		wWeb := trivy.Workload{Project: "shop", Environment: "prod", App: "api", Role: "web", Kind: "image"}
+		wWorker := trivy.Workload{Project: "shop", Environment: "prod", App: "api", Role: "worker", Kind: "image"}
+		snap1 := h.trivyCol.snapshot()
+		if a, ok := findAssessment(snap1, wWeb); !ok || !a.Complete || a.Severity() != "ok" {
+			t.Fatalf("before swap web = %+v (ok=%t), want complete ok", a, ok)
+		}
+		if a, ok := findAssessment(snap1, wWorker); !ok || !a.Complete || a.Severity() != "critical" {
+			t.Fatalf("before swap worker = %+v (ok=%t), want complete critical", a, ok)
+		}
+
+		// Replace A with B under the SAME service IDs on both local agent and remote node without scanning again.
+		local.replaceContainers("ctr-local-b", trivyImgB, swarmLabels(env, "api", "web", "svc-web", "shop-prod-api-web", "task-3"))
+		remoteNode.docker.replaceContainers("ctr-remote-b", trivyImgB, swarmLabels(env, "api", "worker", "svc-worker", "shop-prod-api-worker", "task-4"))
+
+		// Collect again before any new scan runs.
+		h.trivyCol.collect(context.Background())
+		snap2 := h.trivyCol.snapshot()
+
+		// Local web (previously clean A): B must be pending and NOT clean.
+		webAfter, ok := findAssessment(snap2, wWeb)
+		if !ok || webAfter.Complete || webAfter.Severity() != "unknown" || !slices.Equal(webAfter.PendingIDs, []string{trivyImgB}) || len(webAfter.Findings) != 0 {
+			t.Fatalf("after swap local web = %+v (ok=%t), want pending B and not ok", webAfter, ok)
+		}
+		// Remote worker (previously critical A): B must be pending, A's findings must NOT appear as current on B,
+		// and A's unresolved incident must be retained separately.
+		workerAfter, ok := findAssessment(snap2, wWorker)
+		if !ok || workerAfter.Complete || !slices.Equal(workerAfter.PendingIDs, []string{trivyImgB}) ||
+			len(workerAfter.Findings) != 0 || workerAfter.Retained == nil ||
+			workerAfter.Retained.Severity != "critical" || !slices.Equal(workerAfter.Retained.ImageIDs, []string{trivyImgA}) {
+			t.Fatalf("after swap remote worker = %+v (ok=%t), want pending B with retained critical on A and no current findings", workerAfter, ok)
+		}
+	})
+}
+
+func TestCollectorRestartMaintainsCoverageAndFindings(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		env := scope.ID{Project: "shop", Environment: "prod"}
+		_, f := hostedFile(t, env)
+		hour := trivy.Hour((trivy.Now().UTC().Hour() + 1) % 24)
+		f.Server = "box"
+		f.Cluster.Trivy = &trivy.Config{Hour: hour}
+
+		const (
+			localID  = "node1aaaaaaaaaaaaaaaaaaaa"
+			remoteID = "node2bbbbbbbbbbbbbbbbbbbb"
+		)
+		local := newTrivySyncHost(localID)
+		local.setRunning("ctr-local", trivyImgA, swarmLabels(env, "api", "web", "svc-web", "shop-prod-api-web", "task-1"))
+
+		remoteNode := startTrivyTestNode(t, "worker1", remoteID, *f.Cluster.Trivy, time.UTC)
+		remoteNode.docker.setRunning("ctr-remote", trivyImgB, swarmLabels(env, "api", "worker", "svc-worker", "shop-prod-api-worker", "task-2"))
+		remoteNode.scanner.setFindings(trivyImgB, []trivy.Finding{trivyCritFinding})
+
+		cl := &trivyTestCluster{
+			nodes: []engine.Node{
+				{ID: localID, Hostname: "box", Role: "manager", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "box"}},
+				{ID: remoteID, Hostname: "worker1", Role: "worker", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "worker1"}},
+			},
+			services: map[string]engine.ServiceSnapshot{
+				"shop-prod-api-web":    serviceSnap("svc-web", "shop-prod-api-web"),
+				"shop-prod-api-worker": serviceSnap("svc-worker", "shop-prod-api-worker"),
+			},
+		}
+		hs1, err := engine.HostsOf("box", map[string]engine.Host{"box": local})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hs1.RegisterForTest(engine.Remote{NodeID: remoteID, Address: netip.MustParseAddrPort("127.0.0.1:7711"), Token: remoteNode.token}, remoteNode.dial)
+		sh1 := Shared{Engine: engine.Assemble(cl, hs1)}
+
+		h1, err := Open(sh1, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		manifestJSON := `{"project":"shop","network":"overlay","apps":{"api":{"kind":"image","image":"example/api:v1"}}}`
+		recordStoredReleases(t, h1.runtimes[env].deployment.Store, "r1", manifestJSON, []state.Binding{
+			{App: "api", Role: "web", Unit: 1, Name: "shop-prod-api-web", ServiceID: "svc-web"},
+			{App: "api", Role: "worker", Unit: 1, Name: "shop-prod-api-worker", ServiceID: "svc-worker"},
+		})
+		h1.trivyScanner = newTrivyFakeScanner()
+		h1.trivyLocation = time.UTC
+		h1.initTrivy(context.Background())
+
+		wCtx1, cancelW1 := context.WithCancel(context.Background())
+		wDone1 := make(chan struct{})
+		go func() {
+			defer close(wDone1)
+			h1.trivyCol.local.Run(wCtx1)
+		}()
+
+		h1.trivyCol.collect(context.Background())
+
+		nextSlot, err := trivy.Next(hour, time.UTC, trivy.Now())
+		if err != nil {
+			cancelW1()
+			<-wDone1
+			t.Fatal(err)
+		}
+		if err := trivy.WaitUntil(context.Background(), nextSlot); err != nil {
+			cancelW1()
+			<-wDone1
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		h1.trivyCol.collect(context.Background())
+		cancelW1()
+		<-wDone1
+		h1.Close()
+
+		// Disconnect the remote node, then reopen the agent against the same stores.
+		remoteNode.stop()
+
+		hs2, err := engine.HostsOf("box", map[string]engine.Host{"box": local})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hs2.RegisterForTest(engine.Remote{NodeID: remoteID, Address: netip.MustParseAddrPort("127.0.0.1:7711"), Token: remoteNode.token}, remoteNode.dial)
+		sh2 := Shared{Engine: engine.Assemble(cl, hs2)}
+
+		h2, err := Open(sh2, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h2.Close()
+		h2.trivyScanner = newTrivyFakeScanner()
+		h2.trivyLocation = time.UTC
+		h2.initTrivy(context.Background())
+
+		// Retained snapshot is available immediately on restart before any collection.
+		wWorker := trivy.Workload{Project: "shop", Environment: "prod", App: "api", Role: "worker", Kind: "image"}
+		if a, ok := findAssessment(h2.trivyCol.snapshot(), wWorker); !ok || a.Severity() != "critical" {
+			t.Fatalf("retained snapshot on restart = %+v (ok=%t), want critical", a, ok)
+		}
+
+		// After collection with node disconnected, findings remain and RequireAfter is recorded.
+		h2.trivyCol.collect(context.Background())
+		snap := h2.trivyCol.snapshot()
+		if a, ok := findAssessment(snap, wWorker); !ok || a.Severity() != "critical" || a.Complete {
+			t.Fatalf("after disconnected collect worker = %+v (ok=%t), want critical incomplete", a, ok)
+		}
+		if cov, ok := findCoverage(snap, remoteID); !ok || cov.Status != trivy.Failed || cov.RequireAfter.IsZero() {
+			t.Fatalf("remote coverage after disconnect = %+v (ok=%t), want failed with RequireAfter set", cov, ok)
+		}
+	})
+}
+
+func TestCollectorCannotPublishCleanBeforeCommit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		env := scope.ID{Project: "shop", Environment: "prod"}
+		sh, f := hostedFile(t, env)
+		hour := trivy.Hour((trivy.Now().UTC().Hour() + 1) % 24)
+		f.Server = "box"
+		f.Cluster.Trivy = &trivy.Config{Hour: hour}
+
+		const localID = "node1aaaaaaaaaaaaaaaaaaaa"
+		local := newTrivySyncHost(localID)
+		local.setRunning("ctr-local", trivyImgA, swarmLabels(env, "api", "web", "svc-web", "shop-prod-api-web", "task-1"))
+
+		cl := &trivyTestCluster{
+			nodes:    []engine.Node{{ID: localID, Hostname: "box", Role: "manager", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "box"}}},
+			services: map[string]engine.ServiceSnapshot{"shop-prod-api-web": serviceSnap("svc-web", "shop-prod-api-web")},
+		}
+		hs, err := engine.HostsOf("box", map[string]engine.Host{"box": local})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sh.Engine = engine.Assemble(cl, hs)
+
+		scanner := newTrivyFakeScanner()
+		scanner.setFindings(trivyImgA, []trivy.Finding{trivyCritFinding})
+
+		h, err := Open(sh, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close()
+
+		manifestJSON := `{"project":"shop","network":"overlay","apps":{"api":{"kind":"image","image":"example/api:v1"}}}`
+		recordStoredReleases(t, h.runtimes[env].deployment.Store, "r1", manifestJSON, []state.Binding{
+			{App: "api", Role: "web", Unit: 1, Name: "shop-prod-api-web", ServiceID: "svc-web"},
+		})
+
+		h.trivyScanner = scanner
+		h.trivyLocation = time.UTC
+		h.initTrivy(context.Background())
+
+		wCtx, cancelW := context.WithCancel(context.Background())
+		wDone := make(chan struct{})
+		go func() {
+			defer close(wDone)
+			h.trivyCol.local.Run(wCtx)
+		}()
+		defer func() {
+			cancelW()
+			<-wDone
+		}()
+
+		// Slot 1: commit a critical finding.
+		slot1, err := trivy.Next(hour, time.UTC, trivy.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := trivy.WaitUntil(context.Background(), slot1); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		h.trivyCol.collect(context.Background())
+
+		wWeb := trivy.Workload{Project: "shop", Environment: "prod", App: "api", Role: "web", Kind: "image"}
+		if a, ok := findAssessment(h.trivyCol.snapshot(), wWeb); !ok || a.Severity() != "critical" {
+			t.Fatalf("slot1 assessment = %+v (ok=%t), want critical", a, ok)
+		}
+
+		// Slot 2: scanner now returns clean, but checkpoint write fails!
+		scanner.setFindings(trivyImgA, []trivy.Finding{})
+		slot2, err := trivy.Next(hour, time.UTC, trivy.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := trivy.WaitUntil(context.Background(), slot2); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+
+		var failWrite atomic.Bool
+		failWrite.Store(true)
+		h.trivyCol.putCheck = func(ctx context.Context, data []byte) error {
+			if failWrite.Load() {
+				return errors.New("disk full")
+			}
+			return h.cluster.store.PutTrivyCheckpoint(ctx, data)
+		}
+
+		h.trivyCol.collect(context.Background())
+		snapFailed := h.trivyCol.snapshot()
+		aFailed, ok := findAssessment(snapFailed, wWeb)
+		if !ok || aFailed.Severity() != "critical" {
+			t.Fatalf("after failed checkpoint write assessment = %+v (ok=%t), want retained critical (never clean)", aFailed, ok)
+		}
+		covFailed, ok := findCoverage(snapFailed, localID)
+		if !ok || covFailed.Status != trivy.Failed || covFailed.Reason != trivyscan.ReasonUnavailableStorage {
+			t.Fatalf("after failed checkpoint write coverage = %+v (ok=%t), want failed/unavailable storage", covFailed, ok)
+		}
+
+		// Once commit succeeds, the clean assessment is published.
+		failWrite.Store(false)
+		h.trivyCol.collect(context.Background())
+		snapOK := h.trivyCol.snapshot()
+		if a, ok := findAssessment(snapOK, wWeb); !ok || !a.Complete || a.Severity() != "ok" {
+			t.Fatalf("after successful commit assessment = %+v (ok=%t), want complete ok", a, ok)
+		}
+	})
+}
+
+func TestCollectorDisabledHasNoWorkersOrRemoteCalls(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		env := scope.ID{Project: "shop", Environment: "prod"}
+		sh, f := hostedFile(t, env)
+		f.Server = "box"
+		f.Cluster.Trivy = nil // disabled
+
+		const (
+			localID  = "node1aaaaaaaaaaaaaaaaaaaa"
+			remoteID = "node2bbbbbbbbbbbbbbbbbbbb"
+		)
+		local := newTrivySyncHost(localID)
+		var trivyCalls atomic.Int32
+		remoteLn := newPipeListener()
+		remoteSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == nodeproto.TrivyPath {
+				trivyCalls.Add(1)
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+		})}
+		remoteSrvDone := make(chan struct{})
+		go func() {
+			defer close(remoteSrvDone)
+			_ = remoteSrv.Serve(remoteLn)
+		}()
+		defer func() {
+			_ = remoteSrv.Close()
+			_ = remoteLn.Close()
+			<-remoteSrvDone
+		}()
+		cl := &trivyTestCluster{
+			nodes: []engine.Node{
+				{ID: localID, Hostname: "box", Role: "manager", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "box"}},
+				{ID: remoteID, Hostname: "worker1", Role: "worker", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "worker1"}},
+			},
+		}
+		hs, err := engine.HostsOf("box", map[string]engine.Host{"box": local})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hs.RegisterForTest(engine.Remote{NodeID: remoteID, Address: netip.MustParseAddrPort("127.0.0.1:7711"), Token: []byte("tok")}, remoteLn.dial)
+		sh.Engine = engine.Assemble(cl, hs)
+
+		// Seed a leftover checkpoint in the cluster store before starting disabled.
+		h1, err := Open(sh, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := h1.cluster.store.PutTrivyCheckpoint(context.Background(), []byte(`{"version":1,"contributions":[],"assessments":[],"coverage":[]}`)); err != nil {
+			h1.Close()
+			t.Fatal(err)
+		}
+		if err := h1.Start(context.Background()); err != nil {
+			h1.Close()
+			t.Fatal(err)
+		}
+		if h1.trivyCol != nil || h1.trivyWorkerDone != nil || h1.trivyCollectorDone != nil {
+			h1.Close()
+			t.Fatalf("disabled host started trivy workers: col=%v workerDone=%v colDone=%v", h1.trivyCol, h1.trivyWorkerDone, h1.trivyCollectorDone)
+		}
+		if _, err := h1.cluster.store.TrivyCheckpoint(context.Background()); !errors.Is(err, sql.ErrNoRows) {
+			h1.Close()
+			t.Fatalf("checkpoint after disabled startup = %v, want sql.ErrNoRows", err)
+		}
+		if h1.cluster.trivySnapshot != nil || h1.runtimes[env].monitoring.trivySnapshot != nil {
+			h1.Close()
+			t.Fatalf("disabled host wired trivySnapshot")
+		}
+		if got := trivyCalls.Load(); got != 0 {
+			h1.Close()
+			t.Fatalf("disabled host made %d remote Trivy calls, want 0", got)
+		}
+		h1.Close()
+
+		// Subsequent disabled restart also makes no workers or remote calls.
+		h2, err := Open(sh, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h2.Close()
+		if err := h2.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if h2.trivyCol != nil || h2.trivyWorkerDone != nil || h2.trivyCollectorDone != nil {
+			t.Fatalf("restarted disabled host started trivy workers")
+		}
+		if got := trivyCalls.Load(); got != 0 {
+			t.Fatalf("restarted disabled host made %d remote Trivy calls, want 0", got)
+		}
+	})
+}
+
+func TestReenableRequiresFreshSuccess(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		env := scope.ID{Project: "shop", Environment: "prod"}
+		sh, f := hostedFile(t, env)
+		hour := trivy.Hour((trivy.Now().UTC().Hour() + 1) % 24)
+		f.Server = "box"
+		f.Cluster.Trivy = &trivy.Config{Hour: hour}
+
+		const localID = "node1aaaaaaaaaaaaaaaaaaaa"
+		local := newTrivySyncHost(localID)
+		local.setRunning("ctr-local", trivyImgA, swarmLabels(env, "api", "web", "svc-web", "shop-prod-api-web", "task-1"))
+
+		cl := &trivyTestCluster{
+			nodes:    []engine.Node{{ID: localID, Hostname: "box", Role: "manager", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "box"}}},
+			services: map[string]engine.ServiceSnapshot{"shop-prod-api-web": serviceSnap("svc-web", "shop-prod-api-web")},
+		}
+		hs, err := engine.HostsOf("box", map[string]engine.Host{"box": local})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sh.Engine = engine.Assemble(cl, hs)
+
+		scanner := newTrivyFakeScanner()
+		scanner.setFindings(trivyImgA, []trivy.Finding{}) // clean
+
+		// Phase 1: enabled -> scan clean -> collect -> committed clean checkpoint AND host state.json on disk.
+		h1, err := Open(sh, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		manifestJSON := `{"project":"shop","network":"overlay","apps":{"api":{"kind":"image","image":"example/api:v1"}}}`
+		recordStoredReleases(t, h1.runtimes[env].deployment.Store, "r1", manifestJSON, []state.Binding{
+			{App: "api", Role: "web", Unit: 1, Name: "shop-prod-api-web", ServiceID: "svc-web"},
+		})
+		h1.trivyScanner = scanner
+		h1.trivyLocation = time.UTC
+		h1.initTrivy(context.Background())
+
+		wCtx1, cancelW1 := context.WithCancel(context.Background())
+		wDone1 := make(chan struct{})
+		go func() {
+			defer close(wDone1)
+			h1.trivyCol.local.Run(wCtx1)
+		}()
+
+		slot1, err := trivy.Next(hour, time.UTC, trivy.Now())
+		if err != nil {
+			cancelW1()
+			<-wDone1
+			t.Fatal(err)
+		}
+		if err := trivy.WaitUntil(context.Background(), slot1); err != nil {
+			cancelW1()
+			<-wDone1
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		h1.trivyCol.collect(context.Background())
+		wWeb := trivy.Workload{Project: "shop", Environment: "prod", App: "api", Role: "web", Kind: "image"}
+		if a, ok := findAssessment(h1.trivyCol.snapshot(), wWeb); !ok || !a.Complete || a.Severity() != "ok" {
+			cancelW1()
+			<-wDone1
+			t.Fatalf("phase 1 assessment = %+v (ok=%t), want complete ok", a, ok)
+		}
+		cancelW1()
+		<-wDone1
+		h1.Close()
+
+		// Phase 2: disable -> startup deletes cluster checkpoint, leaving host state.json on disk.
+		fDisabled := f
+		fDisabled.Cluster.Trivy = nil
+		h2, err := Open(sh, fDisabled)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := h2.Start(context.Background()); err != nil {
+			h2.Close()
+			t.Fatal(err)
+		}
+		h2.Close()
+
+		// Advance clock past slot1, then re-enable.
+		if err := trivy.WaitUntil(context.Background(), trivy.Now().Add(10*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+
+		// Phase 3: re-enable -> old host report from slot1 must NOT yield a clean assessment.
+		h3, err := Open(sh, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h3.Close()
+		h3.trivyScanner = scanner
+		h3.trivyLocation = time.UTC
+		h3.initTrivy(context.Background())
+
+		wCtx3, cancelW3 := context.WithCancel(context.Background())
+		wDone3 := make(chan struct{})
+		go func() {
+			defer close(wDone3)
+			h3.trivyCol.local.Run(wCtx3)
+		}()
+		defer func() {
+			cancelW3()
+			<-wDone3
+		}()
+
+		h3.trivyCol.collect(context.Background())
+
+		snapReenabled := h3.trivyCol.snapshot()
+		aReenabled, ok := findAssessment(snapReenabled, wWeb)
+		if !ok || aReenabled.Complete || aReenabled.Severity() == "ok" {
+			t.Fatalf("re-enabled before fresh scan assessment = %+v (ok=%t), must NOT be clean/ok", aReenabled, ok)
+		}
+		covReenabled, ok := findCoverage(snapReenabled, localID)
+		if !ok || covReenabled.RequireAfter.IsZero() {
+			t.Fatalf("re-enabled coverage = %+v (ok=%t), want RequireAfter set", covReenabled, ok)
+		}
+
+		// Phase 4: fresh scan at next slot after re-enable succeeds -> NOW clean!
+		slot2, err := trivy.Next(hour, time.UTC, trivy.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := trivy.WaitUntil(context.Background(), slot2); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		h3.trivyCol.collect(context.Background())
+
+		if a, ok := findAssessment(h3.trivyCol.snapshot(), wWeb); !ok || !a.Complete || a.Severity() != "ok" {
+			t.Fatalf("after fresh scan assessment = %+v (ok=%t), want complete ok", a, ok)
+		}
+	})
+}
+
+func TestScannerShutdownPrecedesStoreClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		env := scope.ID{Project: "shop", Environment: "prod"}
+		sh, f := hostedFile(t, env)
+		hour := trivy.Hour((trivy.Now().UTC().Hour() + 1) % 24)
+		f.Server = "box"
+		f.Cluster.Trivy = &trivy.Config{Hour: hour}
+
+		const (
+			localID  = "node1aaaaaaaaaaaaaaaaaaaa"
+			remoteID = "node2bbbbbbbbbbbbbbbbbbbb"
+		)
+		local := newTrivySyncHost(localID)
+		localInvEntered := make(chan struct{}, 4)
+		localBlockInv := make(chan struct{})
+		releaseInv := sync.OnceFunc(func() { close(localBlockInv) })
+		defer releaseInv()
+
+		remoteEntered := make(chan struct{}, 4)
+		remoteBlock := make(chan struct{})
+		releaseRemote := sync.OnceFunc(func() { close(remoteBlock) })
+		defer releaseRemote()
+
+		blockingDial := func(ctx context.Context) (net.Conn, error) {
+			select {
+			case remoteEntered <- struct{}{}:
+			default:
+			}
+			select {
+			case <-remoteBlock:
+				return nil, errors.New("released")
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+
+		cl := &trivyTestCluster{
+			nodes: []engine.Node{
+				{ID: localID, Hostname: "box", Role: "manager", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "box"}},
+				{ID: remoteID, Hostname: "worker1", Role: "worker", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "worker1"}},
+			},
+		}
+		hs, err := engine.HostsOf("box", map[string]engine.Host{"box": local})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hs.RegisterForTest(engine.Remote{NodeID: remoteID, Address: netip.MustParseAddrPort("127.0.0.1:7711"), Token: []byte("tok")}, blockingDial)
+		sh.Engine = engine.Assemble(cl, hs)
+
+		h, err := Open(sh, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.trivyScanner = newTrivyFakeScanner()
+		h.trivyLocation = time.UTC
+		h.initTrivy(context.Background())
+
+		// Block only the Trivy collector's local inventory (not recoverForStart/backups cleanup).
+		blockingLocal := newTrivySyncHost(localID)
+		blockingLocal.invEntered = localInvEntered
+		blockingLocal.blockInv = localBlockInv
+		h.trivyCol.local.Inventory.Docker = blockingLocal
+
+		// Track whether either store closes while the collector is still blocked in inventory/remote.
+		var storeClosedEarly atomic.Bool
+		workerDone := make(chan struct{})
+		go func() {
+			defer close(workerDone)
+			// Wait until collector enters local inventory.
+			<-localInvEntered
+			// Probe the cluster store and environment store while Close() is waiting to join!
+			// They must remain open until stopTrivy() finishes joining.
+			if _, err := h.cluster.store.Checks(context.Background()); errors.Is(err, state.ErrClosed) {
+				storeClosedEarly.Store(true)
+			}
+			if _, err := h.runtimes[env].deployment.Store.Checks(context.Background()); errors.Is(err, state.ErrClosed) {
+				storeClosedEarly.Store(true)
+			}
+		}()
+
+		if err := h.Start(context.Background()); err != nil {
+			releaseInv()
+			releaseRemote()
+			h.Close()
+			t.Fatal(err)
+		}
+		waitEvent(t, workerDone, "inventory entry probe")
+
+		// Release local inventory so collector proceeds into the blocking remote HTTP call, then start Close().
+		releaseInv()
+		waitEvent(t, remoteEntered, "remote dial entry")
+
+		closeDone := make(chan struct{})
+		go func() {
+			defer close(closeDone)
+			h.Close()
+		}()
+		synctest.Wait()
+
+		// Close must cancel the remote dial context and join both workers before closing stores.
+		waitEvent(t, closeDone, "Host.Close")
+		if storeClosedEarly.Load() {
+			t.Fatal("a store closed before Trivy workers stopped")
+		}
+		if _, err := h.cluster.store.Checks(context.Background()); !errors.Is(err, state.ErrClosed) {
+			t.Fatalf("cluster store after Host.Close = %v, want state.ErrClosed", err)
+		}
+		if _, err := h.runtimes[env].deployment.Store.Checks(context.Background()); !errors.Is(err, state.ErrClosed) {
+			t.Fatalf("env store after Host.Close = %v, want state.ErrClosed", err)
+		}
+
+		// Also verify Close blocks store closure while a worker's Inventory refuses to exit until released.
+		local2 := newTrivySyncHost(localID)
+		invBlocked2 := make(chan struct{}, 2)
+		invRelease2 := make(chan struct{})
+		release2 := sync.OnceFunc(func() { close(invRelease2) })
+		defer release2()
+		uninterruptible := &uninterruptibleInvHost{
+			trivySyncHost: local2,
+			entered:       invBlocked2,
+			release:       invRelease2,
+		}
+		hs2, err := engine.HostsOf("box", map[string]engine.Host{"box": local2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sh2, f2 := hostedFile(t, env)
+		f2.Server = "box"
+		f2.Cluster.Trivy = &trivy.Config{Hour: hour}
+		sh2.Engine = engine.Assemble(&trivyTestCluster{
+			nodes: []engine.Node{{ID: localID, Hostname: "box", Role: "manager", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "box"}}},
+		}, hs2)
+		h2, err := Open(sh2, f2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h2.trivyScanner = newTrivyFakeScanner()
+		h2.trivyLocation = time.UTC
+		h2.initTrivy(context.Background())
+		h2.trivyCol.local.Inventory.Docker = uninterruptible
+		if err := h2.Start(context.Background()); err != nil {
+			release2()
+			h2.Close()
+			t.Fatal(err)
+		}
+		waitEvent(t, invBlocked2, "uninterruptible inventory entry")
+
+		closeDone2 := make(chan struct{})
+		go func() {
+			defer close(closeDone2)
+			h2.Close()
+		}()
+		synctest.Wait()
+
+		// While the Trivy collector is still running, Close MUST NOT have closed the cluster or env stores!
+		if _, err := h2.cluster.store.Checks(context.Background()); errors.Is(err, state.ErrClosed) {
+			release2()
+			<-closeDone2
+			t.Fatal("cluster store closed before Trivy collector joined")
+		}
+		if _, err := h2.runtimes[env].deployment.Store.Checks(context.Background()); errors.Is(err, state.ErrClosed) {
+			release2()
+			<-closeDone2
+			t.Fatal("environment store closed before Trivy collector joined")
+		}
+		release2()
+		waitEvent(t, closeDone2, "Host.Close after worker release")
+	})
+}
+
+type uninterruptibleInvHost struct {
+	*trivySyncHost
+	shouldBlock func() bool
+	entered     chan struct{}
+	release     chan struct{}
+}
+
+func (u *uninterruptibleInvHost) InventoryContainers(context.Context) ([]engine.InventoryContainer, error) {
+	if u.shouldBlock != nil && !u.shouldBlock() {
+		return []engine.InventoryContainer{}, nil
+	}
+	select {
+	case u.entered <- struct{}{}:
+	default:
+	}
+	<-u.release
+	return []engine.InventoryContainer{}, nil
+}
+
+func TestBlockedScannerDoesNotDelayDeployOrChecks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		env := scope.ID{Project: "shop", Environment: "prod"}
+		sh, f := hostedFile(t, env)
+		hour := trivy.Hour((trivy.Now().UTC().Hour() + 1) % 24)
+		f.Server = "box"
+		f.Cluster.Trivy = &trivy.Config{Hour: hour}
+
+		const localID = "node1aaaaaaaaaaaaaaaaaaaa"
+		local := newTrivySyncHost(localID)
+		local.setRunning("ctr-local", trivyImgA, swarmLabels(env, "api", "web", "svc-web", "shop-prod-api-web", "task-1"))
+
+		cl := &trivyTestCluster{
+			nodes:    []engine.Node{{ID: localID, Hostname: "box", Role: "manager", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "box"}}},
+			services: map[string]engine.ServiceSnapshot{"shop-prod-api-web": serviceSnap("svc-web", "shop-prod-api-web")},
+		}
+		hs, err := engine.HostsOf("box", map[string]engine.Host{"box": local})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sh.Engine = engine.Assemble(cl, hs)
+		sh.Collector = metrics.New(fixedHost{metrics.Host{Mounts: []metrics.Mount{{Path: "/", Total: 100, Available: 80}}}}, local)
+		cutoverSample(t, sh.Collector)
+
+		scanner := newTrivyFakeScanner()
+		scanner.blockScan = make(chan struct{})
+		scanner.scanEntered = make(chan string, 4)
+		releaseScan := sync.OnceFunc(func() { close(scanner.blockScan) })
+		defer releaseScan()
+
+		h, err := Open(sh, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			releaseScan()
+			h.Close()
+		}()
+
+		manifestJSON := `{"project":"shop","network":"overlay","apps":{"api":{"kind":"image","image":"example/api:v1","roles":{"web":{"health":{"test":["CMD","true"]}}}}}}`
+		recordStoredReleases(t, h.runtimes[env].deployment.Store, "r1", manifestJSON, []state.Binding{
+			{App: "api", Role: "web", Unit: 1, Name: "shop-prod-api-web", ServiceID: "svc-web"},
+		})
+
+		h.trivyScanner = scanner
+		h.trivyLocation = time.UTC
+		if err := h.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+
+		// Trigger the daily slot so the scanner blocks inside Scan().
+		nextSlot, err := trivy.Next(hour, time.UTC, trivy.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := trivy.WaitUntil(context.Background(), nextSlot); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+
+		select {
+		case gotImg := <-scanner.scanEntered:
+			if gotImg != trivyImgA {
+				t.Fatalf("blocked scan image = %s, want %s", gotImg, trivyImgA)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for scanner to block in Scan")
+		}
+
+		// While the scanner is blocked:
+		// 1. Deploy lock is free and a deploy admission + finish completes immediately.
+		store := h.runtimes[env].deployment.Store
+		op, _, err := store.Admit(context.Background(), state.Admission{
+			RequestID:     "deploy-while-scan-blocked",
+			ActorID:       "admin",
+			Kind:          "deploy",
+			App:           "api",
+			PublicRequest: []byte(`{}`),
+		})
+		if err != nil {
+			t.Fatalf("deploy Admit blocked while scanner blocked: %v", err)
+		}
+		if err := store.Finish(context.Background(), op.ID, state.Outcome{State: "succeeded"}); err != nil {
+			t.Fatalf("deploy Finish failed while scanner blocked: %v", err)
+		}
+
+		// 2. Ordinary HTTP checks endpoint and cluster checks answer promptly while scanner is blocked.
+		w := serve(h, http.MethodGet, "/v1/projects/shop/environments/prod/checks", adminOf(f, 0), "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET checks while scanner blocked = %d %s, want 200", w.Code, w.Body.String())
+		}
+		var body bytes.Buffer
+		_ = json.NewEncoder(&body).Encode(map[string]any{"dry_run": true})
+		checks := h.cluster.checks(context.Background())
+		if len(checks) == 0 {
+			t.Fatal("cluster checks returned empty while scanner blocked")
+		}
+		for _, chk := range checks {
+			if strings.HasPrefix(chk.Name(), "memory") {
+				res := chk.Run(context.Background())
+				if res.State == "" {
+					t.Fatal("ordinary memory check produced empty state while scanner blocked")
+				}
+			}
+		}
+	})
+}

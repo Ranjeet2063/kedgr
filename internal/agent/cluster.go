@@ -17,6 +17,7 @@ import (
 	"kedgr/internal/metrics"
 	"kedgr/internal/monitor"
 	"kedgr/internal/state"
+	"kedgr/internal/trivy"
 )
 
 // The cluster store's owner, as the state package defines it.
@@ -36,9 +37,10 @@ type Cluster struct {
 	root        string
 	mu          sync.Mutex
 	remoteRoots map[string]string
-	mon         *monitor.Monitor
-	cancel      context.CancelFunc
-	done        chan struct{}
+	mon           *monitor.Monitor
+	trivySnapshot func() trivy.Checkpoint
+	cancel        context.CancelFunc
+	done          chan struct{}
 }
 
 // OpenCluster opens and claims the server state of a validated file.
@@ -275,6 +277,13 @@ func (c *Cluster) notifier(ctx context.Context) (monitor.Notifier, time.Duration
 		return nil, 0, nil
 	}
 	return notifiers, alerts.ReminderInterval(), nil
+}
+
+func (c *Cluster) kickTrivy() {
+	if c == nil || c.mon == nil {
+		return
+	}
+	c.mon.Kick("trivy:")
 }
 
 // Close stops the monitor before releasing its store.
