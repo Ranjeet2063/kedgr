@@ -800,7 +800,7 @@ func TestNodeUpgradeRefusedAheadOfTheAgent(t *testing.T) {
 	fake := newJoinClusterFake(t, joinNodeID)
 	mgr := &nodeFakeHost{
 		joinFakeHost:  &joinFakeHost{base: installedManagerBox(t, "ops@pg", "172.31.250.10"), isManager: true, fake: fake, nodeID: "nodepg0000000000000000001"},
-		agentProtocol: nodeproto.Protocol - 1, // agent at protocol 1, CLI at protocol 2 (same release version string!)
+		agentProtocol: nodeproto.Protocol - 1, // agent at protocol 2, CLI at protocol 3 (same release version string!)
 		serverDigest:  testNodeDigest,
 	}
 	box := makeExistingNodeBox(t, fake, joinNodeID, strings.Repeat("a", 64))

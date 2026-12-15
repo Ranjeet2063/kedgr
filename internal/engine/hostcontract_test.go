@@ -77,35 +77,22 @@ func TestInProcessHostContract(t *testing.T) {
 // same daemon, reached with the node token.
 func TestRemoteHostContract(t *testing.T) {
 	sock := contractSocket(t)
-	runHostContract(t, func(t *testing.T) engine.Host { return contractNode(t, sock, nodeproto.Routes, "") })
+	runHostContract(t, func(t *testing.T) engine.Host { return contractNode(t, sock, nodeproto.Routes) })
 }
 
 // TestRemoteHostOneProtocolBehind runs the remote contract against a node that serves the routes of the protocol before
-// this one, as the agent's Host of such a node, so an agent can still use a node not yet upgraded. Compose and
-// LocalNetwork came with protocol 2: there the contract expects the behind node's refusal.
+// this one (protocol 2), so an agent can still use a node not yet upgraded. Protocol 2 already supports every Host
+// method including RunCompose and LocalNetwork; only Hosts.TrivyReport requires protocol 3.
 func TestRemoteHostOneProtocolBehind(t *testing.T) {
-	if nodeproto.Protocol != 2 {
+	if nodeproto.Protocol != 3 {
 		t.Fatalf("protocol %d: run the contract against the routes of protocol %d, and expect what it lacks", nodeproto.Protocol, nodeproto.Protocol-1)
 	}
 	sock := contractSocket(t)
-	runHostContract(t, func(t *testing.T) engine.Host { return contractNode(t, sock, protocol1Routes(t), "contract") })
+	runHostContract(t, func(t *testing.T) engine.Host { return contractNode(t, sock, nodeproto.Routes) })
 }
 
-// protocol1Routes is Routes without LocalNetwork's route, which protocol 2 added: the routes of protocol 1, which
-// fingerprintRoutes[1] in nodeproto pins.
-func protocol1Routes(t *testing.T) []nodeproto.Route {
-	t.Helper()
-	localNetwork := nodeproto.Route{Method: "GET", Version: "v1.44", Path: []string{"networks", "{id}"}, Scope: nodeproto.ScopeNetwork}
-	routes := slices.DeleteFunc(slices.Clone(nodeproto.Routes), func(r nodeproto.Route) bool { return reflect.DeepEqual(r, localNetwork) })
-	if len(routes) != len(nodeproto.Routes)-1 {
-		t.Fatalf("Routes holds LocalNetwork's route %d times, want once", len(nodeproto.Routes)-len(routes))
-	}
-	return routes
-}
-
-// contractNode serves node.Handler with routes over the daemon at sock and answers the remote Host that reaches it. With
-// behind set, it is the Host of a server of that name whose node speaks the protocol before this one.
-func contractNode(t *testing.T, sock string, routes []nodeproto.Route, behind string) engine.Host {
+// contractNode serves node.Handler with routes over the daemon at sock and answers the remote Host that reaches it.
+func contractNode(t *testing.T, sock string, routes []nodeproto.Route) engine.Host {
 	t.Helper()
 	allow, err := nodeproto.NewAllowlist(routes)
 	if err != nil {
@@ -124,21 +111,7 @@ func contractNode(t *testing.T, sock string, routes []nodeproto.Route, behind st
 	dial := func(ctx context.Context) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
 	}
-	if behind != "" {
-		return engine.NewBehindRemoteHostForTest(engine.Remote{NodeID: "contract", Token: token}, behind, dial)
-	}
 	return engine.NewRemoteHostForTest(engine.Remote{NodeID: "contract", Token: token}, dial)
-}
-
-// refusedAsBehind checks that err is the refusal of a node one protocol behind: Compose and LocalNetwork came with
-// protocol 2, so the contract expects it there in place of an answer.
-func refusedAsBehind(t *testing.T, what string, err error) {
-	t.Helper()
-	const text = "server contract runs an older kedgr node that cannot run Compose; upgrade it with kedgr setup"
-	var se *engine.ServerError
-	if !errors.As(err, &se) || se.Fault != engine.ServerBehind || err.Error() != text {
-		t.Errorf("%s on a node one protocol behind: %v, want %q", what, err, text)
-	}
 }
 
 // TestHostContractCoversEveryMethod checks that the contract's steps name every Host method, and nothing else.
@@ -188,7 +161,6 @@ type contract struct {
 	run      string // a running container, with the volume mounted and a port published
 	execID   string // an exec that ran in run and exited 0
 	once     string // a container that read a line, echoed it and exited 3
-	behind   bool   // the Host is of a node one protocol behind, which refuses Compose and LocalNetwork
 }
 
 // contractStep is one step of the suite: the Host methods it calls and what it checks. Steps run in order and share
@@ -222,7 +194,6 @@ func newContract(t *testing.T, sock string) *contract {
 func runHostContract(t *testing.T, host func(t *testing.T) engine.Host) {
 	c := newContract(t, contractSocket(t))
 	c.h = host(t)
-	_, c.behind = c.h.(interface{ ComposeRefusal() error })
 	runContractSteps(contractSteps(), func(s contractStep) bool {
 		return t.Run(strings.Join(s.methods, ","), func(t *testing.T) { s.run(t, c) })
 	})
@@ -290,11 +261,6 @@ func composeSteps() []contractStep {
 	return []contractStep{
 		{[]string{"RunCompose"}, func(t *testing.T, c *contract) {
 			dir := t.TempDir()
-			if c.behind {
-				_, _, err := c.h.RunCompose(c.ctx, engine.ComposeRun{Project: c.project, Dir: dir, Command: engine.ComposeConfig{}})
-				refusedAsBehind(t, "RunCompose", err)
-				return
-			}
 			if err := os.WriteFile(dir+"/compose.yaml", []byte(fmt.Sprintf(contractComposeFile, c.project, contractEnvironment)), 0600); err != nil {
 				t.Fatal(err)
 			}
@@ -380,11 +346,6 @@ func volumeSteps() []contractStep {
 			c.docker.must(t, "POST", "/networks/create", map[string]any{"Name": c.network, "Labels": c.labels}, nil)
 			if names, err := c.h.ProjectNetworks(c.ctx, c.project); err != nil || !slices.Equal(names, []string{c.network}) {
 				t.Errorf("ProjectNetworks = %v, %v, want [%s]", names, err, c.network)
-			}
-			if c.behind {
-				_, err := c.h.LocalNetwork(c.ctx, c.network)
-				refusedAsBehind(t, "LocalNetwork", err)
-				return
 			}
 			// A bridge network is the daemon's own, which a Compose project makes on its server.
 			if n, err := c.h.LocalNetwork(c.ctx, c.network); err != nil || n.Name != c.network || n.Driver != "bridge" || n.Scope != "local" || n.ID == "" {

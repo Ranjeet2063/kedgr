@@ -552,19 +552,16 @@ func TestComposeRemoveRunsOnTheAppsServer(t *testing.T) {
 	}
 }
 
-// behindHost is b's Host when b's node speaks the protocol before the agent's: it answers what that protocol serves, and
-// refuses Compose, as engine's Host of such a node does.
-type behindHost struct{ readsHost }
-
-func (behindHost) ComposeRefusal() error {
-	return &engine.ServerError{Server: "b", Fault: engine.ServerBehind}
-}
-
-// A Compose app placed on a server whose node is one protocol behind is refused with that server's fixed text before
-// anything changes: the deploy, its dry run, a restart, its dry run and the app's removal run no Compose command and read
-// nothing on either server. The text is public (4d).
-func TestComposeOnABehindNodeRefusesBeforeAnyChange(t *testing.T) {
-	const text = "server b runs an older kedgr node that cannot run Compose; upgrade it with kedgr setup"
+// A Compose app placed on a server whose node speaks an unsupported protocol (such as protocol 1 once the agent speaks
+// protocol 3) is refused with that server's fixed text before anything changes: the deploy, its dry run, a restart, its
+// dry run and the app's removal run no Compose command and read nothing on either server. The historical ServerBehind
+// message remains public for error-classification compatibility.
+func TestComposeOnAnUnsupportedNodeRefusesBeforeAnyChange(t *testing.T) {
+	const legacyBehind = "server b runs an older kedgr node that cannot run Compose; upgrade it with kedgr setup"
+	if !PublicMessage(legacyBehind) {
+		t.Fatalf("PublicMessage(%q) = false", legacyBehind)
+	}
+	const text = "server b runs a node this agent does not support"
 	if !PublicMessage(text) {
 		t.Fatalf("PublicMessage(%q) = false", text)
 	}
@@ -579,7 +576,7 @@ func TestComposeOnABehindNodeRefusesBeforeAnyChange(t *testing.T) {
 	if got := admitAndDrain(t, c, composeReq("deploy", composeFileOne, m)); got.State != "succeeded" {
 		t.Fatalf("deploy while b is current: %s %q", got.State, got.Err)
 	}
-	hs.by["b"] = behindHost{hs.by["b"].(readsHost)}
+	hs.fault["b"] = &engine.ServerError{Server: "b", Fault: engine.ServerUnsupported}
 	calls.mu.Lock()
 	calls.runs, calls.reads = nil, nil
 	calls.mu.Unlock()
@@ -915,16 +912,9 @@ func (execHost) Exec(context.Context, string, []string) (engine.ExecResult, erro
 	return engine.ExecResult{}, nil
 }
 
-// behindExecHost is b's Host when b's node is one protocol behind: it refuses Compose and still runs exec, which is Docker.
-type behindExecHost struct{ behindHost }
-
-func (behindExecHost) Exec(context.Context, string, []string) (engine.ExecResult, error) {
-	return engine.ExecResult{}, nil
-}
-
 // An exec into a Compose app placed on b runs in b's container, found on b's Docker, never in the agent's. When b cannot
 // be reached, at its lookup or when its container list gets no answer, the exec fails with b's text, never the agent's
-// "no running container". A node one protocol behind still serves the exec: it is Docker, not Compose (4d).
+// "no running container" (4d).
 func TestComposeExecRunsOnTheAppsServer(t *testing.T) {
 	runner := &fakeCompose{config: configOne, hashes: hashOne}
 	c, calls, m := remoteComposeController(t, runner)
@@ -950,12 +940,6 @@ func TestComposeExecRunsOnTheAppsServer(t *testing.T) {
 	if h, ok := target.host.(execHost); !ok || h.server != "b" {
 		t.Fatalf("exec host %+v, want b's", target.host)
 	}
-	b := hs.by["b"].(execHost)
-	hs.by["b"] = behindExecHost{behindHost(b)}
-	if target, err := c.execTarget(context.Background(), req); err != nil || target.container != "b-db-1" {
-		t.Fatalf("exec target on a node one protocol behind %+v: %v, want b's container", target, err)
-	}
-	hs.by["b"] = b
 	const want = "server b is unreachable"
 	calls.mu.Lock()
 	calls.failing = map[string]bool{"b ComposeContainers": true}
@@ -970,7 +954,7 @@ func TestComposeExecRunsOnTheAppsServer(t *testing.T) {
 }
 
 // A restart of a Compose app placed on b runs on b: b's Compose restarts the project, and the agent's own Compose runs
-// nothing. A node one protocol behind refuses it before any change (TestComposeOnABehindNodeRefusesBeforeAnyChange), and
+// nothing. An unsupported node refuses it before any change (TestComposeOnAnUnsupportedNodeRefusesBeforeAnyChange), and
 // a restart that gets no answer from b fails with b's text (TestComposeTransportFaultsCarryTheServersText) (4d).
 func TestComposeRestartRunsOnTheAppsServer(t *testing.T) {
 	runner := &fakeCompose{config: configOne, hashes: hashOne}

@@ -1,0 +1,233 @@
+package engine_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"kedgr/internal/engine"
+	"kedgr/internal/node"
+	"kedgr/internal/nodeproto"
+	"kedgr/internal/trivy"
+)
+
+type loopbackTrivyDocker struct {
+	mu         sync.Mutex
+	containers []engine.InventoryContainer
+	snapshots  map[string]engine.ContainerSnapshot
+	images     map[string]engine.Image
+}
+
+func (d *loopbackTrivyDocker) InventoryContainers(context.Context) ([]engine.InventoryContainer, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return slices.Clone(d.containers), nil
+}
+
+func (d *loopbackTrivyDocker) InspectContainer(_ context.Context, id string) (engine.ContainerSnapshot, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.snapshots[id], nil
+}
+
+func (d *loopbackTrivyDocker) InspectImage(_ context.Context, ref string) (engine.Image, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.images[ref], nil
+}
+
+func (d *loopbackTrivyDocker) setImage(containerID, imageID string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	labels := map[string]string{
+		"com.docker.swarm.service.id":   "svc1",
+		"com.docker.swarm.service.name": "shop_prod_api_web",
+		"com.docker.swarm.task.id":      "task1",
+		"kedgr.project":                 "shop",
+		"kedgr.environment":             "prod",
+		"kedgr.app":                     "api",
+		"kedgr.role":                    "web",
+	}
+	d.containers = []engine.InventoryContainer{{
+		ID:      containerID,
+		Image:   "registry.example/api:latest",
+		ImageID: imageID,
+		State:   "running",
+		Labels:  labels,
+	}}
+	d.snapshots = map[string]engine.ContainerSnapshot{
+		containerID: {ID: containerID, ImageID: imageID, State: "running", Running: true, Labels: labels},
+	}
+	d.images = map[string]engine.Image{imageID: {ID: imageID}}
+}
+
+type localNodeHost struct {
+	engine.Host
+	nodeID string
+}
+
+func (h localNodeHost) NodeID(context.Context) (string, error) { return h.nodeID, nil }
+
+// TestTrivyLoopbackExchange exercises a real authenticated node.Handler over
+// loopback TCP with engine.Hosts.TrivyReport: unauthorized refusal, valid
+// exchange, repeated reads without scans, and changed running image alongside
+// unchanged report.
+func TestTrivyLoopbackExchange(t *testing.T) {
+	const (
+		imgA = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		imgB = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	)
+	dockerInfoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1.44/info" {
+			io.WriteString(w, `{"Swarm":{"NodeID":"nodeworker1"}}`) //nolint:errcheck // Test fake Docker response.
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(dockerInfoSrv.Close)
+
+	token := []byte("loopback-trivy-node-token")
+	allow, err := nodeproto.NewAllowlist(nodeproto.Routes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	now := trivy.Now()
+	slot := now.Add(-2 * time.Hour).UTC().Truncate(time.Second)
+	finished := slot.Add(time.Minute)
+	reportA := trivy.Report{
+		Version:     1,
+		Server:      "worker-1",
+		NodeID:      "nodeworker1",
+		Slot:        slot,
+		Finished:    finished,
+		Next:        slot.Add(24 * time.Hour),
+		LastSuccess: finished,
+		Status:      trivy.Succeeded,
+		Images: []trivy.Image{{
+			ID:     imgA,
+			Owners: []trivy.Workload{{Project: "shop", Environment: "prod", App: "api", Role: "web", Kind: "image"}},
+			Findings: []trivy.Finding{{
+				Advisory:  "CVE-2026-0001",
+				Package:   "openssl",
+				Installed: "3.0.1",
+				Fixed:     "3.0.2",
+				Severity:  "CRITICAL",
+			}},
+		}},
+	}
+
+	var owners node.TrivyOwnership
+	var scans atomic.Int32
+	trivyDocker := &loopbackTrivyDocker{}
+	trivyDocker.setImage("c1", imgA)
+
+	f := node.File{
+		Listen:       "127.0.0.1:7711",
+		DockerSocket: node.DefaultDockerSocket,
+		TokenDigest:  nodeproto.TokenDigest(token),
+	}
+	dialDocker := func(ctx context.Context) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", dockerInfoSrv.Listener.Addr().String())
+	}
+	handler, err := node.Handler(f, allow, dialDocker, allowHostSample{}, engine.Compose{}, root, node.TrivyExchange{
+		Server:    "worker-1",
+		NodeID:    "nodeworker1",
+		Owners:    &owners,
+		Report:    func() trivy.Report { return reportA },
+		Docker:    trivyDocker,
+		Committed: node.ComposeCommitted(root),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeSrv := httptest.NewServer(handler)
+	t.Cleanup(nodeSrv.Close)
+
+	// Unauthorized request over HTTP is refused with 401.
+	own := trivy.Ownership{
+		Server: "worker-1",
+		NodeID: "nodeworker1",
+		Owners: []trivy.Owner{{
+			Workload:    trivy.Workload{Project: "shop", Environment: "prod", App: "api", Role: "web", Kind: "image"},
+			ServiceID:   "svc1",
+			ServiceName: "shop_prod_api_web",
+		}},
+	}
+	rawReq, _ := json.Marshal(own)
+	unauthResp, err := http.Post(nodeSrv.URL+nodeproto.TrivyPath, "application/json", bytes.NewReader(rawReq))
+	if err != nil {
+		t.Fatal(err)
+	}
+	unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthorized status = %d, want 401", unauthResp.StatusCode)
+	}
+
+	// Authenticated exchange via engine.Hosts.TrivyReport.
+	hs, err := engine.HostsOf("agent", map[string]engine.Host{"agent": localNodeHost{nodeID: "nodeagent1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs.RegisterForTest(engine.Remote{NodeID: "nodeworker1", Token: token}, func(ctx context.Context) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", nodeSrv.Listener.Addr().String())
+	})
+
+	rep1, inv1, err := hs.TrivyReport(t.Context(), "nodeworker1", own)
+	if err != nil {
+		t.Fatalf("first TrivyReport: %v", err)
+	}
+	if len(rep1.Images) != 1 || rep1.Images[0].ID != imgA || len(inv1.Pairs) != 1 || inv1.Pairs[0].ImageID != imgA {
+		t.Fatalf("first exchange rep=%+v inv=%+v", rep1, inv1)
+	}
+
+	// Change running image under the same service ID between exchanges without scanning.
+	trivyDocker.setImage("c2", imgB)
+	rep2, inv2, err := hs.TrivyReport(t.Context(), "nodeworker1", own)
+	if err != nil {
+		t.Fatalf("second TrivyReport: %v", err)
+	}
+	if len(rep2.Images) != 1 || rep2.Images[0].ID != imgA || !rep2.LastSuccess.Equal(reportA.LastSuccess) {
+		t.Fatalf("second report changed: %+v", rep2)
+	}
+	if len(inv2.Pairs) != 1 || inv2.Pairs[0].ImageID != imgB {
+		t.Fatalf("second inventory = %+v, want %s", inv2, imgB)
+	}
+	if scans.Load() != 0 {
+		t.Fatalf("scans = %d, want 0", scans.Load())
+	}
+
+	// Wrong server name is rejected by the live node over HTTP.
+	wrongServer := own
+	wrongServer.Server = "worker-2"
+	if _, _, err := hs.TrivyReport(t.Context(), "nodeworker1", wrongServer); err == nil {
+		t.Fatal("wrong server name accepted by live node")
+	}
+
+	// Protocol 2 peer refuses Trivy while keeping Compose and LocalNetwork.
+	p2Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == nodeproto.HelloPath {
+			io.WriteString(w, `{"protocol":2,"node_id":"nodep2"}`) //nolint:errcheck // Test fake protocol 2 node.
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(p2Srv.Close)
+	hs.RegisterForTest(engine.Remote{NodeID: "nodep2", Token: token}, func(ctx context.Context) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", p2Srv.Listener.Addr().String())
+	})
+	p2Own := trivy.Ownership{Server: "worker-2", NodeID: "nodep2", Owners: []trivy.Owner{}}
+	if _, _, err := hs.TrivyReport(t.Context(), "nodep2", p2Own); !errors.Is(err, engine.ErrTrivyUnsupported) {
+		t.Fatalf("protocol 2 TrivyReport = %v, want ErrTrivyUnsupported", err)
+	}
+}
