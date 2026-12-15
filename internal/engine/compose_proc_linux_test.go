@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+	"kedgr/internal/procgroup"
 )
 
 // The FIFO sends both PIDs only once the grandchild has started.
@@ -22,7 +23,7 @@ const processScript = `cat "$1" > /dev/null & echo "$$ $!" > "$0"; wait`
 
 func TestPrepareCommandSetsGroupAndParentDeathSignal(t *testing.T) {
 	cmd := exec.Command("true")
-	prepareCommand(cmd)
+	procgroup.Prepare(cmd)
 	if cmd.SysProcAttr == nil || !cmd.SysProcAttr.Setpgid || cmd.SysProcAttr.Pdeathsig != syscall.SIGKILL {
 		t.Fatalf("process attributes %+v", cmd.SysProcAttr)
 	}
