@@ -414,6 +414,13 @@ func TestClusterMonitorGetsSortedHostedEnvironments(t *testing.T) {
 	if got := hostedNames(nil); len(got) != 0 {
 		t.Errorf("hostedNames(nil) = %v, want empty", got)
 	}
+	// Project a-b sorts after a by Project name; string-sorting "a/x" and "a-b/x" reverses them.
+	if got := hostedNames([]Hosted{
+		{Project: "a-b", Environment: "x"},
+		{Project: "a", Environment: "x"},
+	}); !slices.Equal(got, []string{"a/x", "a-b/x"}) {
+		t.Errorf("hostedNames(a, a-b) = %v, want [a/x a-b/x]", got)
+	}
 	sh, f := hostedFile(t,
 		scope.ID{Project: "shop", Environment: "prod"},
 		scope.ID{Project: "blog", Environment: "prod"},

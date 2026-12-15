@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -304,12 +305,22 @@ func (c *Cluster) Close() {
 	}
 }
 
-// hostedNames returns project/environment of each hosted environment, sorted.
+// hostedNames returns project/environment of each hosted environment, sorted by
+// Project then Environment (not by the joined string).
 func hostedNames(envs []Hosted) []string {
-	out := make([]string, 0, len(envs))
+	ids := make([]scope.ID, 0, len(envs))
 	for _, h := range envs {
-		out = append(out, (scope.ID{Project: h.Project, Environment: h.Environment}).String())
+		ids = append(ids, scope.ID{Project: h.Project, Environment: h.Environment})
 	}
-	slices.Sort(out)
+	slices.SortFunc(ids, func(a, b scope.ID) int {
+		if n := strings.Compare(a.Project, b.Project); n != 0 {
+			return n
+		}
+		return strings.Compare(a.Environment, b.Environment)
+	})
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, id.String())
+	}
 	return out
 }

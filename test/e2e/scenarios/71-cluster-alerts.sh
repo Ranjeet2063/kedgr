@@ -50,12 +50,8 @@ ssh -M -S "$tunnel" -fNT -o BatchMode=yes -o ExitOnForwardFailure=yes \
   -R "$TG_LISTEN:$TG_LISTEN" -R "$HOOK_LISTEN:$HOOK_LISTEN" -R "$REG:$REG" "$server"
 
 peer="$PROJECT-two"
-# Sorted project names so server alert text matches Monitor.Hosted order.
-if [ "$PROJECT" '<' "$peer" ]; then
-  first=$PROJECT second=$peer
-else
-  first=$peer second=$PROJECT
-fi
+# peer is always PROJECT-two, so PROJECT sorts first by Project then Environment.
+first=$PROJECT second=$peer
 cfg="$private/cli.json"
 setup_on() {
   local project=$1; shift
