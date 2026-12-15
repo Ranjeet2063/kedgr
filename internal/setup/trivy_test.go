@@ -260,8 +260,8 @@ func TestSetupTrivyVerifiesBothArchitectures(t *testing.T) {
 	})
 
 	t.Run("real_sh", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("install script runs on Linux; Windows has no POSIX sh with tar and sha256sum")
+		if runtime.GOOS != "linux" {
+			t.Skip("requires Linux service scripts and coreutils")
 		}
 		for _, tool := range []string{"sh", "tar", "sha256sum"} {
 			if _, err := exec.LookPath(tool); err != nil {
