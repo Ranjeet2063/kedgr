@@ -25,27 +25,20 @@ const (
 	ReasonUnavailableStorage   = "unavailable storage"
 )
 
-// Local scanner failure sentinels mapped to fixed report reasons until Slice 10
-// wires Slice 6's trivy.Err* sentinels into scannerReasonRules.
-var (
-	errPriority      = errors.New("trivy priority unavailable")
-	errDatabase      = errors.New("trivy database update failed")
-	errTimeout       = errors.New("trivy scan timed out")
-	errOutputLimit   = errors.New("trivy output limit exceeded")
-	errInvalidReport = errors.New("trivy report invalid")
-	errInvocation    = errors.New("trivy invocation failed")
-)
-
+// Map trivy.Runner sentinel errors to the nine fixed report reasons in
+// internal/trivy/types.go. ErrInvocation maps to ReasonInvalidReport so
+// binary/exec launch failures during Update remain distinct from ReasonDatabase.
 var scannerReasonRules = []struct {
 	target error
 	reason string
 }{
-	{target: errPriority, reason: ReasonPriority},
-	{target: errDatabase, reason: ReasonDatabase},
-	{target: errTimeout, reason: ReasonTimeout},
-	{target: errOutputLimit, reason: ReasonOutputLimit},
-	{target: errStorage, reason: ReasonUnavailableStorage},
-	{target: errInvalidReport, reason: ReasonInvalidReport},
+	{target: trivy.ErrPriority, reason: ReasonPriority},
+	{target: trivy.ErrDatabase, reason: ReasonDatabase},
+	{target: trivy.ErrTimeout, reason: ReasonTimeout},
+	{target: trivy.ErrOutputLimit, reason: ReasonOutputLimit},
+	{target: trivy.ErrStorage, reason: ReasonUnavailableStorage},
+	{target: trivy.ErrInvalidReport, reason: ReasonInvalidReport},
+	{target: trivy.ErrInvocation, reason: ReasonInvalidReport},
 }
 
 // Scanner updates the Trivy vulnerability database and scans immutable local
@@ -54,6 +47,15 @@ type Scanner interface {
 	Update(context.Context) error
 	Scan(context.Context, string) ([]trivy.Finding, error)
 }
+
+type tempCleaner interface {
+	CleanTemp() error
+}
+
+var (
+	_ Scanner     = trivy.Runner{}
+	_ tempCleaner = trivy.Runner{}
+)
 
 // Worker runs daily local image scans on one server and publishes immutable
 // snapshots of its latest committed report.
@@ -66,20 +68,37 @@ type Worker struct {
 	Scanner   Scanner
 	Dir       string
 
+	initMu      sync.Mutex
 	mu          sync.RWMutex
 	initialized bool
 	claimed     time.Time
 	snapshot    trivy.Report
 }
 
-// Run reclaims abandoned scanner temporary files, initializes the latest
-// snapshot, and executes scheduled daily scans until ctx is cancelled.
+// Load synchronously reclaims abandoned scanner temporary files, loads any
+// persisted state record, converts an interrupted running record to failed
+// coverage, and publishes the initial snapshot before Run or collection starts.
+// Subsequent calls after a successful Load are no-ops.
+func (w *Worker) Load(now time.Time) error {
+	if now.IsZero() {
+		return errInvalidRecord
+	}
+	daily, err := trivy.Daily(w.Config.Hour, w.Location)
+	if err != nil {
+		return err
+	}
+	w.ensureLoaded(daily, now)
+	return nil
+}
+
+// Run ensures the worker is loaded and executes scheduled daily scans until
+// ctx is cancelled.
 func (w *Worker) Run(ctx context.Context) {
 	daily, err := trivy.Daily(w.Config.Hour, w.Location)
 	if err != nil {
 		return
 	}
-	w.init(daily, trivy.Now())
+	w.ensureLoaded(daily, trivy.Now())
 
 	for {
 		next := daily.Next(trivy.Now())
@@ -135,10 +154,27 @@ func (w *Worker) setState(claimed time.Time, report trivy.Report) {
 	w.mu.Unlock()
 }
 
+func (w *Worker) ensureLoaded(daily schedule.Schedule, now time.Time) {
+	w.initMu.Lock()
+	defer w.initMu.Unlock()
+	if w.isInitialized() {
+		return
+	}
+	w.init(daily, now)
+}
+
+func (w *Worker) cleanScannerTemp() error {
+	cleaner, ok := w.Scanner.(tempCleaner)
+	if !ok {
+		return nil
+	}
+	return cleaner.CleanTemp()
+}
+
 func (w *Worker) init(daily schedule.Schedule, now time.Time) {
 	now = now.UTC()
 	next := daily.Next(now)
-	reclaimErr := reclaimScannerTemp(w.Dir)
+	reclaimErr := w.cleanScannerTemp()
 	rec, loadErr := loadRecord(w.Dir, now)
 
 	switch {
@@ -240,9 +276,7 @@ func (w *Worker) runSlot(ctx context.Context, slot time.Time) error {
 		return err
 	}
 	slot = slot.UTC().Truncate(time.Minute)
-	if !w.isInitialized() {
-		w.init(daily, trivy.Now())
-	}
+	w.ensureLoaded(daily, trivy.Now())
 	if !slot.After(w.lastClaimed()) {
 		return nil
 	}
@@ -344,7 +378,7 @@ func (w *Worker) runSlot(ctx context.Context, slot time.Time) error {
 		return finishSuccess([]trivy.Image{})
 	}
 	if w.Scanner == nil {
-		return finishFailure(ReasonInvalidReport, errInvocation)
+		return finishFailure(ReasonInvalidReport, trivy.ErrInvocation)
 	}
 
 	if err := w.Scanner.Update(slotCtx); err != nil {
@@ -364,7 +398,7 @@ func (w *Worker) runSlot(ctx context.Context, slot time.Time) error {
 			return finishFailure(classifyContextError(err), err)
 		}
 		if findings == nil {
-			return finishFailure(ReasonInvalidReport, errInvalidReport)
+			return finishFailure(ReasonInvalidReport, trivy.ErrInvalidReport)
 		}
 		scanned = append(scanned, trivy.Image{
 			ID:       target.ImageID,

@@ -18,7 +18,6 @@ import (
 
 const (
 	stateFileName  = "state.json"
-	scannerTmpDir  = "tmp"
 	maxRecordBytes = trivy.MaxReportBytes + 4096
 )
 
@@ -178,30 +177,4 @@ func syncDir(dir string) error {
 		return syncErr
 	}
 	return closeErr
-}
-
-// reclaimScannerTemp deletes only abandoned entries beneath <dir>/tmp,
-// leaving persistent cache, state and outside directories untouched.
-func reclaimScannerTemp(dir string) error {
-	if dir == "" {
-		return errStorage
-	}
-	tmpRoot := filepath.Join(dir, scannerTmpDir)
-	info, err := os.Lstat(tmpRoot)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err != nil || !info.IsDir() {
-		return errStorage
-	}
-	entries, err := os.ReadDir(tmpRoot)
-	if err != nil {
-		return errStorage
-	}
-	for _, entry := range entries {
-		if err := fsretry.RemoveAll(filepath.Join(tmpRoot, entry.Name())); err != nil {
-			return errStorage
-		}
-	}
-	return nil
 }
