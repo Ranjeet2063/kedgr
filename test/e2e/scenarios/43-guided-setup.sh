@@ -119,7 +119,7 @@ keep_failure() {
   [ -f "$f" ] || continue
   if ! awk '
    BEGIN { secret = "API_KEY|GEN_PASS|REG_PASS" }
-   /^(ok|changed|would_change|skipped|failed|[|\/\\-]) +(connect|check|docker|swarm|network|user|binary|key|token|config|service|cli_config|cli_token|verify|cli_key)( |$)/ {
+   /^(ok|changed|would_change|skipped|failed|[|\/\\-]) +(connect|check|docker|swarm|network|user|binary|trivy|key|token|config|service|cli_config|cli_token|verify|cli_key)( |$)/ {
     t = ""; if (match($0, /\([0-9]+\.[0-9]s\)$/)) t = " " substr($0, RSTART, RLENGTH); print $1, $2 t; next }
    $0 ~ ("^Value of (" secret ")( |:|$)") {
     match($0, "(" secret ")"); print "Value of", substr($0, RSTART, RLENGTH); next }
@@ -183,7 +183,7 @@ fi
 screen="$private/fresh/token.txt"
 # Preserve only the setup step names and status words from the real terminal frame.
 mkdir -p "$LOG/tui-guided-setup" || exit 1
-awk '/^admin token for / { exit } /^(ok|changed|would_change|skipped|failed) +(connect|check|docker|swarm|network|user|binary|key|token|config|service|cli_config|cli_token|verify|cli_key) / { print $1, $2 }' "$screen" > "$LOG/tui-guided-setup/setup-frame.txt"
+awk '/^admin token for / { exit } /^(ok|changed|would_change|skipped|failed) +(connect|check|docker|swarm|network|user|binary|trivy|key|token|config|service|cli_config|cli_token|verify|cli_key) / { print $1, $2 }' "$screen" > "$LOG/tui-guided-setup/setup-frame.txt"
 if [ ! -s "$LOG/tui-guided-setup/setup-frame.txt" ]; then fail "setup frame" "no terminal step lines captured"; exit 1; fi
 if ! grep -Fxq 'ok docker' "$LOG/tui-guided-setup/setup-frame.txt"; then fail "setup frame" "docker step was not ok"; exit 1; fi
 while IFS= read -r line; do printf '  frame %s\n' "$line"; done < "$LOG/tui-guided-setup/setup-frame.txt"

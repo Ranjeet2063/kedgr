@@ -7,6 +7,7 @@ pg
   ✓ user        kedgr, in the docker group
   ✓ binary      this CLI (v0.0.1-test) is installed
   ✓ label       kedgr.server=pg tier=db
+  ✓ trivy       scans are off
   ✓ key         the key and the state directory are in place
   ✓ token       the tokens of /etc/kedgr/agent.json are kept
   ✓ config      updated /etc/kedgr/agent.json (listen 192.168.50.5:7710, 1 environment)
@@ -28,6 +29,7 @@ api1
   ✓ network     todo-prod carries traffic to pg (encrypted)
   ✓ label       kedgr.server=api1
   ✓ rotate      no join token was used
+  ✓ trivy       scans are off
   ✓ node        kedgr-node is current
   ✓ verify      the agent sees api1: ready, active, node current
 setup of todo/prod on pg, api1: done

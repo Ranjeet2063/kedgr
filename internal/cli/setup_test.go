@@ -578,7 +578,7 @@ func TestSetupResolvesTheHostFromTheEnvironmentManifest(t *testing.T) {
 		for _, st := range report.Steps {
 			names = append(names, st.Step)
 		}
-		want := []string{"connect", "check", "docker", "user", "binary", "cluster", "preflight", "placement", "swarm", "network", "label", "rotate", "node", "verify"}
+		want := []string{"connect", "check", "docker", "user", "binary", "cluster", "preflight", "placement", "swarm", "network", "label", "rotate", "trivy", "node", "verify"}
 		if !slices.Equal(names, want) {
 			t.Fatalf("worker steps = %v, want %v", names, want)
 		}
@@ -618,6 +618,7 @@ func TestSetupTextOutputOfASetUpServer(t *testing.T) {
 		"✓ network     p5net (attachable overlay)\n" +
 		"✓ user        kedgr, in the docker group\n" +
 		"✓ binary      this CLI (v0.0.1-test) is installed\n" +
+		"✓ trivy       scans are off\n" +
 		"✓ key         the key and the state directory are in place\n" +
 		"✓ token       the tokens of /etc/kedgr/agent.json are kept\n" +
 		"✓ config      /etc/kedgr/agent.json (listen 172.31.250.10:7710, 1 environment)\n" +
@@ -747,7 +748,7 @@ func TestSetupJSONHasTheTokenAndTheNextSteps(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &got); err != nil {
 		t.Fatalf("%v:\n%s", err, out)
 	}
-	if !got.OK || !strings.HasPrefix(got.Token, "bty.shop.p5.") || strings.Count(out, got.Token) != 1 || len(got.NextSteps) != 5 || len(got.Steps) != 15 {
+	if !got.OK || !strings.HasPrefix(got.Token, "bty.shop.p5.") || strings.Count(out, got.Token) != 1 || len(got.NextSteps) != 5 || len(got.Steps) != 16 {
 		t.Fatalf("report = %+v", got)
 	}
 	if !strings.Contains(got.NextSteps[0], "run the same kedgr setup command again") {
@@ -1080,13 +1081,13 @@ func TestSetupJSON(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &got); err != nil {
 		t.Fatalf("%v:\n%s", err, out)
 	}
-	if got.Environment != "p5" || got.Target != "ops@s1" || !got.DryRun || !got.OK || len(got.Steps) != 15 || got.Token != "" {
+	if got.Environment != "p5" || got.Target != "ops@s1" || !got.DryRun || !got.OK || len(got.Steps) != 16 || got.Token != "" {
 		t.Fatalf("report = %+v", got)
 	}
 	if s := got.Steps[2]; s.Step != "docker" || s.Status != "would_change" || s.Detail == "" {
 		t.Fatalf("docker step = %+v", s)
 	}
-	if s := got.Steps[13]; s.Step != "verify" || s.Status != "skipped" {
+	if s := got.Steps[14]; s.Step != "verify" || s.Status != "skipped" {
 		t.Fatalf("verify step = %+v", s)
 	}
 }

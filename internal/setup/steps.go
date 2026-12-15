@@ -244,14 +244,14 @@ type Step struct {
 // Steps is every step of setup, in order: the server is prepared, the environment installed, the CLI configured, and the
 // agent verified before the key copy is offered.
 func Steps() []Step {
-	return slices.Concat(PrepareSteps(), InstallSteps(),
+	return slices.Concat(PrepareSteps(), []Step{{"trivy", trivyStep}}, InstallSteps(),
 		[]Step{{"cli_config", cliConfigStep}, {"cli_token", tokenStoreStep}, VerifyStep(), {"cli_key", keyCopyStep}})
 }
 
 // AgentSteps is Steps with the Swarm node label step placed after binary (once Swarm is active and the helper binary is
 // staged, and before install steps mutate state or config).
 func AgentSteps() []Step {
-	return slices.Concat(PrepareSteps(), []Step{LabelStep()}, InstallSteps(),
+	return slices.Concat(PrepareSteps(), []Step{LabelStep(), {"trivy", trivyStep}}, InstallSteps(),
 		[]Step{{"cli_config", cliConfigStep}, {"cli_token", tokenStoreStep}, VerifyStep(), {"cli_key", keyCopyStep}})
 }
 
@@ -270,6 +270,7 @@ func NodeSteps() []Step {
 		{"network", nodeNetworkStep},
 		{"label", nodeLabelStep},
 		{"rotate", nodeRotateStep},
+		{"trivy", trivyStep},
 		{"node", nodeStep},
 		{"verify", nodeVerifyStep},
 	}

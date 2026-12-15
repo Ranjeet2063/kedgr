@@ -27,10 +27,15 @@ func stepNames(steps []Step) []string {
 // Setup's steps are composed from named lists that a move reuses, and the composition keeps the order setup has always
 // run in: verify after cli_config and cli_token, cli_key last (plan-39 C39-13).
 func TestStepsOrderUnchanged(t *testing.T) {
-	want := []string{"connect", "check", "docker", "swarm", "network", "user", "binary", "key", "token", "config", "service",
+	want := []string{"connect", "check", "docker", "swarm", "network", "user", "binary", "trivy", "key", "token", "config", "service",
 		"cli_config", "cli_token", "verify", "cli_key"}
 	if got := stepNames(Steps()); !slices.Equal(got, want) {
 		t.Fatalf("steps %v, want %v", got, want)
+	}
+	wantAgent := []string{"connect", "check", "docker", "swarm", "network", "user", "binary", "label", "trivy", "key", "token", "config", "service",
+		"cli_config", "cli_token", "verify", "cli_key"}
+	if got := stepNames(AgentSteps()); !slices.Equal(got, wantAgent) {
+		t.Fatalf("agent steps %v, want %v", got, wantAgent)
 	}
 	lists := map[string][]string{
 		"probe":     stepNames(ProbeSteps()),
@@ -54,7 +59,7 @@ func TestStepsOrderUnchanged(t *testing.T) {
 }
 
 func TestNodeStepOrder(t *testing.T) {
-	want := []string{"connect", "check", "docker", "user", "binary", "cluster", "preflight", "placement", "swarm", "network", "label", "rotate", "node", "verify"}
+	want := []string{"connect", "check", "docker", "user", "binary", "cluster", "preflight", "placement", "swarm", "network", "label", "rotate", "trivy", "node", "verify"}
 	if got := stepNames(NodeSteps()); !slices.Equal(got, want) {
 		t.Fatalf("node steps = %v, want %v", got, want)
 	}

@@ -72,6 +72,13 @@ func cloneTrivyConfig(cfg *trivy.Config) *trivy.Config {
 	return &copy
 }
 
+func trivyConfigEqual(a, b *trivy.Config) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Hour == b.Hour
+}
+
 // TrivyConfig returns the resolved scanner configuration for this session, or nil when disabled or unresolved.
 func (s *Session) TrivyConfig() *trivy.Config {
 	if !s.trivyResolved {

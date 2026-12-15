@@ -350,7 +350,7 @@ func TestFreshServerSetsUpTheAgent(t *testing.T) {
 	if !ok {
 		t.Fatalf("setup failed: %+v", got)
 	}
-	want := "connect=ok check=ok docker=ok swarm=ok network=ok user=changed binary=changed key=changed token=changed config=changed service=changed cli_config=changed cli_token=skipped verify=ok cli_key=skipped"
+	want := "connect=ok check=ok docker=ok swarm=ok network=ok user=changed binary=changed trivy=ok key=changed token=changed config=changed service=changed cli_config=changed cli_token=skipped verify=ok cli_key=skipped"
 	if statuses(got) != want {
 		t.Fatalf("statuses = %s\nwant       %s", statuses(got), want)
 	}
@@ -473,7 +473,7 @@ func TestSetUpServerChangesNothingAndMakesNoToken(t *testing.T) {
 	if !ok {
 		t.Fatalf("failed: %+v", got)
 	}
-	if want := "connect=ok check=ok docker=ok swarm=ok network=ok user=ok binary=ok key=ok token=ok config=ok service=ok cli_config=ok cli_token=ok verify=ok cli_key=skipped"; statuses(got) != want {
+	if want := "connect=ok check=ok docker=ok swarm=ok network=ok user=ok binary=ok trivy=ok key=ok token=ok config=ok service=ok cli_config=ok cli_token=ok verify=ok cli_key=skipped"; statuses(got) != want {
 		t.Fatalf("statuses = %s", statuses(got))
 	}
 	for _, sc := range f.scripts() {
@@ -539,7 +539,7 @@ func TestNewTokenAddsOneAdminTokenAndKeepsTheOthers(t *testing.T) {
 	if !ok {
 		t.Fatalf("failed: %+v", got)
 	}
-	if want := "user=ok binary=ok key=ok token=changed config=changed service=changed"; !strings.Contains(statuses(got), want) {
+	if want := "user=ok binary=ok trivy=ok key=ok token=changed config=changed service=changed"; !strings.Contains(statuses(got), want) {
 		t.Fatalf("statuses = %s", statuses(got))
 	}
 	assertNoToken(t, f, got, s.Token)
@@ -573,7 +573,7 @@ func TestDryRunOfFreshServerSendsOnlyReads(t *testing.T) {
 	if !ok {
 		t.Fatalf("failed: %+v", got)
 	}
-	want := "connect=ok check=ok docker=ok swarm=ok network=ok user=would_change binary=would_change key=would_change token=would_change config=would_change service=would_change cli_config=would_change cli_token=would_change verify=skipped cli_key=skipped"
+	want := "connect=ok check=ok docker=ok swarm=ok network=ok user=would_change binary=would_change trivy=ok key=would_change token=would_change config=would_change service=would_change cli_config=would_change cli_token=would_change verify=skipped cli_key=skipped"
 	if statuses(got) != want {
 		t.Fatalf("statuses = %s", statuses(got))
 	}
@@ -611,7 +611,7 @@ func TestDryRunOfSetUpServerOnlyReads(t *testing.T) {
 	f := setUpAgent(t, exe)
 	s := agentSession(t, f, exe, true, nil)
 	got, ok := runSteps(s)
-	if !ok || !strings.Contains(statuses(got), "user=ok binary=ok key=ok token=ok config=ok service=ok cli_config=would_change cli_token=skipped verify=skipped") {
+	if !ok || !strings.Contains(statuses(got), "user=ok binary=ok trivy=ok key=ok token=ok config=ok service=ok cli_config=would_change cli_token=skipped verify=skipped") {
 		t.Fatalf("got %s ok=%v", statuses(got), ok)
 	}
 	for _, sc := range f.scripts() {
