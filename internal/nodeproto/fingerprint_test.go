@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/tools/go/packages"
 
@@ -24,12 +25,14 @@ import (
 // that changes them updates the entry.
 var fingerprints = map[int]string{
 	1: "b53c108ad5405e6ed59cf1f2b4a0bd1ca2d593bb27a744bd8edfb64e6a59badb", // shipped with kedgr node in #473
-	2: "3748aa23ee5cce59c63c47fb292f529b46a0054ea60249219f7897e76861ad8b",
+	2: "3748aa23ee5cce59c63c47fb292f529b46a0054ea60249219f7897e76861ad8b", // shipped in v3.0.0
+	3: "cfc1bd574611bc380ee646fb17f5880a037781c5e4f2fca4f655756eea1ea702",
 }
 
 // fingerprintRoutes holds the Routes of each earlier protocol. The agent accepts a node one protocol behind, so Routes stays
 // a superset of fingerprintRoutes[Protocol-1]. Protocol 0 had no routes. Protocol 1's are the Routes that shipped with
-// kedgr node (#473); protocol 2 adds LocalNetwork's route and the node's Compose endpoint.
+// kedgr node (#473); protocol 2 adds LocalNetwork's route and the node's Compose endpoint; protocol 3 keeps protocol 2's
+// Docker routes and adds the node's Trivy exchange endpoint.
 var fingerprintRoutes = map[int][]nodeproto.Route{
 	0: nil,
 	1: {
@@ -100,17 +103,90 @@ var fingerprintRoutes = map[int][]nodeproto.Route{
 		// PullImage (fromImage) and ImportImage (fromSrc "-", repo, tag, and one changes key per instruction).
 		{Method: "POST", Version: "v1.44", Path: []string{"images", "create"}, Query: []string{"fromImage", "fromSrc", "repo", "tag", "changes"}, Scope: nodeproto.ScopeImageImport},
 	},
+	2: {
+		// Version and InspectImageContent: the one request without a version segment.
+		{Method: "GET", Path: []string{"version"}, Scope: nodeproto.ScopeRead},
+		// Info, NodeID, LoggingDriver.
+		{Method: "GET", Version: "v1.44", Path: []string{"info"}, Scope: nodeproto.ScopeRead},
+		// DiskUsage.
+		{Method: "GET", Version: "v1.44", Path: []string{"system", "df"}, Scope: nodeproto.ScopeRead},
+		// Events and LastContainerExitCode.
+		{Method: "GET", Version: "v1.44", Path: []string{"events"}, Query: []string{"since", "until", "filters"}, Scope: nodeproto.ScopeRead},
+		// PublishedPorts, Containers, ReplicaInventory, InventoryContainers, ComposeContainers.
+		{Method: "GET", Version: "v1.44", Path: []string{"containers", "json"}, Query: []string{"all", "filters"}, Scope: nodeproto.ScopeRead},
+		// ProjectNetworks.
+		{Method: "GET", Version: "v1.44", Path: []string{"networks"}, Query: []string{"filters"}, Scope: nodeproto.ScopeRead},
+		// ProjectVolumes.
+		{Method: "GET", Version: "v1.44", Path: []string{"volumes"}, Query: []string{"filters"}, Scope: nodeproto.ScopeRead},
+		// InventoryImages.
+		{Method: "GET", Version: "v1.44", Path: []string{"images", "json"}, Query: []string{"all"}, Scope: nodeproto.ScopeRead},
+
+		// FillReplicaDetails, InspectContainer, InspectContainerHealth, InspectContainerDetail, DiagnoseContainer, ContainerEnv,
+		// and Open before it reads the logs.
+		{Method: "GET", Version: "v1.44", Path: []string{"containers", "{id}", "json"}, Scope: nodeproto.ScopeContainer},
+		// Stats.
+		{Method: "GET", Version: "v1.44", Path: []string{"containers", "{id}", "stats"}, Query: []string{"stream", "one-shot"}, Scope: nodeproto.ScopeContainer},
+		// ContainerLogs, and Open for LogTail and the log readers.
+		{Method: "GET", Version: "v1.44", Path: []string{"containers", "{id}", "logs"}, Query: []string{"stdout", "stderr", "timestamps", "tail", "follow", "since"}, Scope: nodeproto.ScopeContainer},
+		// StartContainer.
+		{Method: "POST", Version: "v1.44", Path: []string{"containers", "{id}", "start"}, Scope: nodeproto.ScopeContainer},
+		// StopContainer.
+		{Method: "POST", Version: "v1.44", Path: []string{"containers", "{id}", "stop"}, Query: []string{"t"}, Scope: nodeproto.ScopeContainer},
+		// WaitContainer.
+		{Method: "POST", Version: "v1.44", Path: []string{"containers", "{id}", "wait"}, Query: []string{"condition"}, Scope: nodeproto.ScopeContainer},
+		// RemoveContainer.
+		{Method: "DELETE", Version: "v1.44", Path: []string{"containers", "{id}"}, Query: []string{"force"}, Scope: nodeproto.ScopeContainer},
+		// Attach, AttachStream and AttachSession.
+		{Method: "POST", Version: "v1.44", Path: []string{"containers", "{id}", "attach"}, Query: []string{"stream", "stdin", "stdout", "stderr"}, Upgrade: true, Scope: nodeproto.ScopeContainer},
+		// ResizeContainer.
+		{Method: "POST", Version: "v1.44", Path: []string{"containers", "{id}", "resize"}, Query: []string{"h", "w"}, Scope: nodeproto.ScopeContainer},
+		// Exec, ExecDiscard, ExecStream and StartExecSession create the exec.
+		{Method: "POST", Version: "v1.44", Path: []string{"containers", "{id}", "exec"}, Scope: nodeproto.ScopeContainer},
+
+		// Exec, ExecDiscard and ExecStream without stdin start the exec without an upgrade; StartExecSession upgrades.
+		{Method: "POST", Version: "v1.44", Path: []string{"exec", "{id}", "start"}, Upgrade: true, Scope: nodeproto.ScopeExec},
+		// ExecExitCode and ExecRunning.
+		{Method: "GET", Version: "v1.44", Path: []string{"exec", "{id}", "json"}, Scope: nodeproto.ScopeExec},
+		// ResizeExec.
+		{Method: "POST", Version: "v1.44", Path: []string{"exec", "{id}", "resize"}, Query: []string{"h", "w"}, Scope: nodeproto.ScopeExec},
+
+		// LocalNetwork (added in protocol 2).
+		{Method: "GET", Version: "v1.44", Path: []string{"networks", "{id}"}, Scope: nodeproto.ScopeNetwork},
+
+		// VolumeExists (and so CreateVolume), VolumeLabels, InspectVolume.
+		{Method: "GET", Version: "v1.44", Path: []string{"volumes", "{id}"}, Scope: nodeproto.ScopeVolume},
+		// RemoveVolume.
+		{Method: "DELETE", Version: "v1.44", Path: []string{"volumes", "{id}"}, Scope: nodeproto.ScopeVolume},
+
+		// InspectImage, and InspectImageContent on a daemon older than API 1.48.
+		{Method: "GET", Version: "v1.44", Path: []string{"images", "{id}", "json"}, Scope: nodeproto.ScopeImage},
+		// InspectImageContent on API 1.48 or later, which reports manifests.
+		{Method: "GET", Version: "v1.48", Path: []string{"images", "{id}", "json"}, Query: []string{"manifests"}, Scope: nodeproto.ScopeImage},
+		// RemoveImageRef and RemoveUnusedImage.
+		{Method: "DELETE", Version: "v1.44", Path: []string{"images", "{id}"}, Scope: nodeproto.ScopeImage},
+		// ResolveImage.
+		{Method: "GET", Version: "v1.44", Path: []string{"distribution", "{id}", "json"}, Scope: nodeproto.ScopeImage},
+
+		// CreateContainer.
+		{Method: "POST", Version: "v1.44", Path: []string{"containers", "create"}, Query: []string{"name"}, Scope: nodeproto.ScopeCreateContainer},
+		// CreateVolume.
+		{Method: "POST", Version: "v1.44", Path: []string{"volumes", "create"}, Scope: nodeproto.ScopeCreateVolume},
+		// PullImage (fromImage) and ImportImage (fromSrc "-", repo, tag, and one changes key per instruction).
+		{Method: "POST", Version: "v1.44", Path: []string{"images", "create"}, Query: []string{"fromImage", "fromSrc", "repo", "tag", "changes"}, Scope: nodeproto.ScopeImageImport},
+	},
 }
 
 // wireSample is one type the node and the agent exchange as JSON: its zero value, and a full value in which every field,
 // element and pointed-to value is non-zero.
 type wireSample struct{ zero, full any }
 
-// wireSamples are the JSON the node and the agent exchange: the node's answers, and since protocol 2 the Compose request
-// and its result.
+// wireSamples are the JSON the node and the agent exchange: the node's answers, protocol 2's Compose request and result,
+// and protocol 3's Trivy exchange request and response.
 func wireSamples() []wireSample {
 	f := func(v float64) *float64 { return &v }
 	u := func(v uint64) *uint64 { return &v }
+	ts := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	workload := nodeproto.TrivyWorkload{Project: "shop", Environment: "prod", App: "api", Role: "web", Kind: "image"}
 	return []wireSample{
 		{nodeproto.Hello{}, nodeproto.Hello{Protocol: 1, NodeID: "node-1"}},
 		{nodeproto.ErrorBody{}, nodeproto.ErrorBody{Fault: nodeproto.FaultRoute}},
@@ -129,13 +205,58 @@ func wireSamples() []wireSample {
 			DockerConfig: []byte(`{"auths":{}}`), NoFiles: true,
 		}},
 		{nodeproto.ComposeResult{}, nodeproto.ComposeResult{Exit: 3, Stdout: []byte("out"), Stderr: []byte("err")}},
+		{nodeproto.TrivyRequest{}, nodeproto.TrivyRequest{
+			Server: "worker-1",
+			NodeID: "node-1",
+			Owners: []nodeproto.TrivyOwner{{
+				Workload:       workload,
+				ServiceID:      "svc1",
+				ServiceName:    "shop_prod_api_web",
+				ComposeProject: "shop-prod-db",
+			}},
+		}},
+		{nodeproto.TrivyResponse{}, nodeproto.TrivyResponse{
+			Report: nodeproto.TrivyReport{
+				Version:     1,
+				Server:      "worker-1",
+				NodeID:      "node-1",
+				Slot:        ts,
+				Finished:    ts.Add(time.Minute),
+				Next:        ts.Add(24 * time.Hour),
+				LastSuccess: ts.Add(time.Minute),
+				Status:      "failed",
+				Reason:      "database",
+				Images: []nodeproto.TrivyImage{{
+					ID:     "sha256:" + strings.Repeat("a", 64),
+					Owners: []nodeproto.TrivyWorkload{workload},
+					Findings: []nodeproto.TrivyFinding{{
+						Advisory:  "CVE-2026-0001",
+						Package:   "openssl",
+						Installed: "3.0.1",
+						Fixed:     "3.0.2",
+						Severity:  "CRITICAL",
+					}},
+				}},
+			},
+			Inventory: nodeproto.TrivyInventory{
+				Server:     "worker-1",
+				NodeID:     "node-1",
+				ObservedAt: ts.Add(2 * time.Minute),
+				Pairs: []nodeproto.TrivyPair{{
+					Workload: workload,
+					ImageID:  "sha256:" + strings.Repeat("a", 64),
+				}},
+			},
+		}},
 	}
 }
 
 // specialEncodings lists, on purpose, each type inside a wire type that encoding/json does not encode by its fields and
 // kind alone: one with a MarshalJSON or MarshalText method, an encoding/json type such as json.Number, or an interface.
-// Its sample must then show every form its encoding takes. It is empty: no wire type holds one.
-var specialEncodings = map[reflect.Type]bool{}
+// Its sample must then show every form its encoding takes. time.Time encodes as RFC 3339 (zero and non-zero shown).
+var specialEncodings = map[reflect.Type]bool{
+	reflect.TypeFor[time.Time](): true,
+}
 
 func TestProtocolFingerprint(t *testing.T) {
 	want, ok := fingerprints[nodeproto.Protocol]

@@ -24,12 +24,13 @@ import (
 // DialFunc opens a connection to the node's Docker socket.
 type DialFunc func(ctx context.Context) (net.Conn, error)
 
-// Handler serves one node: token check, then HelloPath, HostPath, ComposePath, or a Docker request matched against the
+// Handler serves one node: token check, then HelloPath, HostPath, ComposePath, TrivyPath, or a Docker request matched against the
 // allowlist. composeRoot is nodeproto.ComposeRoot in production and a temp dir in tests. compose runs Compose against the
-// node's Docker socket: its Command, or ["docker","compose"] when it names none. Handler recovers what a node stopped
+// node's Docker socket: its Command, or ["docker","compose"] when it names none. scans is optional and serves TrivyPath.
+// Handler recovers what a node stopped
 // during a Compose request left under composeRoot before it returns, so before the node serves. When it cannot, it
 // returns errComposeSweep and no handler: the node must not serve with ownership recovery did not settle.
-func Handler(f File, allow nodeproto.Allowlist, docker DialFunc, host metrics.HostReader, compose engine.Compose, composeRoot string) (http.Handler, error) {
+func Handler(f File, allow nodeproto.Allowlist, docker DialFunc, host metrics.HostReader, compose engine.Compose, composeRoot string, scans TrivyReader) (http.Handler, error) {
 	if err := sweepComposeRoot(composeRoot); err != nil {
 		return nil, err
 	}
@@ -47,7 +48,7 @@ func Handler(f File, allow nodeproto.Allowlist, docker DialFunc, host metrics.Ho
 		// The proxy forwards bytes as Docker sent them; the transport must not ask for or undo compression.
 		DisableCompression: true,
 	}
-	n := &node{digest: []byte(f.TokenDigest), allow: allow, docker: transport, host: host, composeRoot: composeRoot, composer: compose}
+	n := &node{digest: []byte(f.TokenDigest), allow: allow, docker: transport, host: host, composeRoot: composeRoot, composer: compose, scans: scans}
 	n.proxy = &httputil.ReverseProxy{
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.Out.URL.Scheme, r.Out.URL.Host, r.Out.Host = "http", "docker", "docker"
@@ -93,6 +94,7 @@ type node struct {
 	composeRoot  string
 	composer     engine.Compose
 	composeLocks composeLocks
+	scans        TrivyReader
 }
 
 func (n *node) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -110,6 +112,9 @@ func (n *node) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case r.Method == http.MethodPost && r.URL.EscapedPath() == nodeproto.ComposePath && r.URL.RawQuery == "":
 		n.compose(w, withRoute(r, nodeproto.ComposePath[1:]))
+		return
+	case r.Method == http.MethodPost && r.URL.EscapedPath() == nodeproto.TrivyPath && r.URL.RawQuery == "":
+		n.trivyReport(w, withRoute(r, nodeproto.TrivyPath[1:]))
 		return
 	}
 	upgrade, tcp := upgrades(r)
@@ -202,28 +207,34 @@ func switchesToTCP(h http.Header) bool {
 // a Unicode fold.
 func isTCP(v string) bool { return len(v) == 3 && strings.EqualFold(v, "tcp") }
 
-// hello answers the node's protocol and the Swarm node ID of its daemon. When Docker cannot be read, or names no Swarm
-// node, it answers 502 with an empty body, so a Hello always names a node.
-func (n *node) hello(w http.ResponseWriter, r *http.Request) {
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, "http://docker/v1.44/info", nil)
+// localNodeID reads the local daemon's Swarm node ID from /v1.44/info.
+func (n *node) localNodeID(ctx context.Context) (string, bool) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://docker/v1.44/info", nil)
 	if err != nil {
-		w.WriteHeader(http.StatusBadGateway)
-		return
+		return "", false
 	}
 	resp, err := n.docker.RoundTrip(req)
 	if err != nil {
-		logUnreachable(r)
-		w.WriteHeader(http.StatusBadGateway)
-		return
+		return "", false
 	}
 	defer resp.Body.Close()
 	var info struct{ Swarm struct{ NodeID string } }
 	if resp.StatusCode != http.StatusOK || !decodeOne(resp.Body, &info) || info.Swarm.NodeID == "" {
+		return "", false
+	}
+	return info.Swarm.NodeID, true
+}
+
+// hello answers the node's protocol and the Swarm node ID of its daemon. When Docker cannot be read, or names no Swarm
+// node, it answers 502 with an empty body, so a Hello always names a node.
+func (n *node) hello(w http.ResponseWriter, r *http.Request) {
+	nodeID, ok := n.localNodeID(r.Context())
+	if !ok {
 		logUnreachable(r)
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
-	writeJSON(w, http.StatusOK, nodeproto.Hello{Protocol: nodeproto.Protocol, NodeID: info.Swarm.NodeID})
+	writeJSON(w, http.StatusOK, nodeproto.Hello{Protocol: nodeproto.Protocol, NodeID: nodeID})
 	logAnswer(r, http.StatusOK)
 }
 

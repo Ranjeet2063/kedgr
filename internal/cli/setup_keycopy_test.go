@@ -50,7 +50,7 @@ func TestSetupCopiesKeyAndReportsOutcomes(t *testing.T) {
 	for _, want := range []string{"changed", "ok"} {
 		code, out, errout := runSetupCmd(args...)
 		var rep setupReport
-		if code != 0 || json.Unmarshal([]byte(out), &rep) != nil || !rep.OK || len(rep.Steps) != 15 || rep.Steps[14].Status != want || rep.KeyCopy == "" {
+		if code != 0 || json.Unmarshal([]byte(out), &rep) != nil || !rep.OK || len(rep.Steps) != 16 || rep.Steps[15].Status != want || rep.KeyCopy == "" {
 			t.Fatalf("incorrect report: code %d", code)
 		}
 		if path != "" && path != rep.KeyCopy {
@@ -183,14 +183,14 @@ func TestSetupRepairsRefusedCopy(t *testing.T) {
 		return rep
 	}
 	first := run()
-	if first.KeyCopy != "" || first.Steps[14].Status != "skipped" || !strings.Contains(first.NextSteps[0], "run the same kedgr setup command again") {
+	if first.KeyCopy != "" || first.Steps[15].Status != "skipped" || !strings.Contains(first.NextSteps[0], "run the same kedgr setup command again") {
 		t.Fatal("incorrect refusal")
 	}
 	if err := os.Remove(obstacle); err != nil {
 		t.Fatal(err)
 	}
 	repaired := run()
-	if repaired.KeyCopy == "" || repaired.Steps[14].Status != "changed" {
+	if repaired.KeyCopy == "" || repaired.Steps[15].Status != "changed" {
 		t.Fatal("repair did not save")
 	}
 }

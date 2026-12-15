@@ -11,12 +11,15 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"kedgr/internal/api"
 	"kedgr/internal/deploy"
 	"kedgr/internal/logctx"
 	"kedgr/internal/scope"
 	"kedgr/internal/state"
+	"kedgr/internal/trivy"
+	"kedgr/internal/trivyscan"
 )
 
 // Host is the hosted environments of one agent and the router of their API.
@@ -33,6 +36,17 @@ type Host struct {
 	startupRows []api.Check
 	claimsMu    sync.Mutex
 	leases      map[scope.ID]map[state.Claim]int
+
+	trivyCfg           *trivy.Config
+	dockerSocket       string
+	trivyDir           string
+	trivyScanner       trivyscan.Scanner
+	trivyLocation      *time.Location
+	trivyOnCollect     func()
+	trivyCol           *trivyCollector
+	trivyCancel        context.CancelFunc
+	trivyWorkerDone    chan struct{}
+	trivyCollectorDone chan struct{}
 }
 
 // Open opens the environments of a validated file and wires what they share. Only stores with verified ownership and
@@ -43,9 +57,15 @@ func Open(sh Shared, f File) (*Host, error) {
 		return nil, err
 	}
 	h := &Host{
-		cluster:  cluster,
-		runtimes: map[scope.ID]*Runtime{}, failed: map[scope.ID]string{}, failures: map[scope.ID]http.Handler{},
-		log: sh.Log, leases: map[scope.ID]map[state.Claim]int{},
+		cluster:      cluster,
+		runtimes:     map[scope.ID]*Runtime{},
+		failed:       map[scope.ID]string{},
+		failures:     map[scope.ID]http.Handler{},
+		log:          sh.Log,
+		leases:       map[scope.ID]map[state.Claim]int{},
+		trivyCfg:     cloneTrivyConfig(f.Cluster.Trivy),
+		dockerSocket: f.DockerSocket,
+		trivyDir:     trivyDataDir(f.Cluster.StateDir),
 	}
 	ctx := context.Background()
 	seen := map[state.Claim]scope.ID{}
@@ -148,6 +168,14 @@ func Open(sh Shared, f File) (*Host, error) {
 			seen[claim] = id
 		}
 		h.leases[id] = map[state.Claim]int{claim: 1}
+	}
+	if h.trivyCfg != nil {
+		h.cluster.trivySnapshot = h.trivySnapshot
+		for _, r := range h.order {
+			if r.monitoring != nil {
+				r.monitoring.trivySnapshot = h.trivySnapshot
+			}
+		}
 	}
 	return h, nil
 }
@@ -334,10 +362,18 @@ func (h *Host) Start(ctx context.Context) error {
 		reason, failed := h.failed[id]
 		h.startupRows = append(h.startupRows, api.Check{Name: "hosted:" + id.String(), OK: !failed, Detail: reason})
 	}
+	if h.trivyCfg == nil {
+		h.clearDisabledTrivyCheckpoint(ctx)
+	} else {
+		h.initTrivy(ctx)
+	}
 	for _, entry := range ready {
 		entry.r.startWorkers(entry.ctx)
 	}
 	h.cluster.Start(ctx)
+	if h.trivyCfg != nil {
+		h.startTrivy(ctx)
+	}
 	return nil
 }
 
@@ -375,6 +411,7 @@ func (h *Host) CloseSessions(ctx context.Context) {
 // reader of peer claims) is stopped and drained before any store closes, so one runtime's final export cannot read a
 // store another runtime has already closed.
 func (h *Host) Close() {
+	h.stopTrivy()
 	for i := len(h.order) - 1; i >= 0; i-- {
 		h.order[i].stop()
 	}

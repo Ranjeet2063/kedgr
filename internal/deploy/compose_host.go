@@ -51,12 +51,6 @@ func (c *Controller) composeOn(ctx context.Context, m manifest.Manifest, app str
 	if err != nil || !site.remote {
 		return site, err
 	}
-	// A server whose node is one protocol behind serves no Compose: refuse with its text before any command runs there.
-	if behind, ok := site.host.(interface{ ComposeRefusal() error }); ok {
-		if err := behind.ComposeRefusal(); err != nil {
-			return composeSite{}, serverRefusal(err)
-		}
-	}
 	h, ok := site.host.(composeHost)
 	if !ok {
 		return composeSite{}, errComposeUnavailable
@@ -101,11 +95,6 @@ func (c *Controller) composeSiteOnHost(project, server string, host Host, remote
 			site.host = host
 		}
 		return site, nil
-	}
-	if behind, ok := host.(interface{ ComposeRefusal() error }); ok {
-		if err := behind.ComposeRefusal(); err != nil {
-			return composeSite{}, serverRefusal(err)
-		}
 	}
 	ch, ok := host.(composeHost)
 	if !ok {

@@ -21,6 +21,7 @@ import (
 	"kedgr/internal/monitor"
 	"kedgr/internal/scope"
 	"kedgr/internal/state"
+	"kedgr/internal/trivy"
 )
 
 type jobScheduleSighting struct {
@@ -58,7 +59,8 @@ type Monitoring struct {
 	jobSightings map[string]jobScheduleSighting
 	now          func() time.Time
 	// beat sends the heartbeat pings, and remembers when one was last accepted across the monitor's rebuilds of its checks.
-	beat *monitor.Heartbeat
+	beat          *monitor.Heartbeat
+	trivySnapshot func() trivy.Checkpoint
 }
 
 // NewMonitoring returns the monitoring of an agent with state, or nil for an agent without state. log receives
@@ -148,6 +150,13 @@ func (w *Monitoring) wakeChecks(prefixes ...string) {
 	w.mon.Kick(prefixes...)
 }
 
+func (w *Monitoring) kickTrivy() {
+	if w == nil || w.mon == nil {
+		return
+	}
+	w.mon.Kick("vulnerabilities:")
+}
+
 // eventPrefixes names the checks an event wakes, by the start of their names, or nil when the event wakes none. A container
 // that starts, restarts, dies, is killed for memory or changes health concerns its restart and down checks. A service that is updated or removed
 // may also be a change made outside Kedgr, which the drift check reports. The resync, sent when the feed returns after a
@@ -192,6 +201,11 @@ func (w *Monitoring) checks(ctx context.Context) []monitor.Check {
 		return nil
 	}
 	out = append(out, tokenChecks...)
+	vulnerabilities, vulnerabilityErr := w.vulnerabilityChecks(ctx)
+	if vulnerabilityErr != nil {
+		return nil
+	}
+	out = append(out, vulnerabilities...)
 	if mp != nil {
 		checks, err := w.manifestChecks(ctx, *mp)
 		if err != nil {

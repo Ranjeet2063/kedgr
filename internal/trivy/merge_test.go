@@ -655,7 +655,7 @@ func TestMergePartialCoverageNeverRecovers(t *testing.T) {
 		t.Fatal("re-reading identical success changed checkpoint bytes")
 	}
 
-	// 2. Remote server beta becomes unavailable.
+	// 2. Remote server beta becomes unavailable before its Next slot (t2).
 	now2 := t1.Add(20 * time.Minute)
 	cp2, err := Merge(cp1b, Evidence{
 		Servers: []Observation{
@@ -669,15 +669,15 @@ func TestMergePartialCoverageNeverRecovers(t *testing.T) {
 		t.Fatalf("step 2: %v", err)
 	}
 	covBeta2 := findCoverage(t, cp2, "node-b")
-	if covBeta2.Status != Failed || !covBeta2.RequireAfter.Equal(t1) {
-		t.Fatalf("beta coverage during outage = %+v, want Failed with RequireAfter=%s", covBeta2, t1)
+	if covBeta2.Status != Failed || !covBeta2.RequireAfter.IsZero() {
+		t.Fatalf("beta coverage during pre-Next outage = %+v, want Failed with zero RequireAfter", covBeta2)
 	}
 	a2 := findAssessment(t, cp2, w)
 	if a2.Complete || a2.Severity() != "critical" {
 		t.Fatalf("step 2 assessment = %+v (sev=%q)", a2, a2.Severity())
 	}
 
-	// 3. Local server alpha scans clean while beta is still unavailable -> must NOT recover.
+	// 3. Outage spans across beta's Next slot (t2) while alpha scans clean -> sets RequireAfter=t1 and must NOT recover.
 	now3 := t2.Add(10 * time.Minute)
 	repAlphaClean := makeReport("alpha", "node-a", t2, t2.Add(2*time.Minute), t3, Succeeded, "", []Image{
 		{ID: img, Owners: []Workload{w}, Findings: []Finding{}},
@@ -693,6 +693,10 @@ func TestMergePartialCoverageNeverRecovers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("step 3: %v", err)
 	}
+	covBeta3 := findCoverage(t, cp3, "node-b")
+	if covBeta3.Status != Failed || !covBeta3.RequireAfter.Equal(t1) {
+		t.Fatalf("beta coverage across Next outage = %+v, want Failed with RequireAfter=%s", covBeta3, t1)
+	}
 	a3 := findAssessment(t, cp3, w)
 	if a3.Complete || a3.Severity() != "critical" {
 		t.Fatalf("local clean recovered during remote outage: %+v (sev=%q)", a3, a3.Severity())
@@ -701,15 +705,11 @@ func TestMergePartialCoverageNeverRecovers(t *testing.T) {
 		t.Fatalf("expected beta stale finding preserved, got %+v", a3.Findings)
 	}
 
-	// 4. Remote reconnects with the unchanged pre-disconnect report (Slot == t1) -> must NOT recover.
-	// Even if alpha has a fresh clean report and beta sends an unchanged pre-disconnect report (clean or failing).
-	now4 := t1.Add(30 * time.Minute)
-	repAlphaCleanEarly := makeReport("alpha", "node-a", t1.Add(25*time.Minute), t1.Add(26*time.Minute), t2, Succeeded, "", []Image{
-		{ID: img, Owners: []Workload{w}, Findings: []Finding{}},
-	})
-	cp4, err := Merge(cp2, Evidence{
+	// 4. Remote reconnects after missing Next (t2) with the unchanged pre-disconnect report (Slot == t1) -> must NOT recover.
+	now4 := t2.Add(12 * time.Minute)
+	cp4, err := Merge(cp3, Evidence{
 		Servers: []Observation{
-			{Server: "alpha", NodeID: "node-a", Report: repAlphaCleanEarly, Inventory: makeInventory("alpha", "node-a", now4, RunningPair{Workload: w, ImageID: img})},
+			{Server: "alpha", NodeID: "node-a", Report: repAlphaClean, Inventory: makeInventory("alpha", "node-a", now4, RunningPair{Workload: w, ImageID: img})},
 			{Server: "beta", NodeID: "node-b", Report: repBeta1, Inventory: makeInventory("beta", "node-b", now4, RunningPair{Workload: w, ImageID: img})},
 		},
 		Owners:            owners,
@@ -798,7 +798,8 @@ func TestMergePartialCoverageNeverRecovers(t *testing.T) {
 		t.Fatalf("failed scan assessment = %+v (sev=%q)", a, a.Severity())
 	}
 
-	// Stale inventory (older than MaxInventoryAge) makes coverage incomplete and sets RequireAfter.
+	// Stale inventory (older than MaxInventoryAge) makes coverage incomplete for that collection
+	// without raising RequireAfter before Next (t3); once Next passes, it raises RequireAfter.
 	staleNow := t2.Add(2 * time.Hour)
 	cpStaleInv, err := Merge(cp5, Evidence{
 		Servers: []Observation{
@@ -811,8 +812,23 @@ func TestMergePartialCoverageNeverRecovers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stale inventory merge: %v", err)
 	}
-	if cov := findCoverage(t, cpStaleInv, "node-b"); cov.Status != Failed || cov.Reason != "stale inventory" || !cov.RequireAfter.Equal(t2) {
-		t.Fatalf("stale inventory coverage = %+v", cov)
+	if cov := findCoverage(t, cpStaleInv, "node-b"); cov.Status != Failed || cov.Reason != "stale inventory" || !cov.RequireAfter.IsZero() {
+		t.Fatalf("stale inventory before Next coverage = %+v", cov)
+	}
+	staleAfterNext := t3.Add(5 * time.Minute)
+	cpStaleAfterNext, err := Merge(cp5, Evidence{
+		Servers: []Observation{
+			{Server: "alpha", NodeID: "node-a", Report: repAlphaClean, Inventory: makeInventory("alpha", "node-a", staleAfterNext, RunningPair{Workload: w, ImageID: img})},
+			{Server: "beta", NodeID: "node-b", Report: repBetaClean, Inventory: makeInventory("beta", "node-b", staleAfterNext.Add(-MaxInventoryAge-time.Second), RunningPair{Workload: w, ImageID: img})},
+		},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, staleAfterNext)
+	if err != nil {
+		t.Fatalf("stale inventory after Next merge: %v", err)
+	}
+	if cov := findCoverage(t, cpStaleAfterNext, "node-b"); cov.Status != Failed || cov.Reason != "stale inventory" || !cov.RequireAfter.Equal(t2) {
+		t.Fatalf("stale inventory after Next coverage = %+v", cov)
 	}
 
 	// Overdue report (past Next + RunBudget) makes coverage incomplete.
@@ -966,9 +982,9 @@ func TestMergeRestartKeepsFreshnessRequirement(t *testing.T) {
 		t.Fatalf("step 1: %v", err)
 	}
 
-	// Disconnect beta while alpha turns clean -> beta records RequireAfter = t1.
-	now2 := t1.Add(20 * time.Minute)
-	repAlphaClean := makeReport("alpha", "node-a", t1.Add(15*time.Minute), t1.Add(16*time.Minute), t2, Succeeded, "", []Image{
+	// Disconnect beta across its Next slot (t2) while alpha turns clean -> beta records RequireAfter = t1.
+	now2 := t2.Add(5 * time.Minute)
+	repAlphaClean := makeReport("alpha", "node-a", t2, t2.Add(2*time.Minute), t3, Succeeded, "", []Image{
 		{ID: img, Owners: []Workload{w}, Findings: []Finding{}},
 	})
 	cpOutage, err := Merge(cp1, Evidence{
@@ -998,7 +1014,7 @@ func TestMergeRestartKeepsFreshnessRequirement(t *testing.T) {
 
 	// After restart, beta reconnects with its unchanged pre-disconnect CLEAN report (slot t1).
 	// Must NOT recover because RequireAfter == t1 survived restart!
-	now3 := t1.Add(25 * time.Minute)
+	now3 := t2.Add(10 * time.Minute)
 	cpAfterStale, err := Merge(reloaded, Evidence{
 		Servers: []Observation{
 			{Server: "alpha", NodeID: "node-a", Report: repAlphaClean, Inventory: makeInventory("alpha", "node-a", now3, RunningPair{Workload: w, ImageID: img})},
@@ -1016,7 +1032,7 @@ func TestMergeRestartKeepsFreshnessRequirement(t *testing.T) {
 	}
 
 	// Fresh clean scan from beta (slot t2 > t1) now clears RequireAfter and recovers.
-	now4 := t2.Add(10 * time.Minute)
+	now4 := t2.Add(15 * time.Minute)
 	repAlpha2 := makeReport("alpha", "node-a", t2, t2.Add(2*time.Minute), t3, Succeeded, "", []Image{
 		{ID: img, Owners: []Workload{w}, Findings: []Finding{}},
 	})
@@ -1517,4 +1533,324 @@ func TestMergeRunningReportWithOverdueSuccessStaysIncomplete(t *testing.T) {
 	if a := findAssessment(t, cp4, w); !a.Complete || a.Severity() != "ok" {
 		t.Fatalf("merge 4 fresh success = %+v (sev=%q), want complete ok", a, a.Severity())
 	}
+}
+
+func TestMergeTransientDisconnectAndOutageRecovery(t *testing.T) {
+	t1 := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	t2 := t1.Add(24 * time.Hour)
+	t3 := t2.Add(24 * time.Hour)
+
+	w := mergeWorkload("prod", "web", "app")
+	owners := []Owner{imageOwner(w, "svc-web", "shop-prod-web-app")}
+	img := imageID(111)
+
+	t.Run("one failed collection before Next then unchanged report returns to Succeeded", func(t *testing.T) {
+		now1 := t1.Add(10 * time.Minute)
+		repAlpha := makeReport("alpha", "node-a", t1, t1.Add(2*time.Minute), t2, Succeeded, "", []Image{
+			{ID: img, Owners: []Workload{w}, Findings: []Finding{}},
+		})
+		repBeta := makeReport("beta", "node-b", t1, t1.Add(2*time.Minute), t2, Succeeded, "", []Image{
+			{ID: img, Owners: []Workload{w}, Findings: []Finding{}},
+		})
+		cp1, err := Merge(Checkpoint{}, Evidence{
+			Servers: []Observation{
+				{Server: "alpha", NodeID: "node-a", Report: repAlpha, Inventory: makeInventory("alpha", "node-a", now1, RunningPair{Workload: w, ImageID: img})},
+				{Server: "beta", NodeID: "node-b", Report: repBeta, Inventory: makeInventory("beta", "node-b", now1, RunningPair{Workload: w, ImageID: img})},
+			},
+			Owners:            owners,
+			OwnershipComplete: true,
+		}, now1)
+		if err != nil {
+			t.Fatalf("step 1: %v", err)
+		}
+
+		// One failed collection well before beta's Next slot (t2).
+		now2 := t1.Add(20 * time.Minute)
+		cp2, err := Merge(cp1, Evidence{
+			Servers: []Observation{
+				{Server: "alpha", NodeID: "node-a", Report: repAlpha, Inventory: makeInventory("alpha", "node-a", now2, RunningPair{Workload: w, ImageID: img})},
+				{Server: "beta", NodeID: "node-b", Reason: "timeout"},
+			},
+			Owners:            owners,
+			OwnershipComplete: true,
+		}, now2)
+		if err != nil {
+			t.Fatalf("step 2: %v", err)
+		}
+		cov2 := findCoverage(t, cp2, "node-b")
+		if cov2.Status != Failed || cov2.Reason != "timeout" || !cov2.RequireAfter.IsZero() {
+			t.Fatalf("step 2 beta coverage = %+v, want Failed/timeout with zero RequireAfter", cov2)
+		}
+		if a2 := findAssessment(t, cp2, w); a2.Complete || a2.Severity() != "unknown" {
+			t.Fatalf("step 2 assessment = %+v (sev=%q), want incomplete unknown during outage", a2, a2.Severity())
+		}
+
+		// Next minute: unchanged report returns -> coverage must return to Succeeded immediately.
+		now3 := now2.Add(time.Minute)
+		cp3, err := Merge(cp2, Evidence{
+			Servers: []Observation{
+				{Server: "alpha", NodeID: "node-a", Report: repAlpha, Inventory: makeInventory("alpha", "node-a", now3, RunningPair{Workload: w, ImageID: img})},
+				{Server: "beta", NodeID: "node-b", Report: repBeta, Inventory: makeInventory("beta", "node-b", now3, RunningPair{Workload: w, ImageID: img})},
+			},
+			Owners:            owners,
+			OwnershipComplete: true,
+		}, now3)
+		if err != nil {
+			t.Fatalf("step 3: %v", err)
+		}
+		cov3 := findCoverage(t, cp3, "node-b")
+		if cov3.Status != Succeeded || !cov3.RequireAfter.IsZero() {
+			t.Fatalf("step 3 beta coverage = %+v, want Succeeded with zero RequireAfter", cov3)
+		}
+		if a3 := findAssessment(t, cp3, w); !a3.Complete || a3.Severity() != "ok" {
+			t.Fatalf("step 3 assessment = %+v (sev=%q), want complete ok", a3, a3.Severity())
+		}
+	})
+
+	t.Run("unreachable across Next slot then old report still requires fresh scan", func(t *testing.T) {
+		now1 := t1.Add(10 * time.Minute)
+		repAlpha1 := makeReport("alpha", "node-a", t1, t1.Add(2*time.Minute), t2, Succeeded, "", []Image{
+			{ID: img, Owners: []Workload{w}, Findings: []Finding{critFinding("CVE-2026-9601")}},
+		})
+		repBeta1 := makeReport("beta", "node-b", t1, t1.Add(2*time.Minute), t2, Succeeded, "", []Image{
+			{ID: img, Owners: []Workload{w}, Findings: []Finding{}},
+		})
+		cp1, err := Merge(Checkpoint{}, Evidence{
+			Servers: []Observation{
+				{Server: "alpha", NodeID: "node-a", Report: repAlpha1, Inventory: makeInventory("alpha", "node-a", now1, RunningPair{Workload: w, ImageID: img})},
+				{Server: "beta", NodeID: "node-b", Report: repBeta1, Inventory: makeInventory("beta", "node-b", now1, RunningPair{Workload: w, ImageID: img})},
+			},
+			Owners:            owners,
+			OwnershipComplete: true,
+		}, now1)
+		if err != nil {
+			t.Fatalf("step 1: %v", err)
+		}
+
+		// Case A: failed collection observed after beta's Next slot (t2).
+		now2 := t2.Add(5 * time.Minute)
+		repAlpha2 := makeReport("alpha", "node-a", t2, t2.Add(2*time.Minute), t3, Succeeded, "", []Image{
+			{ID: img, Owners: []Workload{w}, Findings: []Finding{}},
+		})
+		cp2, err := Merge(cp1, Evidence{
+			Servers: []Observation{
+				{Server: "alpha", NodeID: "node-a", Report: repAlpha2, Inventory: makeInventory("alpha", "node-a", now2, RunningPair{Workload: w, ImageID: img})},
+				{Server: "beta", NodeID: "node-b", Reason: "disconnected"},
+			},
+			Owners:            owners,
+			OwnershipComplete: true,
+		}, now2)
+		if err != nil {
+			t.Fatalf("step 2: %v", err)
+		}
+		if cov2 := findCoverage(t, cp2, "node-b"); cov2.Status != Failed || !cov2.RequireAfter.Equal(t1) {
+			t.Fatalf("outage across Next coverage = %+v, want Failed with RequireAfter=%s", cov2, t1)
+		}
+
+		// Old clean report (Slot == t1) must NOT recover the incident.
+		now3 := t2.Add(10 * time.Minute)
+		cp3, err := Merge(cp2, Evidence{
+			Servers: []Observation{
+				{Server: "alpha", NodeID: "node-a", Report: repAlpha2, Inventory: makeInventory("alpha", "node-a", now3, RunningPair{Workload: w, ImageID: img})},
+				{Server: "beta", NodeID: "node-b", Report: repBeta1, Inventory: makeInventory("beta", "node-b", now3, RunningPair{Workload: w, ImageID: img})},
+			},
+			Owners:            owners,
+			OwnershipComplete: true,
+		}, now3)
+		if err != nil {
+			t.Fatalf("step 3: %v", err)
+		}
+		if cov3 := findCoverage(t, cp3, "node-b"); cov3.Status != Failed || cov3.Reason != "fresh scan required" || !cov3.RequireAfter.Equal(t1) {
+			t.Fatalf("old report after Next outage coverage = %+v, want Failed/fresh scan required", cov3)
+		}
+		if a3 := findAssessment(t, cp3, w); a3.Complete || a3.Severity() != "critical" {
+			t.Fatalf("old report after Next outage assessment = %+v (sev=%q), want incomplete critical", a3, a3.Severity())
+		}
+
+		// Case B: failed collection before Next, no intermediate collection at Next,
+		// then old t1 report arrives after Next -> still requires a fresh scan.
+		nowBeforeNext := t1.Add(20 * time.Minute)
+		cpEarlyOutage, err := Merge(cp1, Evidence{
+			Servers: []Observation{
+				{Server: "alpha", NodeID: "node-a", Report: repAlpha1, Inventory: makeInventory("alpha", "node-a", nowBeforeNext, RunningPair{Workload: w, ImageID: img})},
+				{Server: "beta", NodeID: "node-b", Reason: "disconnected"},
+			},
+			Owners:            owners,
+			OwnershipComplete: true,
+		}, nowBeforeNext)
+		if err != nil {
+			t.Fatalf("early outage: %v", err)
+		}
+		cpAfterNext, err := Merge(cpEarlyOutage, Evidence{
+			Servers: []Observation{
+				{Server: "alpha", NodeID: "node-a", Report: repAlpha2, Inventory: makeInventory("alpha", "node-a", now3, RunningPair{Workload: w, ImageID: img})},
+				{Server: "beta", NodeID: "node-b", Report: repBeta1, Inventory: makeInventory("beta", "node-b", now3, RunningPair{Workload: w, ImageID: img})},
+			},
+			Owners:            owners,
+			OwnershipComplete: true,
+		}, now3)
+		if err != nil {
+			t.Fatalf("after Next without intermediate collect: %v", err)
+		}
+		if cov := findCoverage(t, cpAfterNext, "node-b"); cov.Status != Failed || cov.Reason != "fresh scan required" || !cov.RequireAfter.Equal(t1) {
+			t.Fatalf("old report spanning Next coverage = %+v, want Failed/fresh scan required", cov)
+		}
+		if a := findAssessment(t, cpAfterNext, w); a.Complete || a.Severity() != "critical" {
+			t.Fatalf("old report spanning Next assessment = %+v (sev=%q), want incomplete critical", a, a.Severity())
+		}
+	})
+
+	t.Run("report slot changed while unreachable is assessed normally", func(t *testing.T) {
+		now1 := t1.Add(10 * time.Minute)
+		repAlpha1 := makeReport("alpha", "node-a", t1, t1.Add(2*time.Minute), t2, Succeeded, "", []Image{
+			{ID: img, Owners: []Workload{w}, Findings: []Finding{}},
+		})
+		repBeta1 := makeReport("beta", "node-b", t1, t1.Add(2*time.Minute), t2, Succeeded, "", []Image{
+			{ID: img, Owners: []Workload{w}, Findings: []Finding{critFinding("CVE-2026-9602")}},
+		})
+		cp1, err := Merge(Checkpoint{}, Evidence{
+			Servers: []Observation{
+				{Server: "alpha", NodeID: "node-a", Report: repAlpha1, Inventory: makeInventory("alpha", "node-a", now1, RunningPair{Workload: w, ImageID: img})},
+				{Server: "beta", NodeID: "node-b", Report: repBeta1, Inventory: makeInventory("beta", "node-b", now1, RunningPair{Workload: w, ImageID: img})},
+			},
+			Owners:            owners,
+			OwnershipComplete: true,
+		}, now1)
+		if err != nil {
+			t.Fatalf("step 1: %v", err)
+		}
+
+		// Disconnect before Next.
+		now2 := t1.Add(20 * time.Minute)
+		cp2, err := Merge(cp1, Evidence{
+			Servers: []Observation{
+				{Server: "alpha", NodeID: "node-a", Report: repAlpha1, Inventory: makeInventory("alpha", "node-a", now2, RunningPair{Workload: w, ImageID: img})},
+				{Server: "beta", NodeID: "node-b", Reason: "disconnected"},
+			},
+			Owners:            owners,
+			OwnershipComplete: true,
+		}, now2)
+		if err != nil {
+			t.Fatalf("step 2: %v", err)
+		}
+
+		// Reconnect with a newer slot report (Slot == t1+25m > t1) -> assessed normally.
+		now3 := t1.Add(30 * time.Minute)
+		repBetaNew := makeReport("beta", "node-b", t1.Add(25*time.Minute), t1.Add(26*time.Minute), t2, Succeeded, "", []Image{
+			{ID: img, Owners: []Workload{w}, Findings: []Finding{}},
+		})
+		cp3, err := Merge(cp2, Evidence{
+			Servers: []Observation{
+				{Server: "alpha", NodeID: "node-a", Report: repAlpha1, Inventory: makeInventory("alpha", "node-a", now3, RunningPair{Workload: w, ImageID: img})},
+				{Server: "beta", NodeID: "node-b", Report: repBetaNew, Inventory: makeInventory("beta", "node-b", now3, RunningPair{Workload: w, ImageID: img})},
+			},
+			Owners:            owners,
+			OwnershipComplete: true,
+		}, now3)
+		if err != nil {
+			t.Fatalf("step 3: %v", err)
+		}
+		if cov3 := findCoverage(t, cp3, "node-b"); cov3.Status != Succeeded || !cov3.RequireAfter.IsZero() {
+			t.Fatalf("changed-slot reconnect coverage = %+v, want Succeeded", cov3)
+		}
+		if a3 := findAssessment(t, cp3, w); !a3.Complete || a3.Severity() != "ok" {
+			t.Fatalf("changed-slot reconnect assessment = %+v (sev=%q), want complete ok", a3, a3.Severity())
+		}
+
+		// If a changed-slot report after disconnect is Failed, RequireAfter is raised to t1
+		// so replaying the old t1 report later cannot recover it.
+		repBetaFailedNew := makeReport("beta", "node-b", t1.Add(25*time.Minute), t1.Add(26*time.Minute), t2, Failed, "database", nil)
+		repBetaFailedNew.LastSuccess = repBeta1.LastSuccess
+		cpFailNew, err := Merge(cp2, Evidence{
+			Servers: []Observation{
+				{Server: "alpha", NodeID: "node-a", Report: repAlpha1, Inventory: makeInventory("alpha", "node-a", now3, RunningPair{Workload: w, ImageID: img})},
+				{Server: "beta", NodeID: "node-b", Report: repBetaFailedNew, Inventory: makeInventory("beta", "node-b", now3, RunningPair{Workload: w, ImageID: img})},
+			},
+			Owners:            owners,
+			OwnershipComplete: true,
+		}, now3)
+		if err != nil {
+			t.Fatalf("changed-slot failed: %v", err)
+		}
+		if cov := findCoverage(t, cpFailNew, "node-b"); cov.Status != Failed || !cov.RequireAfter.Equal(t1) {
+			t.Fatalf("changed-slot failed coverage = %+v, want Failed with RequireAfter=%s", cov, t1)
+		}
+	})
+
+	t.Run("worker identity changed while unreachable requires fresh scan", func(t *testing.T) {
+		now1 := t1.Add(10 * time.Minute)
+		repAlpha := makeReport("alpha", "node-a", t1, t1.Add(2*time.Minute), t2, Succeeded, "", []Image{
+			{ID: img, Owners: []Workload{w}, Findings: []Finding{}},
+		})
+		repBeta1 := makeReport("beta", "node-b", t1, t1.Add(2*time.Minute), t2, Succeeded, "", []Image{
+			{ID: img, Owners: []Workload{w}, Findings: []Finding{}},
+		})
+		cp1, err := Merge(Checkpoint{}, Evidence{
+			Servers: []Observation{
+				{Server: "alpha", NodeID: "node-a", Report: repAlpha, Inventory: makeInventory("alpha", "node-a", now1, RunningPair{Workload: w, ImageID: img})},
+				{Server: "beta", NodeID: "node-b", Report: repBeta1, Inventory: makeInventory("beta", "node-b", now1, RunningPair{Workload: w, ImageID: img})},
+			},
+			Owners:            owners,
+			OwnershipComplete: true,
+		}, now1)
+		if err != nil {
+			t.Fatalf("step 1: %v", err)
+		}
+
+		// Beta disconnects, then returns with a new NodeID ("node-b2") and old slot t1.
+		now2 := t1.Add(20 * time.Minute)
+		cp2, err := Merge(cp1, Evidence{
+			Servers: []Observation{
+				{Server: "alpha", NodeID: "node-a", Report: repAlpha, Inventory: makeInventory("alpha", "node-a", now2, RunningPair{Workload: w, ImageID: img})},
+				{Server: "beta", NodeID: "node-b", Reason: "disconnected"},
+			},
+			Owners:            owners,
+			OwnershipComplete: true,
+		}, now2)
+		if err != nil {
+			t.Fatalf("step 2: %v", err)
+		}
+
+		now3 := t1.Add(25 * time.Minute)
+		repBetaRebuiltOldSlot := makeReport("beta", "node-b2", t1, t1.Add(2*time.Minute), t2, Succeeded, "", []Image{
+			{ID: img, Owners: []Workload{w}, Findings: []Finding{}},
+		})
+		cp3, err := Merge(cp2, Evidence{
+			Servers: []Observation{
+				{Server: "alpha", NodeID: "node-a", Report: repAlpha, Inventory: makeInventory("alpha", "node-a", now3, RunningPair{Workload: w, ImageID: img})},
+				{Server: "beta", NodeID: "node-b2", Report: repBetaRebuiltOldSlot, Inventory: makeInventory("beta", "node-b2", now3, RunningPair{Workload: w, ImageID: img})},
+			},
+			Owners:            owners,
+			OwnershipComplete: true,
+		}, now3)
+		if err != nil {
+			t.Fatalf("step 3: %v", err)
+		}
+		if cov := findCoverage(t, cp3, "node-b2"); cov.Status != Failed || cov.Reason != "fresh scan required" || !cov.RequireAfter.Equal(t1) {
+			t.Fatalf("new node identity with old slot coverage = %+v, want Failed/fresh scan required", cov)
+		}
+
+		// Fresh slot (t2 > t1) from the new node identity succeeds normally.
+		now4 := t2.Add(10 * time.Minute)
+		repAlpha2 := makeReport("alpha", "node-a", t2, t2.Add(2*time.Minute), t3, Succeeded, "", []Image{
+			{ID: img, Owners: []Workload{w}, Findings: []Finding{}},
+		})
+		repBeta2 := makeReport("beta", "node-b2", t2, t2.Add(2*time.Minute), t3, Succeeded, "", []Image{
+			{ID: img, Owners: []Workload{w}, Findings: []Finding{}},
+		})
+		cp4, err := Merge(cp3, Evidence{
+			Servers: []Observation{
+				{Server: "alpha", NodeID: "node-a", Report: repAlpha2, Inventory: makeInventory("alpha", "node-a", now4, RunningPair{Workload: w, ImageID: img})},
+				{Server: "beta", NodeID: "node-b2", Report: repBeta2, Inventory: makeInventory("beta", "node-b2", now4, RunningPair{Workload: w, ImageID: img})},
+			},
+			Owners:            owners,
+			OwnershipComplete: true,
+		}, now4)
+		if err != nil {
+			t.Fatalf("step 4: %v", err)
+		}
+		if cov := findCoverage(t, cp4, "node-b2"); cov.Status != Succeeded || !cov.RequireAfter.IsZero() {
+			t.Fatalf("new node identity fresh slot coverage = %+v, want Succeeded", cov)
+		}
+	})
 }

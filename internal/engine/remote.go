@@ -33,7 +33,7 @@ const (
 	ServerMismatch                            // the hello names another Swarm node
 	ServerUnsupported                         // protocol outside {nodeproto.Protocol-1, nodeproto.Protocol}
 	ServerUnregistered                        // a Swarm node with no row in the servers table
-	ServerBehind                              // the node speaks nodeproto.Protocol-1, which has no Compose (behindNode)
+	ServerBehind                              // historical protocol-1 Compose refusal, retained for error compatibility
 )
 
 // ServerError is a server whose Host cannot be used, and why. Its text is fixed but for Server, which comes from

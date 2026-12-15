@@ -7,13 +7,17 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"kedgr/internal/engine"
 	"kedgr/internal/metrics"
 	"kedgr/internal/node"
 	"kedgr/internal/nodeproto"
+	"kedgr/internal/trivy"
+	"kedgr/internal/trivyscan"
 	"kedgr/internal/version"
 )
 
@@ -68,6 +72,10 @@ func runNode(args []string, out, errout io.Writer) (code int) {
 	return serveNode(f, allow, nodeproto.ComposeRoot, slog.New(slog.NewTextHandler(errout, nil)))
 }
 
+func nodeTrivyDir(composeRoot string) string {
+	return filepath.Join(filepath.Dir(filepath.Clean(composeRoot)), "trivy")
+}
+
 // serveNode serves f's node with composeRoot as its Compose root. It binds the listener first: a second node started
 // with the same address stops there, before it recovers a Compose root the serving node is working in (4d review r3
 // F16). The handler recovers the root next; a root it cannot recover closes the listener and stops the node, which
@@ -84,13 +92,92 @@ func serveNode(f node.File, allow nodeproto.Allowlist, composeRoot string, logge
 		return 1
 	}
 	defer ln.Close() //nolint:errcheck // Serve's result, or the recovery's, determines the exit code.
-	handler, err := node.Handler(f, allow, docker, metrics.NewHostReader(), engine.Compose{Command: f.ComposeCommand}, composeRoot)
+	ctx, cancel := commandContext()
+	defer finishInterrupt(ctx, cancel, &code)
+	return serveNodeOn(ctx, ln, f, allow, composeRoot, docker, nil, nil, logger)
+}
+
+func serveNodeOn(ctx context.Context, ln net.Listener, f node.File, allow nodeproto.Allowlist, composeRoot string, docker node.DialFunc, localHost engine.Host, scanner trivyscan.Scanner, logger *slog.Logger) int {
+	var (
+		scans    node.TrivyReader
+		exchange *node.TrivyExchange
+		worker   *trivyscan.Worker
+		host     engine.Host
+	)
+	if f.Trivy != nil {
+		if f.Server == "" {
+			logger.Error("node Trivy scanner requires server name")
+			return 1
+		}
+		if localHost != nil {
+			host = localHost
+		} else {
+			localEng := engine.New(f.DockerSocket, f.Server, nil)
+			var hostErr error
+			host, hostErr = localEng.Hosts().Host(context.Background(), f.Server)
+			if hostErr != nil {
+				logger.Error("node cannot initialize local Docker client")
+				return 1
+			}
+		}
+		trivyDir := nodeTrivyDir(composeRoot)
+		owners := &node.TrivyOwnership{}
+		committed := node.ComposeCommitted(composeRoot)
+		if scanner == nil {
+			scanner = trivy.Runner{Socket: f.DockerSocket, Dir: trivyDir}
+		}
+		worker = &trivyscan.Worker{
+			Config:   *f.Trivy,
+			Server:   f.Server,
+			Location: time.Local,
+			Inventory: trivyscan.Inventory{
+				Docker:    host,
+				Ownership: owners.Get,
+				Committed: committed,
+			},
+			Scanner: scanner,
+			Dir:     trivyDir,
+		}
+		exchange = &node.TrivyExchange{
+			Server:    f.Server,
+			Owners:    owners,
+			Report:    worker.Snapshot,
+			Docker:    host,
+			Committed: committed,
+		}
+		scans = exchange
+	}
+
+	handler, err := node.Handler(f, allow, docker, metrics.NewHostReader(), engine.Compose{Command: f.ComposeCommand}, composeRoot, scans)
 	if err != nil {
 		logger.Error("node cannot recover its Compose root")
 		return 1
 	}
-	ctx, cancel := commandContext()
-	defer finishInterrupt(ctx, cancel, &code)
+	if worker != nil {
+		idCtx, cancelID := context.WithTimeout(ctx, 5*time.Second)
+		nodeID, idErr := host.NodeID(idCtx)
+		cancelID()
+		if idErr != nil || nodeID == "" {
+			logger.Error("node cannot read local Swarm node ID")
+			return 1
+		}
+		worker.NodeID = nodeID
+		exchange.NodeID = nodeID
+		if err := worker.Load(trivy.Now()); err != nil {
+			logger.Error("node cannot initialize Trivy scanner")
+			return 1
+		}
+		workerCtx, stopWorker := context.WithCancel(ctx)
+		workerDone := make(chan struct{})
+		go func() {
+			defer close(workerDone)
+			worker.Run(workerCtx)
+		}()
+		defer func() {
+			stopWorker()
+			<-workerDone
+		}()
+	}
 	logger.Info(fmt.Sprintf("kedgr node %s listening on %s", version.String(), f.Listen))
 	switch err := node.Serve(ctx, ln, handler, logger); {
 	case errors.Is(err, node.ErrUncleanShutdown):

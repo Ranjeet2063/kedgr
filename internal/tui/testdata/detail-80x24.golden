@@ -11,14 +11,14 @@
 │         bbbbbbbbbbbb                                                         │
 │     Docker name: demo-prod-api-web                                           │
 │                                                                              │
+│ Checks  1 check                                                              │
+│   vulnerabilities:api/web critical: 1 critical, 0 high; CVE-2026-0001        │
+│   openssl 1.1.1 (fix 1.1.2) [worker]                                         │
+│                                                                              │
 │ Recent deploys  last 3                                                       │
 │   ✔ 10m ago   v1.0.2 · sha256:abcdef01 commit c3                             │
 │   ✖ 40m ago   rolled back  commit cbad                                       │
 │       → replica web became unhealthy: health check failed 3 times, the       │
-│         container exited with code 1 and was rolled back                     │
-│   ✔ 2h ago    sha256:01234567          commit c2                             │
-│                                                                              │
-│ Jobs  1 job                                                                  │
 ╰──────────────────────────────────────────────────────────────────────────────╯
  ● connected │ 🔒 locked by ci: migrating │ backup failed │ 1 pending           
 ↑/k up • R restart • b roll back • l logs • esc back • ? help • q quit          

@@ -19,6 +19,8 @@ func NewProbeFacts(network string) ProbeFacts {
 		"ingress_subnets": {`[{"Subnet":"10.254.0.0/24"}]`}, "ingress_error": {""}, "network_error": {""},
 		"bin_sha": {""}, "user": {""}, "user_groups": {""}, "unit_sha": {""}, "service_active": {""},
 		"service_enabled": {""}, "data_dir_stat": {""}, "agent_config": {""}, "agent_config_stat": {""},
+		"clock": {"1797296400 +0000 UTC"}, "zone_name": {"UTC"},
+		"trivy_sha": {""}, "trivy_dir_stat": {""}, "node_trivy_dir_stat": {""},
 	}
 }
 

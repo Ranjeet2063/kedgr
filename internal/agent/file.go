@@ -17,6 +17,7 @@ import (
 	"kedgr/internal/manifest"
 	"kedgr/internal/state"
 	"kedgr/internal/strictjson"
+	"kedgr/internal/trivy"
 )
 
 // File is agent.json: what the agent process needs, and the environments it hosts.
@@ -41,6 +42,7 @@ type ClusterConfig struct {
 	StateDir string         `json:"state_dir"`
 	KeyFile  string         `json:"key_file"`
 	Alerts   *ClusterAlerts `json:"alerts,omitempty"`
+	Trivy    *trivy.Config  `json:"trivy,omitempty"`
 }
 
 // ClusterAlerts configures delivery of server alerts.
@@ -173,6 +175,11 @@ func (f File) Validate() error {
 	}
 	if f.Cluster.Alerts != nil {
 		if err := f.Cluster.Alerts.Validate(); err != nil {
+			return fmt.Errorf("cluster: %w", err)
+		}
+	}
+	if f.Cluster.Trivy != nil {
+		if err := f.Cluster.Trivy.Validate(); err != nil {
 			return fmt.Errorf("cluster: %w", err)
 		}
 	}

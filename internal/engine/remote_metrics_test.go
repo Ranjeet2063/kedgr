@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"testing"
@@ -13,7 +14,7 @@ import (
 // metricsNode is a node of Swarm node nodeID that answers its hello, a host sample with 4 CPUs and one container, c9.
 func metricsNode(nodeID string) http.Handler {
 	bodies := map[string]string{
-		nodeproto.HelloPath:      `{"protocol":1,"node_id":"` + nodeID + `"}`,
+		nodeproto.HelloPath:      fmt.Sprintf(`{"protocol":%d,"node_id":%q}`, nodeproto.Protocol, nodeID),
 		nodeproto.HostPath:       `{"cpu_count":4,"load":[0.5]}`,
 		"/v1.44/containers/json": `[{"Id":"c9","Labels":{"kedgr.project":"demo","kedgr.environment":"lab"}}]`,
 	}
@@ -89,7 +90,7 @@ func TestRemoteMetricsComposeVisibility(t *testing.T) {
 			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case nodeproto.HelloPath:
-					io.WriteString(w, `{"protocol":1,"node_id":"`+nodeID+`"}`) //nolint:errcheck // The agent's decode determines the result.
+					fmt.Fprintf(w, `{"protocol":%d,"node_id":%q}`, nodeproto.Protocol, nodeID) //nolint:errcheck // The agent's decode determines the result.
 				case "/v1.44/containers/json":
 					io.WriteString(w, `[{"Id":"c9","Labels":{"kedgr.project":"demo","kedgr.environment":"lab"}},`+ //nolint:errcheck // The agent's decode determines the result.
 						`{"Id":"k2","Labels":{"com.docker.compose.project":"shop","com.docker.compose.service":"db"}},`+

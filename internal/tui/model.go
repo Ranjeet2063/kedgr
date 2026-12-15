@@ -355,6 +355,20 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.detail != nil && m.detail.path == msg.app {
 			m.detail.hist, m.detail.histLoaded, m.detail.histErr = msg.rows, true, ""
 		}
+	case checksMsg:
+		if msg.target != m.detail || m.detail == nil {
+			if m.detail == nil {
+				delete(m.status.inflight, "checks")
+			}
+			break
+		}
+		delete(m.status.inflight, "checks")
+		if msg.err != "" {
+			m.detail.checksErr = "checks unavailable"
+		} else {
+			m.ok("checks")
+			m.detail.checks, m.detail.checksErr = msg.rows, ""
+		}
 	case serversMsg:
 		m.ok("servers")
 		changed := m.server.setServers(msg.rows)
@@ -482,6 +496,9 @@ func (m *Model) poll(now time.Time) tea.Cmd {
 	if m.active == tabApps && due("history", historyEvery) {
 		cmds = append(cmds, m.detailHistory())
 	}
+	if m.active == tabApps && due("checks", historyEvery) {
+		cmds = append(cmds, m.detailChecks())
+	}
 	return tea.Batch(cmds...)
 }
 
@@ -489,10 +506,10 @@ func (m *Model) poll(now time.Time) tea.Cmd {
 const noteFor = 20 * time.Second
 
 // refreshAll reads again what an action may have changed: the apps, the lock, the pending count, the approvals and the history
-// of the app that is open.
+// and checks of the app that is open.
 func (m *Model) refreshAll() tea.Cmd {
 	cmds := []tea.Cmd{m.start("apps", m.c.fetchApps()), m.start("lock", m.c.fetchLock()), m.start("pending", m.c.fetchPending()),
-		m.start("approvals", m.c.fetchApprovals()), m.detailHistory()}
+		m.start("approvals", m.c.fetchApprovals()), m.detailHistory(), m.detailChecks()}
 	return tea.Batch(cmds...)
 }
 
@@ -512,7 +529,7 @@ func (m *Model) openApp(name string) tea.Cmd {
 	cmd := m.setTab(tabApps)
 	m.detail = newDetail(a)
 	m.layout()
-	return tea.Batch(cmd, m.detailHistory())
+	return tea.Batch(cmd, m.detailHistory(), m.detailChecks())
 }
 
 // startAction opens the overlay of an action on the app or the approval that the view shows.
@@ -559,7 +576,7 @@ func (m *Model) refreshNow() tea.Cmd {
 	cmds := []tea.Cmd{m.start("apps", m.c.fetchApps()), m.start("lock", m.c.fetchLock()), m.start("pending", m.c.fetchPending())}
 	switch m.active {
 	case tabApps:
-		cmds = append(cmds, m.detailHistory())
+		cmds = append(cmds, m.detailHistory(), m.detailChecks())
 	case tabApprovals:
 		cmds = append(cmds, m.start("approvals", m.c.fetchApprovals()))
 	case tabServer:
@@ -802,7 +819,7 @@ func (m *Model) keyApps(msg tea.KeyPressMsg) tea.Cmd {
 			if app, ok := m.apps.selected(); ok {
 				m.detail = newDetail(app)
 				m.layout()
-				return m.detailHistory()
+				return tea.Batch(m.detailHistory(), m.detailChecks())
 			}
 			return nil
 		case key.Matches(msg, k.Logs):

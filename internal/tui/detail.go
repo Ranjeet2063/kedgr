@@ -12,7 +12,7 @@ import (
 	"charm.land/lipgloss/v2/tree"
 )
 
-// detailModel is the detail of one app: a scrollable view of its roles, replicas, deploys, jobs and backups.
+// detailModel is the detail of one app: a scrollable view of its roles, replicas, checks, deploys, jobs and backups.
 type detailModel struct {
 	vp viewport.Model
 	// key identifies the app across refreshes. An empty path means there is no deploy history.
@@ -21,6 +21,8 @@ type detailModel struct {
 	hist       []historyRow
 	histLoaded bool
 	histErr    string
+	checks     []api.CheckState
+	checksErr  string
 }
 
 func newDetail(app api.App) *detailModel {
@@ -104,6 +106,14 @@ func (d *detailModel) content(st styles, now time.Time, w int) string {
 		}
 	}
 	b.WriteString("\n")
+
+	checks := d.vulnerabilityLines(st, w)
+	for _, l := range checks {
+		line(l)
+	}
+	if len(checks) > 0 {
+		b.WriteString("\n")
+	}
 
 	// Recent deploys.
 	if d.path != "" {

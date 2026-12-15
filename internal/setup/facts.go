@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"kedgr/internal/engine"
 )
@@ -56,6 +57,15 @@ type Facts struct {
 	DataDirStat     string // /var/lib/kedgr: "OWNER:GROUP MODE"; empty when it does not exist
 	AgentConfig     bool   // /etc/kedgr/agent.json exists
 	AgentConfigStat string // "OWNER:GROUP MODE"
+
+	// Server clock and time zone, plus installed Trivy binary and private scanner directory state.
+	ZoneName         string    // IANA zone from /etc/localtime symlink under zoneinfo, or "" when unknown
+	ZoneOffset       string    // numeric UTC offset from date +%z, e.g. "+1000"
+	ZoneAbbr         string    // zone abbreviation from date +%Z, e.g. "AEST"
+	ServerTime       time.Time // server's UTC clock observation from date +%s
+	TrivySHA         string    // /usr/local/lib/kedgr/trivy (regular file, not symlink)
+	TrivyDirStat     string    // /var/lib/kedgr/trivy: "OWNER:GROUP MODE"
+	NodeTrivyDirStat string    // /var/lib/kedgr-node/trivy: "OWNER:GROUP MODE"
 }
 
 // probeScript prints the facts as key=value lines. It only reads, so a dry run can run it. Every command is silenced and
@@ -133,6 +143,19 @@ echo "service_active=$(systemctl is-active kedgr 2>/dev/null)"
 echo "service_enabled=$(systemctl is-enabled kedgr 2>/dev/null)"
 d=/var/lib/kedgr
 [ -d "$d" ] && echo "data_dir_stat=$(stat -c '%%U:%%G %%a' "$d" 2>/dev/null)"
+echo "clock=$(date '+%%s %%z %%Z' 2>/dev/null)"
+if [ -L /etc/localtime ]; then
+  tz=$(readlink -f /etc/localtime 2>/dev/null || readlink /etc/localtime 2>/dev/null)
+  case "$tz" in
+    */zoneinfo/*) printf 'zone_name=%%s\n' "${tz#*/zoneinfo/}" ;;
+  esac
+fi
+tb=/usr/local/lib/kedgr/trivy
+[ -f "$tb" ] && [ ! -L "$tb" ] && echo "trivy_sha=$(sha256sum "$tb" 2>/dev/null | cut -d' ' -f1)"
+td=/var/lib/kedgr/trivy
+[ -d "$td" ] && [ ! -L "$td" ] && echo "trivy_dir_stat=$(stat -c '%%U:%%G %%a' "$td" 2>/dev/null)"
+ntd=/var/lib/kedgr-node/trivy
+[ -d "$ntd" ] && [ ! -L "$ntd" ] && echo "node_trivy_dir_stat=$(stat -c '%%U:%%G %%a' "$ntd" 2>/dev/null)"
 exit 0
 `
 
@@ -253,9 +276,63 @@ func ParseFacts(out string) *Facts {
 			f.AgentConfig = value == "yes"
 		case "agent_config_stat":
 			f.AgentConfigStat = value
+		case "clock":
+			if serverTime, offset, abbr, ok := parseProbeClock(value); ok {
+				f.ServerTime, f.ZoneOffset, f.ZoneAbbr = serverTime, offset, abbr
+			}
+		case "zone_name":
+			if name, ok := parseProbeZoneName(value); ok {
+				f.ZoneName = name
+			}
+		case "trivy_sha":
+			if stateSHA256.MatchString(value) {
+				f.TrivySHA = value
+			}
+		case "trivy_dir_stat":
+			f.TrivyDirStat = value
+		case "node_trivy_dir_stat":
+			f.NodeTrivyDirStat = value
 		}
 	}
 	return f
+}
+
+var (
+	probeZoneName   = regexp.MustCompile(`^[A-Za-z0-9_+.-]+(/[A-Za-z0-9_+.-]+)*$`)
+	probeZoneOffset = regexp.MustCompile(`^[+-]([01][0-9]|2[0-3])[0-5][0-9]$`)
+	probeZoneAbbr   = regexp.MustCompile(`^[A-Za-z0-9+-]{1,16}$`)
+)
+
+func parseProbeZoneName(raw string) (string, bool) {
+	raw = strings.TrimPrefix(raw, "posix/")
+	raw = strings.TrimPrefix(raw, "right/")
+	if raw == "" || len(raw) > 128 || raw == "Local" || strings.Contains(raw, "..") || !probeZoneName.MatchString(raw) {
+		return "", false
+	}
+	return raw, true
+}
+
+func parseProbeClock(raw string) (time.Time, string, string, bool) {
+	fields := strings.Fields(raw)
+	if len(fields) < 2 || len(fields) > 3 {
+		return time.Time{}, "", "", false
+	}
+	sec, err := strconv.ParseInt(fields[0], 10, 64)
+	if err != nil || sec <= 0 {
+		return time.Time{}, "", "", false
+	}
+	offset := fields[1]
+	if !probeZoneOffset.MatchString(offset) {
+		return time.Time{}, "", "", false
+	}
+	abbr := ""
+	if len(fields) == 3 {
+		if !probeZoneAbbr.MatchString(fields[2]) {
+			return time.Time{}, "", "", false
+		}
+		abbr = fields[2]
+	}
+	return time.Unix(sec, 0).UTC(), offset, abbr, true
 }
 
 // DockerBuild identifies the Docker a daemon runs, as its /version reports it.

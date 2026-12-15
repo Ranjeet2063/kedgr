@@ -1,0 +1,338 @@
+package setup
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path"
+	"strconv"
+	"strings"
+	"time"
+	_ "time/tzdata"
+
+	"kedgr/internal/trivy"
+)
+
+const (
+	defaultTrivyHour trivy.Hour = 2
+
+	trivyLibDir          = "/usr/local/lib/kedgr"
+	trivyBinPath         = trivyLibDir + "/trivy"
+	trivyAgentDataDir    = dataDir + "/trivy"
+	trivyNodeDataDir     = "/var/lib/kedgr-node/trivy"
+	trivyMaxArchiveBytes = 128 * 1024 * 1024
+)
+
+// TrivyChoice captures the operator's scanner flags for one setup run.
+type TrivyChoice struct {
+	Enable  bool
+	Disable bool
+	Hour    *trivy.Hour
+}
+
+// ResolveTrivy determines the desired scanner configuration from the saved setting and CLI flags.
+func ResolveTrivy(previous *trivy.Config, choice TrivyChoice) (*trivy.Config, error) {
+	if choice.Enable && choice.Disable {
+		return nil, errors.New("cannot combine --enable-trivy and --disable-trivy")
+	}
+	if choice.Hour != nil && !choice.Enable {
+		return nil, errors.New("--trivy-hour requires --enable-trivy")
+	}
+	if choice.Hour != nil {
+		if err := (trivy.Config{Hour: *choice.Hour}).Validate(); err != nil {
+			return nil, err
+		}
+	}
+	if previous != nil {
+		if err := previous.Validate(); err != nil {
+			return nil, err
+		}
+	}
+	switch {
+	case choice.Disable:
+		return nil, nil
+	case choice.Enable:
+		if choice.Hour != nil {
+			return &trivy.Config{Hour: *choice.Hour}, nil
+		}
+		if previous != nil {
+			return &trivy.Config{Hour: previous.Hour}, nil
+		}
+		return &trivy.Config{Hour: defaultTrivyHour}, nil
+	default:
+		return cloneTrivyConfig(previous), nil
+	}
+}
+
+func cloneTrivyConfig(cfg *trivy.Config) *trivy.Config {
+	if cfg == nil {
+		return nil
+	}
+	copy := *cfg
+	return &copy
+}
+
+func trivyConfigEqual(a, b *trivy.Config) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Hour == b.Hour
+}
+
+// TrivyConfig returns the resolved scanner configuration for this session, or nil when disabled or unresolved.
+func (s *Session) TrivyConfig() *trivy.Config {
+	if !s.trivyResolved {
+		return nil
+	}
+	return cloneTrivyConfig(s.trivyConfig)
+}
+
+func (s *Session) resolveTrivy(ctx context.Context) (*trivy.Config, error) {
+	if s.trivyResolved {
+		return cloneTrivyConfig(s.trivyConfig), nil
+	}
+	if s.Opts.TrivyFromAgentGiven {
+		if s.Opts.TrivyFromAgent != nil {
+			if err := s.Opts.TrivyFromAgent.Validate(); err != nil {
+				return nil, err
+			}
+		}
+		s.trivyConfig = cloneTrivyConfig(s.Opts.TrivyFromAgent)
+		s.trivyResolved = true
+		return cloneTrivyConfig(s.trivyConfig), nil
+	}
+	var previous *trivy.Config
+	if s.agentCfg != nil {
+		previous = s.agentCfg.Cluster.Trivy
+	} else {
+		if !s.configRead {
+			if _, err := s.loadConfig(ctx, true); err != nil {
+				return nil, err
+			}
+		}
+		if s.existing != nil {
+			previous = s.existing.Cluster.Trivy
+		}
+	}
+	resolved, err := ResolveTrivy(previous, s.Opts.Trivy)
+	if err != nil {
+		return nil, err
+	}
+	s.trivyConfig = resolved
+	s.trivyResolved = true
+	return cloneTrivyConfig(s.trivyConfig), nil
+}
+
+// trivyInstallScript downloads the pinned Trivy archive into a private directory on the destination filesystem,
+// verifies the archive SHA-256 before extracting the single regular trivy executable, verifies the extracted
+// binary SHA-256, and atomically installs it as root:root 0755 without executing it.
+func trivyInstallScript(asset trivy.Asset, fetch string) string {
+	maxBytes := strconv.Itoa(trivyMaxArchiveBytes)
+	var download string
+	if fetch == "wget" {
+		download = "wget --no-hsts --https-only --connect-timeout=30 --read-timeout=30 --timeout=300 --tries=1 -qO \"$archive\" " + shellQuote(asset.URL)
+	} else {
+		download = "curl --proto =https --proto-redir =https --connect-timeout 30 --max-time 300 --max-filesize " + maxBytes + " -fsSL " + shellQuote(asset.URL) + " -o \"$archive\""
+	}
+	return "# install trivy\n" +
+		"set -eu\n" +
+		"umask 077\n" +
+		"dir=" + shellQuote(trivyLibDir) + "\n" +
+		"dest=" + shellQuote(trivyBinPath) + "\n" +
+		"if [ -L \"$dir\" ] || { [ -e \"$dir\" ] && [ ! -d \"$dir\" ]; }; then\n" +
+		"  echo 'trivy install directory is not a regular directory' >&2\n" +
+		"  exit 1\n" +
+		"fi\n" +
+		"if [ -L \"$dest\" ] || { [ -e \"$dest\" ] && [ ! -f \"$dest\" ]; }; then\n" +
+		"  echo 'trivy destination is not a regular file' >&2\n" +
+		"  exit 1\n" +
+		"fi\n" +
+		"install -d -o root -g root -m 0755 \"$dir\"\n" +
+		"tmp=$(mktemp -d \"$dir/.kedgr-trivy.XXXXXX\")\n" +
+		"trap 'rm -rf \"$tmp\"' EXIT\n" +
+		"archive=\"$tmp/archive.tar.gz\"\n" +
+		download + "\n" +
+		"size=$(wc -c < \"$archive\")\n" +
+		"if [ \"$size\" -le 0 ] || [ \"$size\" -gt " + maxBytes + " ]; then\n" +
+		"  echo 'archive size out of bounds' >&2\n" +
+		"  exit 1\n" +
+		"fi\n" +
+		"printf '%s  %s\\n' " + shellQuote(asset.ArchiveSHA256) + " \"$archive\" | sha256sum -c - >/dev/null 2>&1 || { echo 'archive checksum mismatch' >&2; exit 1; }\n" +
+		"mkdir \"$tmp/extract\"\n" +
+		"tar -xzf \"$archive\" -C \"$tmp/extract\" -- trivy\n" +
+		"if [ ! -f \"$tmp/extract/trivy\" ] || [ -L \"$tmp/extract/trivy\" ]; then\n" +
+		"  echo 'extracted trivy is not a regular file' >&2\n" +
+		"  exit 1\n" +
+		"fi\n" +
+		"printf '%s  %s\\n' " + shellQuote(asset.BinarySHA256) + " \"$tmp/extract/trivy\" | sha256sum -c - >/dev/null 2>&1 || { echo 'binary checksum mismatch' >&2; exit 1; }\n" +
+		"chown root:root \"$tmp/extract/trivy\"\n" +
+		"chmod 0755 \"$tmp/extract/trivy\"\n" +
+		"if [ -L \"$dest\" ] || { [ -e \"$dest\" ] && [ ! -f \"$dest\" ]; }; then\n" +
+		"  echo 'trivy destination is not a regular file' >&2\n" +
+		"  exit 1\n" +
+		"fi\n" +
+		"mv -fT -- \"$tmp/extract/trivy\" \"$dest\"\n"
+}
+
+func trivyDirScript(dir string) string {
+	parent := path.Dir(dir)
+	return "# prepare trivy directory\n" +
+		"set -eu\n" +
+		"umask 077\n" +
+		"for d in " + shellQuote(parent) + " " + shellQuote(dir) + "; do\n" +
+		"  if [ -L \"$d\" ] || { [ -e \"$d\" ] && [ ! -d \"$d\" ]; }; then\n" +
+		"    echo 'trivy directory is not a regular directory' >&2\n" +
+		"    exit 1\n" +
+		"  fi\n" +
+		"done\n" +
+		"install -d -o kedgr -g kedgr -m 0700 " + shellQuote(parent) + " " + shellQuote(dir) + "\n"
+}
+
+func parseZoneOffsetSeconds(offset string) (int, bool) {
+	if !probeZoneOffset.MatchString(offset) {
+		return 0, false
+	}
+	hours, err := strconv.Atoi(offset[1:3])
+	if err != nil {
+		return 0, false
+	}
+	mins, err := strconv.Atoi(offset[3:5])
+	if err != nil {
+		return 0, false
+	}
+	sec := hours*3600 + mins*60
+	if offset[0] == '-' {
+		sec = -sec
+	}
+	return sec, true
+}
+
+func trivyScheduleSummary(f *Facts, hour trivy.Hour) (string, error) {
+	if f == nil || f.ServerTime.IsZero() {
+		return "", errors.New("could not read the server's clock and time zone")
+	}
+	var loc *time.Location
+	var zoneLabel string
+	if f.ZoneName != "" {
+		if loaded, err := time.LoadLocation(f.ZoneName); err == nil {
+			loc = loaded
+			zoneLabel = f.ZoneName
+		}
+	}
+	if loc == nil {
+		sec, ok := parseZoneOffsetSeconds(f.ZoneOffset)
+		if !ok {
+			return "", errors.New("could not read the server's time zone")
+		}
+		abbr := f.ZoneAbbr
+		if abbr == "" {
+			abbr = "UTC" + f.ZoneOffset
+		}
+		loc = time.FixedZone(abbr, sec)
+		zoneLabel = fmt.Sprintf("unknown zone (%s %s)", abbr, f.ZoneOffset)
+	}
+	next, err := trivy.Next(hour, loc, f.ServerTime)
+	if err != nil {
+		return "", err
+	}
+	nextLocal := next.In(loc)
+	if !strings.HasPrefix(zoneLabel, "unknown zone (") {
+		zoneLabel = fmt.Sprintf("%s (%s)", zoneLabel, nextLocal.Format("-0700"))
+	}
+	return fmt.Sprintf("daily at %02d:00 %s, next %s", hour, zoneLabel, nextLocal.Format("2006-01-02 15:04 -0700 MST")), nil
+}
+
+func trivyFetchTool(f *Facts) (string, error) {
+	switch {
+	case f.Curl:
+		return "curl", nil
+	case f.Wget:
+		return "wget", nil
+	}
+	return "", errors.New("neither curl nor wget is available on the server to download Trivy")
+}
+
+func trivyStep(ctx context.Context, s *Session) (string, string, error) {
+	cfg, err := s.resolveTrivy(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	if cfg == nil {
+		return StatusOK, "scans are off", nil
+	}
+	f, err := s.facts(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	arch := goArch(f.Arch)
+	asset, err := trivy.PinnedAsset(arch)
+	if err != nil {
+		return "", "", fmt.Errorf("unsupported CPU architecture %s for Trivy", orUnknown(clean(f.Arch)))
+	}
+	scheduleSummary, err := trivyScheduleSummary(f, cfg.Hour)
+	if err != nil {
+		return "", "", err
+	}
+	scannerDir := trivyAgentDataDir
+	dirStat := f.TrivyDirStat
+	if s.Opts.AgentServer != "" {
+		scannerDir = trivyNodeDataDir
+		dirStat = f.NodeTrivyDirStat
+	}
+	needBinary := f.TrivySHA != asset.BinarySHA256
+	needDir := dirStat != wantPrivateDir
+	if !needBinary && !needDir {
+		return StatusOK, fmt.Sprintf("trivy v%s, %s", trivy.Version, scheduleSummary), nil
+	}
+	var installCmd, dirCmd string
+	if needBinary {
+		fetch, err := trivyFetchTool(f)
+		if err != nil {
+			return "", "", err
+		}
+		installCmd = trivyInstallScript(asset, fetch)
+	}
+	if needDir {
+		dirCmd = trivyDirScript(scannerDir)
+	}
+	if s.DryRun {
+		if needBinary {
+			s.Log.Would(installCmd)
+		}
+		if needDir {
+			s.Log.Would(dirCmd)
+		}
+		switch {
+		case needBinary && needDir:
+			return StatusWouldChange, fmt.Sprintf("would install trivy v%s and prepare %s (%s)", trivy.Version, scannerDir, scheduleSummary), nil
+		case needBinary:
+			return StatusWouldChange, fmt.Sprintf("would install trivy v%s (%s)", trivy.Version, scheduleSummary), nil
+		default:
+			return StatusWouldChange, fmt.Sprintf("would prepare %s (trivy v%s, %s)", scannerDir, trivy.Version, scheduleSummary), nil
+		}
+	}
+	if needBinary {
+		if _, err := s.change(ctx, "installing trivy", installCmd); err != nil {
+			return "", "", err
+		}
+		f.TrivySHA = asset.BinarySHA256
+	}
+	if needDir {
+		if _, err := s.change(ctx, "preparing "+scannerDir, dirCmd); err != nil {
+			return "", "", err
+		}
+		if s.Opts.AgentServer != "" {
+			f.NodeTrivyDirStat = wantPrivateDir
+		} else {
+			f.TrivyDirStat = wantPrivateDir
+		}
+	}
+	switch {
+	case needBinary && needDir:
+		return StatusChanged, fmt.Sprintf("installed trivy v%s and prepared %s (%s)", trivy.Version, scannerDir, scheduleSummary), nil
+	case needBinary:
+		return StatusChanged, fmt.Sprintf("installed trivy v%s (%s)", trivy.Version, scheduleSummary), nil
+	default:
+		return StatusChanged, fmt.Sprintf("prepared %s (trivy v%s, %s)", scannerDir, trivy.Version, scheduleSummary), nil
+	}
+}

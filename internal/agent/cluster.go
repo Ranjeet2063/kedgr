@@ -17,6 +17,7 @@ import (
 	"kedgr/internal/metrics"
 	"kedgr/internal/monitor"
 	"kedgr/internal/state"
+	"kedgr/internal/trivy"
 )
 
 // The cluster store's owner, as the state package defines it.
@@ -27,18 +28,19 @@ const (
 
 // Cluster owns the agent's server state and alert configuration.
 type Cluster struct {
-	store       *state.Store
-	alerts      *ClusterAlerts
-	alertConfig Config
-	hostname    string
-	shared      Shared
-	samples     monitor.Samples
-	root        string
-	mu          sync.Mutex
-	remoteRoots map[string]string
-	mon         *monitor.Monitor
-	cancel      context.CancelFunc
-	done        chan struct{}
+	store         *state.Store
+	alerts        *ClusterAlerts
+	alertConfig   Config
+	hostname      string
+	shared        Shared
+	samples       monitor.Samples
+	root          string
+	mu            sync.Mutex
+	remoteRoots   map[string]string
+	mon           *monitor.Monitor
+	trivySnapshot func() trivy.Checkpoint
+	cancel        context.CancelFunc
+	done          chan struct{}
 }
 
 // OpenCluster opens and claims the server state of a validated file.
@@ -161,6 +163,9 @@ func (c *Cluster) checkSet(ctx context.Context) ([]monitor.Check, bool) {
 	out = append(out, hostChecks(c.shared.Engine, c.alertConfig.Listen)...)
 	multi, complete := c.clusterMultiServerChecks(ctx)
 	out = append(out, multi...)
+	trivyChecks, trivyComplete := c.trivyChecks()
+	out = append(out, trivyChecks...)
+	complete = complete && trivyComplete
 	if c.alerts != nil {
 		for _, channel := range c.publicAlertChannels(ctx) {
 			out = append(out, monitor.AlertSecretCheck(channel.name, func(ctx context.Context) (bool, string) {
@@ -275,6 +280,13 @@ func (c *Cluster) notifier(ctx context.Context) (monitor.Notifier, time.Duration
 		return nil, 0, nil
 	}
 	return notifiers, alerts.ReminderInterval(), nil
+}
+
+func (c *Cluster) kickTrivy() {
+	if c == nil || c.mon == nil {
+		return
+	}
+	c.mon.Kick("trivy:")
 }
 
 // Close stops the monitor before releasing its store.

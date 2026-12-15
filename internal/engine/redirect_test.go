@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"sync/atomic"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"kedgr/internal/logs"
+	"kedgr/internal/nodeproto"
 )
 
 // A remote client follows no redirect, on its own client or on the clients derived from it for a stream or a caller's
@@ -23,7 +25,7 @@ func TestRemoteClientsFollowNoRedirect(t *testing.T) {
 			switch r.URL.Path {
 			case "/target":
 				followed.Add(1)
-				io.WriteString(w, `{"protocol":1,"node_id":"n2"}`) //nolint:errcheck // The client's decode determines the result.
+				fmt.Fprintf(w, `{"protocol":%d,"node_id":"n2"}`, nodeproto.Protocol) //nolint:errcheck // The client's decode determines the result.
 			case "/v1.44/containers/c1/json":
 				io.WriteString(w, `{"Config":{"Tty":false}}`) //nolint:errcheck // The client's decode determines the result.
 			default:

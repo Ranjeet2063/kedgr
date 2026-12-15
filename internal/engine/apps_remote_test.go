@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"maps"
@@ -46,7 +47,7 @@ func appsCluster() *recordedDocker {
 // is the answer to c2's inspect, and "404" a 404.
 func api2Node(fail, c2 string) http.Handler {
 	bodies := map[string]string{
-		nodeproto.HelloPath: `{"protocol":1,"node_id":"n2"}`,
+		nodeproto.HelloPath: fmt.Sprintf(`{"protocol":%d,"node_id":"n2"}`, nodeproto.Protocol),
 		"/v1.44/containers/json": `[{"Id":"c2","Labels":{"kedgr.project":"demo","kedgr.environment":"lab","com.docker.swarm.task.id":"T2"}},` +
 			`{"Id":"k2","Image":"img","State":"running","Labels":{"com.docker.compose.project":"shop","com.docker.compose.service":"db"}},` +
 			`{"Id":"f9","Image":"img","State":"running","Labels":{"com.docker.compose.project":"theirs","com.docker.compose.service":"db"}}]`,
@@ -236,7 +237,7 @@ func TestRemoteComposeOwnershipCacheAndReuse(t *testing.T) {
 				mu.Unlock()
 				switch r.URL.Path {
 				case nodeproto.HelloPath:
-					io.WriteString(w, `{"protocol":1,"node_id":"n2"}`) //nolint:errcheck // The agent's decode determines the result.
+					fmt.Fprintf(w, `{"protocol":%d,"node_id":"n2"}`, nodeproto.Protocol) //nolint:errcheck // The agent's decode determines the result.
 				case "/v1.44/containers/json":
 					io.WriteString(w, `[{"Id":"c2","Labels":{"kedgr.project":"demo","kedgr.environment":"lab","com.docker.swarm.task.id":"T2"}},`+ //nolint:errcheck // The agent's decode determines the result.
 						`{"Id":"k2","Image":"img","State":"running","Labels":{"com.docker.compose.project":"shop","com.docker.compose.service":"db"}},`+
@@ -421,7 +422,7 @@ func TestRemoteComposeOwnershipCacheAndReuse(t *testing.T) {
 			node := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case r.URL.Path == nodeproto.HelloPath:
-					io.WriteString(w, `{"protocol":1,"node_id":"n2"}`) //nolint:errcheck // The agent's decode determines the result.
+					fmt.Fprintf(w, `{"protocol":%d,"node_id":"n2"}`, nodeproto.Protocol) //nolint:errcheck // The agent's decode determines the result.
 				case r.URL.Path == "/v1.44/containers/json":
 					io.WriteString(w, listBody) //nolint:errcheck // The agent's decode determines the result.
 				case strings.HasPrefix(r.URL.Path, "/v1.44/containers/"):
@@ -481,7 +482,7 @@ func TestRemoteComposeOwnershipCacheAndReuse(t *testing.T) {
 			node := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case r.URL.Path == nodeproto.HelloPath:
-					io.WriteString(w, `{"protocol":1,"node_id":"n2"}`) //nolint:errcheck // The agent's decode determines the result.
+					fmt.Fprintf(w, `{"protocol":%d,"node_id":"n2"}`, nodeproto.Protocol) //nolint:errcheck // The agent's decode determines the result.
 				case r.URL.Path == "/v1.44/containers/json":
 					io.WriteString(w, listBody) //nolint:errcheck // The agent's decode determines the result.
 				case r.URL.Path == "/v1.44/containers/k2/json":

@@ -128,7 +128,7 @@ func composeHandler(t *testing.T, docker *fakeDocker, root string) http.Handler 
 	}
 	f := File{Listen: "127.0.0.1:7711", DockerSocket: DefaultDockerSocket, TokenDigest: nodeproto.TokenDigest(testToken)}
 	helper := engine.Compose{Command: []string{os.Args[0], "-test.run=^TestNodeComposeHelperProcess$", "--", "node-compose-sentinel"}}
-	h, err := Handler(f, allow, docker.dial, fakeHost{}, helper, root)
+	h, err := Handler(f, allow, docker.dial, fakeHost{}, helper, root, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -259,7 +259,7 @@ func TestComposeWithoutTheCLIIs503(t *testing.T) {
 	}
 	f := File{Listen: "127.0.0.1:7711", DockerSocket: DefaultDockerSocket, TokenDigest: nodeproto.TokenDigest(testToken)}
 	root := t.TempDir()
-	h, err := Handler(f, allow, newFakeDocker(t).dial, fakeHost{}, engine.Compose{Command: []string{filepath.Join(root, "no-compose")}}, root)
+	h, err := Handler(f, allow, newFakeDocker(t).dial, fakeHost{}, engine.Compose{Command: []string{filepath.Join(root, "no-compose")}}, root, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,7 +269,7 @@ func TestComposeWithoutTheCLIIs503(t *testing.T) {
 	}
 	// A docker binary whose Compose plugin is missing is found on the path, but the whole configured command does not
 	// run: every Compose request is 503 compose before the node writes anything (4d review F10).
-	noPlugin, err := Handler(f, allow, newFakeDocker(t).dial, fakeHost{}, engine.Compose{Command: []string{os.Args[0], "-test.run=^TestNodeComposeHelperProcess$", "--", "node-compose-no-plugin"}}, root)
+	noPlugin, err := Handler(f, allow, newFakeDocker(t).dial, fakeHost{}, engine.Compose{Command: []string{os.Args[0], "-test.run=^TestNodeComposeHelperProcess$", "--", "node-compose-no-plugin"}}, root, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -19,6 +19,7 @@ import (
 	"kedgr/internal/credstore"
 	"kedgr/internal/engine"
 	"kedgr/internal/keywrap"
+	"kedgr/internal/trivy"
 )
 
 // Statuses of a step.
@@ -74,11 +75,14 @@ type Options struct {
 	NewAgentRunner func() (Runner, error)
 	// CheckAgentProtocol enforces that the agent's server speaks at least this CLI's nodeproto.Protocol before
 	// mutating a joining box (used by --server <node>).
-	CheckAgentProtocol bool
-	Protected          bool
-	NoInstallDocker    bool
-	ClusterAlertsGiven bool
-	ClusterAlerts      *agent.ClusterAlerts
+	CheckAgentProtocol  bool
+	Protected           bool
+	NoInstallDocker     bool
+	ClusterAlertsGiven  bool
+	ClusterAlerts       *agent.ClusterAlerts
+	Trivy               TrivyChoice
+	TrivyFromAgent      *trivy.Config
+	TrivyFromAgentGiven bool
 
 	Binary  string // --binary: the Linux build of Kedgr to install instead of this CLI or the release
 	KeyFile string // --key-file: the saved encryption key to install
@@ -214,6 +218,9 @@ type Session struct {
 	leaveWorkerActive    bool        // true when the leaving server is still active in this Swarm
 	// buildMismatch holds both Docker builds when this run's preflight saw that this server and the agent's server differ.
 	buildMismatch *struct{ own, agent DockerBuild }
+
+	trivyResolved bool
+	trivyConfig   *trivy.Config
 }
 
 // StepResult is what a step reported.
@@ -237,14 +244,14 @@ type Step struct {
 // Steps is every step of setup, in order: the server is prepared, the environment installed, the CLI configured, and the
 // agent verified before the key copy is offered.
 func Steps() []Step {
-	return slices.Concat(PrepareSteps(), InstallSteps(),
+	return slices.Concat(PrepareSteps(), []Step{{"trivy", trivyStep}}, InstallSteps(),
 		[]Step{{"cli_config", cliConfigStep}, {"cli_token", tokenStoreStep}, VerifyStep(), {"cli_key", keyCopyStep}})
 }
 
 // AgentSteps is Steps with the Swarm node label step placed after binary (once Swarm is active and the helper binary is
 // staged, and before install steps mutate state or config).
 func AgentSteps() []Step {
-	return slices.Concat(PrepareSteps(), []Step{LabelStep()}, InstallSteps(),
+	return slices.Concat(PrepareSteps(), []Step{LabelStep(), {"trivy", trivyStep}}, InstallSteps(),
 		[]Step{{"cli_config", cliConfigStep}, {"cli_token", tokenStoreStep}, VerifyStep(), {"cli_key", keyCopyStep}})
 }
 
@@ -263,6 +270,7 @@ func NodeSteps() []Step {
 		{"network", nodeNetworkStep},
 		{"label", nodeLabelStep},
 		{"rotate", nodeRotateStep},
+		{"trivy", trivyStep},
 		{"node", nodeStep},
 		{"verify", nodeVerifyStep},
 	}
@@ -396,6 +404,9 @@ func checkStep(ctx context.Context, s *Session) (string, string, error) {
 		return "", "", fmt.Errorf("unsupported CPU architecture %s: Kedgr supports x86_64 and aarch64", orUnknown(clean(f.Arch)))
 	}
 	if err := s.resolveListen(ctx, f); err != nil {
+		return "", "", err
+	}
+	if _, err := s.resolveTrivy(ctx); err != nil {
 		return "", "", err
 	}
 	cfg, err := s.desiredFile(f)

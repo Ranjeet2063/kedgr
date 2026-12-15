@@ -17,7 +17,7 @@ import (
 	"kedgr/internal/node"
 	"kedgr/internal/nodeproto"
 	"kedgr/internal/scope"
-	"kedgr/internal/strictjson"
+	"kedgr/internal/trivy"
 )
 
 const (
@@ -91,8 +91,7 @@ func probeNodeBox(ctx context.Context, r Runner) (nodeBoxState, error) {
 			return nodeBoxState{}, err
 		}
 		if cfgRes.Code == 0 {
-			var parsed node.File
-			if strictjson.Unmarshal(cfgRes.Stdout, &parsed) == nil {
+			if parsed, err := node.ParseFile(cfgRes.Stdout); err == nil {
 				st.cfg = &parsed
 			}
 		}
@@ -258,11 +257,13 @@ func nodeUnitWriteScript() string {
 		"systemctl daemon-reload\n"
 }
 
-func buildNodeConfig(addr netip.AddrPort, digest string, existing *node.File) ([]byte, error) {
+func buildNodeConfig(addr netip.AddrPort, digest string, existing *node.File, server string, trivyCfg *trivy.Config) ([]byte, error) {
 	cfg := node.File{
 		Listen:       addr.String(),
 		DockerSocket: node.DefaultDockerSocket,
 		TokenDigest:  digest,
+		Server:       server,
+		Trivy:        cloneTrivyConfig(trivyCfg),
 	}
 	if existing != nil {
 		if existing.DockerSocket != "" {
@@ -455,9 +456,15 @@ func nodeStep(ctx context.Context, s *Session) (string, string, error) {
 			return "", "", err
 		}
 	}
+	wantTrivy, err := s.resolveTrivy(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	wantServer := s.Opts.Server
 	unit := nodeUnitContent()
 	needRegister := regDigest == "" || box.cfg == nil || box.cfg.TokenDigest != regDigest || box.cfg.Listen != wantAddr.String()
-	nodeConfigChanged := needRegister || box.cfg == nil || box.cfg.Listen != wantAddr.String() || box.cfg.TokenDigest != regDigest || box.configStat != wantNodeConfigStat
+	nodeSettingsChanged := box.cfg != nil && (box.cfg.Server != wantServer || !trivyConfigEqual(box.cfg.Trivy, wantTrivy))
+	nodeConfigChanged := needRegister || box.cfg == nil || box.cfg.Listen != wantAddr.String() || box.cfg.TokenDigest != regDigest || box.configStat != wantNodeConfigStat || nodeSettingsChanged
 	unitChanged := box.unitSHA != sha256Hex(unit)
 	needEnable := !box.enabled || unitChanged
 	binaryChanged := s.staged.Binary
@@ -531,7 +538,7 @@ func nodeStep(ctx context.Context, s *Session) (string, string, error) {
 
 	// 3. Write /etc/kedgr/node.json and kedgr-node.service when changed.
 	if nodeConfigChanged {
-		cfgBytes, err := buildNodeConfig(wantAddr, digest, box.cfg)
+		cfgBytes, err := buildNodeConfig(wantAddr, digest, box.cfg, wantServer, wantTrivy)
 		if err != nil {
 			return "", "", err
 		}

@@ -19,6 +19,59 @@ const checksBody = `[{"name":"disk:/","state":"ok","detail":"40.0% used","since"
 
 const clusterChecksBody = `[{"server":"hills\u001b[31m","name":"public_ports","state":"warning","detail":"published port","since":"2026-11-16T10:00:00Z"},{"server":"","name":"telegram","state":"ok","detail":"bot token secret present","since":"2026-11-16T10:05:00Z"}]`
 
+func TestChecksPrintVulnerabilityAndCoverage(t *testing.T) {
+	const environment = `[{"name":"vulnerabilities:api/web","state":"critical","detail":"1 critical, 0 high; CVE-2026-0001 openssl 1.1.1 (fix 1.1.2) [worker]","since":"2026-12-15T02:00:00Z"}]`
+	const cluster = `[{"server":"worker","name":"trivy:worker","state":"warning","detail":"disconnected; last success 2026-12-15T02:00:00Z; next run 2026-12-16T02:00:00Z","since":"2026-12-15T03:00:00Z"}]`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/cluster/checks") {
+			fmt.Fprint(w, cluster)
+			return
+		}
+		fmt.Fprint(w, environment)
+	}))
+	defer server.Close()
+	base := []string{"checks", "-e", "dev", "--project", "demo", "--config", ingressCLIConfig(t, server.URL)}
+	for _, tc := range []struct {
+		cluster            bool
+		body, name, detail string
+	}{
+		{false, environment, "vulnerabilities:api/web", "CVE-2026-0001"},
+		{true, cluster, "trivy:worker", "last success 2026-12-15T02:00:00Z"},
+	} {
+		for _, asJSON := range []bool{false, true} {
+			args := append([]string{}, base...)
+			if tc.cluster {
+				args = append(args, "--cluster")
+			}
+			if asJSON {
+				args = append(args, "--json")
+			}
+			var out, diag bytes.Buffer
+			if code := Run(args, &out, &diag); code != 0 {
+				t.Fatalf("checks: exit %d: %s", code, diag.String())
+			}
+			t.Logf("cluster=%v JSON=%v:\n%s", tc.cluster, asJSON, out.String())
+			if !strings.Contains(out.String(), tc.name) || !strings.Contains(out.String(), tc.detail) {
+				t.Fatalf("missing check details: %s", out.String())
+			}
+			if asJSON {
+				var got, want any
+				if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+					t.Fatal(err)
+				}
+				if err := json.Unmarshal([]byte(tc.body), &want); err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("JSON changed: %v != %v", got, want)
+				}
+			} else if tc.cluster && !strings.Contains(out.String(), "SERVER") {
+				t.Fatalf("missing server column: %s", out.String())
+			}
+		}
+	}
+}
+
 func TestChecksClusterUsesSelectedEnvironmentPrefix(t *testing.T) {
 	requests := make(chan string, 4)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"kedgr/internal/scope"
+	"kedgr/internal/trivy"
 )
 
 func TestParseFileReadsTwoEnvironmentsOfOneProjectAndOneOfAnother(t *testing.T) {
@@ -329,5 +330,43 @@ func TestFileValidateRefusesOverlappingHostedPaths(t *testing.T) {
 				t.Fatal("overlapping paths accepted")
 			}
 		})
+	}
+}
+
+func TestAgentFileTrivyConfig(t *testing.T) {
+	d := Digest("admin")
+	hosted := `{"project":"shop","environment":"prod","state_dir":"/s","key_file":"/k","tokens":[{"digest":"` + d + `","scope":"admin"}]}`
+	makeBody := func(trivyPart string) []byte {
+		cluster := `{"state_dir":"/c/state","key_file":"/c/key"` + trivyPart + `}`
+		return []byte(`{"listen":"127.0.0.1:9999","docker_socket":"/var/run/docker.sock","cluster":` + cluster + `,"environments":[` + hosted + `]}`)
+	}
+
+	got, hasCluster, err := ParseFileWithClusterPresence(makeBody(`,"trivy":{"hour":0}`))
+	if err != nil || !hasCluster || got.Cluster.Trivy == nil || got.Cluster.Trivy.Hour != 0 {
+		t.Fatalf("hour 0: got %+v has=%v err=%v", got.Cluster.Trivy, hasCluster, err)
+	}
+	if err := got.Validate(); err != nil {
+		t.Fatalf("validate hour 0: %v", err)
+	}
+	got, _, err = ParseFileWithClusterPresence(makeBody(""))
+	if err != nil || got.Cluster.Trivy != nil {
+		t.Fatalf("absent: got %+v err=%v", got.Cluster.Trivy, err)
+	}
+	for name, part := range map[string]string{
+		"empty object":  `,"trivy":{}`,
+		"null hour":     `,"trivy":{"hour":null}`,
+		"out of range":  `,"trivy":{"hour":24}`,
+		"unknown field": `,"trivy":{"hour":2,"extra":1}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if f, _, err := ParseFileWithClusterPresence(makeBody(part)); err == nil {
+				t.Fatalf("accepted %s: %+v", name, f.Cluster.Trivy)
+			}
+		})
+	}
+	bad := testFile(testHosted("shop", "prod", "shop-prod"))
+	bad.Cluster.Trivy = &trivy.Config{Hour: 24}
+	if err := bad.Validate(); err == nil {
+		t.Fatal("Validate accepted trivy hour 24")
 	}
 }

@@ -98,3 +98,22 @@ func TestProbePreservesNetworkOptionsJSON(t *testing.T) {
 		t.Fatalf("option=%q", got)
 	}
 }
+
+func TestProbeEmitsClockAndZone(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires sh")
+	}
+	_, tail, ok := strings.Cut(fmt.Sprintf(probeScript, shellQuote("p5net")), "f=/etc/kedgr/agent.json")
+	if !ok {
+		t.Fatal("probe tail missing")
+	}
+	cmd := exec.Command("sh", "-c", "f=/etc/kedgr/agent.json"+tail)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("probe tail: %v: %s", err, out)
+	}
+	f := ParseFacts(string(out))
+	if f.ServerTime.IsZero() || f.ZoneOffset == "" || f.ZoneAbbr == "" {
+		t.Fatalf("missing clock/zone from real probe: time=%v off=%q abbr=%q\nraw:\n%s", f.ServerTime, f.ZoneOffset, f.ZoneAbbr, out)
+	}
+}

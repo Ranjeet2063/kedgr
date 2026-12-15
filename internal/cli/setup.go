@@ -26,12 +26,14 @@ import (
 	"kedgr/internal/scope"
 	"kedgr/internal/setup"
 	"kedgr/internal/sshhost"
+	"kedgr/internal/trivy"
 	"kedgr/internal/version"
 )
 
 const setupUsage = "usage: kedgr setup -e ENV [--host USER@SERVER | --server NAME | --local] [--project NAME] [--listen ADDRESS:PORT] [--network NAME] [--protected]\n" +
 	"                    [--manifest-dir DIR] [--binary PATH] [--key-file PATH] [--new-token] [--show-token] [--config PATH]\n" +
-	"                    [--no-install-docker] [--cluster-alerts FILE|none] [--dry-run] [--json] [--verbose]\n" +
+	"                    [--no-install-docker] [--cluster-alerts FILE|none] [--enable-trivy [--trivy-hour H] | --disable-trivy]\n" +
+	"                    [--dry-run] [--json] [--verbose]\n" +
 	"       kedgr setup --cluster-secret NAME -e ENV [--host USER@SERVER | --server NAME | --local]\n" +
 	"                    [--project NAME] [--manifest-dir DIR] [--dry-run] [--json] [--verbose]\n" +
 	"       kedgr setup --remove -e ENV [--host USER@SERVER | --server NAME | --local] [--project NAME]\n" +
@@ -316,6 +318,8 @@ func runSetupTarget(ctx context.Context, f setupFlags, from setupFrom, target se
 		opts.Tokens = agentclient.Tokens(ctx)
 		if agentSession != nil {
 			opts.AdminToken = agentSession.AdminToken()
+			opts.TrivyFromAgent = agentSession.TrivyConfig()
+			opts.TrivyFromAgentGiven = true
 		}
 		opts.DefaultListenIP = target.defaultListenIP
 		opts.Binary, opts.NoInstallDocker = f.binary, f.noInstall
@@ -335,6 +339,7 @@ func runSetupTarget(ctx context.Context, f setupFlags, from setupFrom, target se
 		opts.NewWrapKey = setupNewWrapKey
 		opts.Network, opts.Protected = from.network, from.protected
 		opts.ClusterAlertsGiven, opts.ClusterAlerts = f.clusterAlertsGiven, f.clusterAlerts
+		opts.Trivy = f.trivy
 		opts.ListenIP, opts.ListenPort, opts.DefaultListenIP = f.listenIP, f.listenPort, target.defaultListenIP
 		opts.Server = target.server
 		opts.Labels = target.labels
@@ -494,12 +499,28 @@ type setupFlags struct {
 	agentServer                                                 string // the manifest's key of the target, from setupDestination
 	clusterAlertsGiven, clusterSecretGiven                      bool
 	clusterAlerts                                               *agent.ClusterAlerts
+	trivy                                                       setup.TrivyChoice
+}
+
+type trivyHourFlag struct {
+	raw   string
+	count int
+}
+
+func (f *trivyHourFlag) String() string { return f.raw }
+
+func (f *trivyHourFlag) Set(value string) error {
+	f.count++
+	f.raw = value
+	return nil
 }
 
 type setupCLIFlags struct {
 	setupFlags
 	project, clusterAlertsFile, listen, network string
 	protected                                   bool
+	enableTrivy, disableTrivy                   bool
+	trivyHour                                   trivyHourFlag
 }
 
 func setupFlagSet(opts *setupCLIFlags, errout io.Writer) *flag.FlagSet {
@@ -526,6 +547,9 @@ func setupFlagSet(opts *setupCLIFlags, errout io.Writer) *flag.FlagSet {
 	fset.BoolVar(&opts.showToken, "show-token", false, "")
 	fset.StringVar(&opts.config, "config", "", "")
 	fset.BoolVar(&opts.noInstall, "no-install-docker", false, "")
+	fset.BoolVar(&opts.enableTrivy, "enable-trivy", false, "")
+	fset.BoolVar(&opts.disableTrivy, "disable-trivy", false, "")
+	fset.Var(&opts.trivyHour, "trivy-hour", "")
 	fset.BoolVar(&opts.dry, "dry-run", false, "")
 	fset.BoolVar(&opts.asJSON, "json", false, "")
 	fset.BoolVar(&opts.verbose, "verbose", false, "")
@@ -561,7 +585,7 @@ func parseSetupFlags(args []string, errout io.Writer, fset *flag.FlagSet, opts *
 			f.clusterSecretGiven = true
 		}
 		switch present.Name {
-		case "listen", "network", "protected", "binary", "key-file", "new-token", "show-token", "no-install-docker":
+		case "listen", "network", "protected", "binary", "key-file", "new-token", "show-token", "no-install-docker", "enable-trivy", "disable-trivy", "trivy-hour":
 			if installOnly == "" {
 				installOnly = present.Name
 			}
@@ -639,6 +663,22 @@ func parseSetupFlags(args []string, errout io.Writer, fset *flag.FlagSet, opts *
 			return usage("%v", err)
 		}
 	}
+	switch {
+	case opts.trivyHour.count > 1:
+		return usage("--trivy-hour may be passed only once")
+	case opts.enableTrivy && opts.disableTrivy:
+		return usage("cannot combine --enable-trivy and --disable-trivy")
+	case opts.trivyHour.count > 0 && !opts.enableTrivy:
+		return usage("--trivy-hour requires --enable-trivy")
+	}
+	f.trivy = setup.TrivyChoice{Enable: opts.enableTrivy, Disable: opts.disableTrivy}
+	if opts.trivyHour.count == 1 {
+		h, err := trivy.ParseHour(opts.trivyHour.raw)
+		if err != nil {
+			return usage("invalid --trivy-hour: %v", err)
+		}
+		f.trivy.Hour = &h
+	}
 	if opts.project != "" && !scope.ValidProject(opts.project) {
 		return usage("invalid --project %q", opts.project)
 	}
@@ -688,6 +728,11 @@ func parseSetupFlags(args []string, errout io.Writer, fset *flag.FlagSet, opts *
 	if serverGiven && !f.remove && !f.clusterSecretGiven && !f.leave && agentOnly != "" {
 		if agentName := clusterAgentServer(from.manifest); agentName != "" && f.agentServer != agentName {
 			return usage("--%s applies only to the agent's server", agentOnly)
+		}
+	}
+	if (f.trivy.Enable || f.trivy.Disable) && !f.remove && !f.clusterSecretGiven && !f.leave {
+		if clusterAgentServer(from.manifest) != "" && (f.local || hostGiven || serverGiven) {
+			return usage("--enable-trivy and --disable-trivy are cluster settings: run setup without --server, --host or --local")
 		}
 	}
 	f.hostGiven, f.serverGiven = hostGiven, serverGiven
