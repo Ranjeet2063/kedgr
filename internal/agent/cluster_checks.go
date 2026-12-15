@@ -22,7 +22,7 @@ const (
 )
 
 // clusterCheckServer returns the server name that api.ClusterCheckState.Server reports for a persisted cluster
-// check: the remote server name for server:<name> and disk:<server>:<mount>, empty for cluster-wide checks
+// check: the remote server name for server:<name>, trivy:<server> and disk:<server>:<mount>, empty for cluster-wide checks
 // (telegram, webhook, swarm_managers, docker_versions), and agentServer for checks of the agent's own server.
 func clusterCheckServer(name, agentServer string) string {
 	switch name {
@@ -30,6 +30,9 @@ func clusterCheckServer(name, agentServer string) string {
 		return ""
 	}
 	if srv, ok := strings.CutPrefix(name, "server:"); ok && srv != "" {
+		return srv
+	}
+	if srv, ok := strings.CutPrefix(name, "trivy:"); ok && srv != "" {
 		return srv
 	}
 	if rest, ok := strings.CutPrefix(name, "disk:"); ok {

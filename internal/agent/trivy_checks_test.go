@@ -43,7 +43,14 @@ func startVulnerabilityMonitor(t *testing.T, w *Monitoring) func() {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { defer close(done); w.mon.Run(ctx) }()
-	stop := func() { cancel(); <-done }
+	stop := func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(time.Minute):
+			t.Fatal("monitor did not stop")
+		}
+	}
 	t.Cleanup(stop)
 	synctest.Wait()
 	return stop

@@ -163,6 +163,9 @@ func (c *Cluster) checkSet(ctx context.Context) ([]monitor.Check, bool) {
 	out = append(out, hostChecks(c.shared.Engine, c.alertConfig.Listen)...)
 	multi, complete := c.clusterMultiServerChecks(ctx)
 	out = append(out, multi...)
+	trivyChecks, trivyComplete := c.trivyChecks()
+	out = append(out, trivyChecks...)
+	complete = complete && trivyComplete
 	if c.alerts != nil {
 		for _, channel := range c.publicAlertChannels(ctx) {
 			out = append(out, monitor.AlertSecretCheck(channel.name, func(ctx context.Context) (bool, string) {

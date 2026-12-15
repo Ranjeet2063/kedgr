@@ -7,9 +7,11 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"kedgr/internal/engine"
 	"kedgr/internal/monitor"
 	"kedgr/internal/state"
 	"kedgr/internal/trivy"
+	"kedgr/internal/trivyscan"
 )
 
 func (w *Monitoring) vulnerabilityChecks(ctx context.Context) ([]monitor.Check, error) {
@@ -119,4 +121,82 @@ func trivyCheckDetail(detail string) string {
 		cut--
 	}
 	return detail[:cut] + "..."
+}
+
+func (c *Cluster) trivyChecks() ([]monitor.Check, bool) {
+	out := []monitor.Check{}
+	if c.trivySnapshot == nil {
+		return out, true
+	}
+	expected := map[string]string{c.hostname: ""}
+	complete := true
+	var names *engine.Resolver
+	if c.shared.Engine != nil && c.shared.Engine.Hosts() != nil {
+		names = c.shared.Engine.Hosts().Resolver()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), trivyStoreTimeout)
+	defer cancel()
+	if c.store == nil {
+		complete = false
+	} else if registrations, err := c.store.Servers(ctx); err != nil {
+		complete = false
+	} else {
+		for _, registration := range registrations {
+			if names == nil {
+				complete = false
+				continue
+			}
+			name, err := names.ServerOf(ctx, registration.NodeID)
+			if err != nil || name == "" {
+				complete = false
+				continue
+			}
+			expected[name] = registration.NodeID
+		}
+	}
+	for server, nodeID := range expected {
+		out = append(out, monitor.NewFunc("trivy:"+server, time.Minute, 1, func(context.Context) monitor.Result {
+			for _, cov := range c.trivySnapshot().Coverage {
+				if cov.Server == server && (nodeID == "" || cov.NodeID == nodeID) {
+					return trivyHealth(cov, trivy.Now())
+				}
+			}
+			return trivyHealth(trivy.Coverage{Status: trivy.Pending}, trivy.Now())
+		}))
+	}
+	slices.SortFunc(out, func(a, b monitor.Check) int { return strings.Compare(a.Name(), b.Name()) })
+	return out, complete
+}
+
+func trivyHealth(c trivy.Coverage, now time.Time) monitor.Result {
+	state, reason := monitor.Unknown, "pending"
+	switch {
+	case !c.Next.IsZero() && now.After(c.Next.Add(trivy.RunBudget)):
+		state, reason = monitor.Warning, "overdue"
+	case c.Status == trivy.Failed:
+		state, reason = monitor.Warning, "coverage unavailable"
+		switch c.Reason {
+		case trivyscan.ReasonInventory, trivyscan.ReasonOwnershipUnavailable, trivyscan.ReasonPriority, trivyscan.ReasonDatabase, trivyscan.ReasonTimeout, trivyscan.ReasonInvalidReport, trivyscan.ReasonOutputLimit, trivyscan.ReasonInterruptedRun, trivyscan.ReasonUnavailableStorage,
+			"disconnected", "refused", "mismatch", "incompatible node", "unregistered", "missing report", "stale inventory", "overdue", "fresh scan required", "stale report":
+			reason = c.Reason
+		}
+	case c.Status == trivy.Succeeded && (c.LastSuccess.IsZero() || c.Next.IsZero() || c.LastSuccess.After(now)):
+		state, reason = monitor.Warning, "invalid report"
+	case c.Status == trivy.Succeeded && !c.RequireAfter.IsZero():
+		state, reason = monitor.Warning, "fresh scan required"
+	case c.Status == trivy.Succeeded:
+		state, reason = monitor.OK, "coverage complete"
+	case c.Status == trivy.Running:
+		reason = "scan running"
+	case c.Status != trivy.Pending:
+		state, reason = monitor.Warning, "invalid report"
+	}
+	last, next := "never", "pending"
+	if !c.LastSuccess.IsZero() {
+		last = c.LastSuccess.UTC().Format(time.RFC3339)
+	}
+	if !c.Next.IsZero() {
+		next = c.Next.UTC().Format(time.RFC3339)
+	}
+	return monitor.Result{State: state, Detail: reason + "; last success " + last + "; next run " + next}
 }
