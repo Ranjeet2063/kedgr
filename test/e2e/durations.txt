@@ -103,4 +103,4 @@
 113-kedgr-address 140
 114-start-first-keeps-old 95
 115-encrypted-network 115
-116-trivy 1
+116-trivy 188

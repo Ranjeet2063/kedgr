@@ -61,8 +61,10 @@ web_image() {
   printf '%s\n' "$image"
 }
 collect_again() {
-  local now at
+  local now at next
   now=$(curl --noproxy '*' -fsS "$TRIVY_CLOCK_URL/now") || return 1
+  next=$(date -u -d "$now + 1 minute" +%Y-%m-%dT%H:%M:%SZ) || return 1
+  wait_trivy_state 'collector clock acknowledgement' trivy_clock_waiting "$server_a" "$next" || return 1
   at=$(date -u -d "$now + 2 minutes" +%Y-%m-%dT%H:%M:%SZ) || return 1
   advance_trivy_slot "$at"
 }
@@ -263,6 +265,8 @@ trivy_setup disabled --disable-trivy || die "cannot disable Trivy"
 restart_scanner_agent || die "cannot restart disabled agent"
 wait_trivy_state 'removed scanner checks' check_names_absent || die "disabled checks remain"
 before=$(trivy_invocation_count "$server_a" all) || die "cannot count final invocations"
+records=$(trivy_invocations "$server_a") || die "cannot read final priority evidence"
+jq -e 'length > 0 and all(.nice == 19 and .io_class == 3)' <<<"$records" >/dev/null || die "an invocation missed low priorities"
 report_before=$(trivy_report "$server_a") || die "cannot capture disabled report"
 host=$(inside "$server_a" hostname) || die "cannot read scanner hostname"
 clock=$(trivy_clock_state) || die "cannot capture disabled clock traffic"
