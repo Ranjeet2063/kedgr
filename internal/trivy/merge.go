@@ -140,6 +140,8 @@ type serverState struct {
 	hasContrib     bool
 	contrib        Contribution
 	retainedImages []Image
+	retainedAt     time.Time
+	evidenceAt     time.Time
 	coverage       Coverage
 	invValid       bool
 	healthy        bool
@@ -325,8 +327,10 @@ func evaluateServer(obs Observation, prevC Contribution, hasPrevC bool, prevV Co
 	var evidenceImages []Image
 	if st.hasContrib {
 		evidenceImages = st.contrib.Report.Images
+		st.evidenceAt = st.contrib.Report.LastSuccess
 	} else if len(st.retainedImages) > 0 {
 		evidenceImages = st.retainedImages
+		st.evidenceAt = st.retainedAt
 	}
 	for _, im := range evidenceImages {
 		for _, w := range im.Owners {
@@ -364,6 +368,7 @@ func applyValidReport(st *serverState, r Report, hasPrevC bool, prevC Contributi
 	case Failed:
 		if !hasPrevC && !r.LastSuccess.IsZero() && len(r.Images) > 0 {
 			st.retainedImages = r.Images
+			st.retainedAt = r.LastSuccess
 		}
 		if r.LastSuccess.After(lastSuccess) {
 			lastSuccess = r.LastSuccess
@@ -382,6 +387,7 @@ func applyValidReport(st *serverState, r Report, hasPrevC bool, prevC Contributi
 	case Running:
 		if !hasPrevC && !r.LastSuccess.IsZero() && len(r.Images) > 0 {
 			st.retainedImages = r.Images
+			st.retainedAt = r.LastSuccess
 		}
 		if r.LastSuccess.After(lastSuccess) {
 			lastSuccess = r.LastSuccess
@@ -545,8 +551,8 @@ func assessWorkload(w Workload, prevAssess map[Workload]Assessment, servers []se
 					continue
 				}
 				assessedOnline[imgID] = true
-				if srv.contrib.Report.LastSuccess.After(assessedAt) {
-					assessedAt = srv.contrib.Report.LastSuccess
+				if srv.evidenceAt.After(assessedAt) {
+					assessedAt = srv.evidenceAt
 				}
 				for _, f := range repFindings {
 					addFinding(imgID, f, srv.server)

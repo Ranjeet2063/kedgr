@@ -1445,7 +1445,8 @@ func TestMergeRunningReportWithOverdueSuccessStaysIncomplete(t *testing.T) {
 		t.Fatal("DecodeCheckpoint accepted running report in Contributions")
 	}
 
-	// A running report carrying retained failing findings still surfaces them without becoming complete.
+	// A running report carrying retained failing findings still surfaces them and preserves their assessment timestamp.
+	wantRetainedAt := t0.Add(2 * time.Minute)
 	runningCrit := *runningRep
 	runningCrit.Images = []Image{{ID: img, Owners: []Workload{w}, Findings: []Finding{critFinding("CVE-2026-9500")}}}
 	cpCrit, err := Merge(Checkpoint{}, Evidence{
@@ -1461,8 +1462,38 @@ func TestMergeRunningReportWithOverdueSuccessStaysIncomplete(t *testing.T) {
 	if err != nil {
 		t.Fatalf("running critical merge: %v", err)
 	}
-	if a := findAssessment(t, cpCrit, w); a.Complete || a.Severity() != "critical" || len(cpCrit.Contributions) != 0 {
-		t.Fatalf("running critical = %+v (sev=%q, contribs=%d)", a, a.Severity(), len(cpCrit.Contributions))
+	if a := findAssessment(t, cpCrit, w); a.Complete || a.Severity() != "critical" || len(cpCrit.Contributions) != 0 || !a.AssessedAt.Equal(wantRetainedAt) {
+		t.Errorf("running critical = %+v (sev=%q, contribs=%d), want AssessedAt=%s", a, a.Severity(), len(cpCrit.Contributions), wantRetainedAt)
+	}
+
+	// A failed report without a prior contribution also preserves its retained assessment timestamp.
+	failedCrit := &Report{
+		Version:     1,
+		Server:      "alpha",
+		NodeID:      "node-a",
+		Slot:        t2,
+		Finished:    t2.Add(3 * time.Minute),
+		Next:        t3,
+		LastSuccess: wantRetainedAt,
+		Status:      Failed,
+		Reason:      "database",
+		Images:      []Image{{ID: img, Owners: []Workload{w}, Findings: []Finding{critFinding("CVE-2026-9500")}}},
+	}
+	cpFailedCrit, err := Merge(Checkpoint{}, Evidence{
+		Servers: []Observation{{
+			Server:    "alpha",
+			NodeID:    "node-a",
+			Report:    failedCrit,
+			Inventory: makeInventory("alpha", "node-a", now1, RunningPair{Workload: w, ImageID: img}),
+		}},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now1)
+	if err != nil {
+		t.Fatalf("failed critical merge: %v", err)
+	}
+	if a := findAssessment(t, cpFailedCrit, w); a.Complete || a.Severity() != "critical" || len(cpFailedCrit.Contributions) != 0 || !a.AssessedAt.Equal(wantRetainedAt) {
+		t.Errorf("failed critical = %+v (sev=%q, contribs=%d), want AssessedAt=%s", a, a.Severity(), len(cpFailedCrit.Contributions), wantRetainedAt)
 	}
 
 	// A fresh successful clean report makes the workload complete and OK.
