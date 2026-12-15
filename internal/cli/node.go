@@ -94,10 +94,10 @@ func serveNode(f node.File, allow nodeproto.Allowlist, composeRoot string, logge
 	defer ln.Close() //nolint:errcheck // Serve's result, or the recovery's, determines the exit code.
 	ctx, cancel := commandContext()
 	defer finishInterrupt(ctx, cancel, &code)
-	return serveNodeOn(ctx, ln, f, allow, composeRoot, docker, nil, logger)
+	return serveNodeOn(ctx, ln, f, allow, composeRoot, docker, nil, nil, logger)
 }
 
-func serveNodeOn(ctx context.Context, ln net.Listener, f node.File, allow nodeproto.Allowlist, composeRoot string, docker node.DialFunc, localHost engine.Host, logger *slog.Logger) int {
+func serveNodeOn(ctx context.Context, ln net.Listener, f node.File, allow nodeproto.Allowlist, composeRoot string, docker node.DialFunc, localHost engine.Host, scanner trivyscan.Scanner, logger *slog.Logger) int {
 	var (
 		scans    node.TrivyReader
 		exchange *node.TrivyExchange
@@ -123,6 +123,9 @@ func serveNodeOn(ctx context.Context, ln net.Listener, f node.File, allow nodepr
 		trivyDir := nodeTrivyDir(composeRoot)
 		owners := &node.TrivyOwnership{}
 		committed := node.ComposeCommitted(composeRoot)
+		if scanner == nil {
+			scanner = trivy.Runner{Socket: f.DockerSocket, Dir: trivyDir}
+		}
 		worker = &trivyscan.Worker{
 			Config:   *f.Trivy,
 			Server:   f.Server,
@@ -132,7 +135,7 @@ func serveNodeOn(ctx context.Context, ln net.Listener, f node.File, allow nodepr
 				Ownership: owners.Get,
 				Committed: committed,
 			},
-			Scanner: trivy.Runner{Socket: f.DockerSocket, Dir: trivyDir},
+			Scanner: scanner,
 			Dir:     trivyDir,
 		}
 		exchange = &node.TrivyExchange{
