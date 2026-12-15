@@ -139,6 +139,7 @@ type serverState struct {
 	prevServerName string
 	hasContrib     bool
 	contrib        Contribution
+	retainedImages []Image
 	coverage       Coverage
 	invValid       bool
 	healthy        bool
@@ -321,11 +322,15 @@ func evaluateServer(obs Observation, prevC Contribution, hasPrevC bool, prevV Co
 		applyValidReport(&st, *obs.Report, hasPrevC, prevC, reqAfter, lastSuccess, now)
 	}
 
+	var evidenceImages []Image
 	if st.hasContrib {
-		for _, im := range st.contrib.Report.Images {
-			for _, w := range im.Owners {
-				st.assessedPairs[RunningPair{Workload: w, ImageID: im.ID}] = im.Findings
-			}
+		evidenceImages = st.contrib.Report.Images
+	} else if len(st.retainedImages) > 0 {
+		evidenceImages = st.retainedImages
+	}
+	for _, im := range evidenceImages {
+		for _, w := range im.Owners {
+			st.assessedPairs[RunningPair{Workload: w, ImageID: im.ID}] = im.Findings
 		}
 	}
 	return st
@@ -358,8 +363,7 @@ func applyValidReport(st *serverState, r Report, hasPrevC bool, prevC Contributi
 
 	case Failed:
 		if !hasPrevC && !r.LastSuccess.IsZero() && len(r.Images) > 0 {
-			st.contrib = Contribution{Server: st.server, NodeID: st.nodeID, Report: cloneReport(r)}
-			st.hasContrib = true
+			st.retainedImages = r.Images
 		}
 		if r.LastSuccess.After(lastSuccess) {
 			lastSuccess = r.LastSuccess
@@ -377,13 +381,13 @@ func applyValidReport(st *serverState, r Report, hasPrevC bool, prevC Contributi
 
 	case Running:
 		if !hasPrevC && !r.LastSuccess.IsZero() && len(r.Images) > 0 {
-			st.contrib = Contribution{Server: st.server, NodeID: st.nodeID, Report: cloneReport(r)}
-			st.hasContrib = true
+			st.retainedImages = r.Images
 		}
 		if r.LastSuccess.After(lastSuccess) {
 			lastSuccess = r.LastSuccess
 		}
-		overdue := now.After(r.Slot.Add(RunBudget)) || (hasPrevC && now.After(prevC.Report.Next.Add(RunBudget)))
+		hasSuccess := hasPrevC && prevC.Report.Status == Succeeded
+		overdue := now.After(r.Slot.Add(RunBudget)) || (hasSuccess && now.After(prevC.Report.Next.Add(RunBudget)))
 		if overdue {
 			st.coverage = Coverage{
 				Server:       st.server,
@@ -405,7 +409,7 @@ func applyValidReport(st *serverState, r Report, hasPrevC bool, prevC Contributi
 			Next:         r.Next,
 			RequireAfter: reqAfter,
 		}
-		st.healthy = hasPrevC && (reqAfter.IsZero() || prevC.Report.Slot.After(reqAfter))
+		st.healthy = hasSuccess && (reqAfter.IsZero() || prevC.Report.Slot.After(reqAfter))
 
 	case Succeeded:
 		if !reqAfter.IsZero() && !r.Slot.After(reqAfter) {
@@ -860,7 +864,7 @@ func validateCheckpoint(cp Checkpoint, now time.Time) error {
 	}
 	seenContrib := make(map[string]bool, len(cp.Contributions))
 	for _, c := range cp.Contributions {
-		if !validServer(c.Server, c.NodeID) || seenContrib[c.NodeID] || c.Report.Server != c.Server || c.Report.NodeID != c.NodeID || ValidateReport(c.Report, now) != nil {
+		if !validServer(c.Server, c.NodeID) || seenContrib[c.NodeID] || c.Report.Status != Succeeded || c.Report.Server != c.Server || c.Report.NodeID != c.NodeID || ValidateReport(c.Report, now) != nil {
 			return errCheckpoint
 		}
 		seenContrib[c.NodeID] = true

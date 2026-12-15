@@ -1353,3 +1353,137 @@ func TestMergeDoesNotMutatePublishedSnapshot(t *testing.T) {
 		t.Fatal("second published snapshot mutated after subsequent Merge")
 	}
 }
+
+func TestMergeRunningReportWithOverdueSuccessStaysIncomplete(t *testing.T) {
+	t0 := time.Date(2026, 12, 13, 2, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	t3 := t2.Add(24 * time.Hour)
+
+	w := mergeWorkload("prod", "web", "app")
+	owners := []Owner{imageOwner(w, "svc-web", "shop-prod-web-app")}
+	img := imageID(101)
+
+	// Running report carrying clean retained images from a success two days ago (overdue).
+	runningRep := &Report{
+		Version:     1,
+		Server:      "alpha",
+		NodeID:      "node-a",
+		Slot:        t2,
+		Next:        t3,
+		LastSuccess: t0.Add(2 * time.Minute),
+		Status:      Running,
+		Images:      []Image{{ID: img, Owners: []Workload{w}, Findings: []Finding{}}},
+	}
+
+	now1 := t2.Add(5 * time.Minute)
+	cp1, err := Merge(Checkpoint{}, Evidence{
+		Servers: []Observation{{
+			Server:    "alpha",
+			NodeID:    "node-a",
+			Report:    runningRep,
+			Inventory: makeInventory("alpha", "node-a", now1, RunningPair{Workload: w, ImageID: img}),
+		}},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now1)
+	if err != nil {
+		t.Fatalf("merge 1: %v", err)
+	}
+	if a := findAssessment(t, cp1, w); a.Complete || a.Severity() != "unknown" {
+		t.Fatalf("merge 1 = %+v (sev=%q), want incomplete unknown", a, a.Severity())
+	}
+	if len(cp1.Contributions) != 0 {
+		t.Fatalf("merge 1 stored non-succeeded running report as contribution: %+v", cp1.Contributions)
+	}
+
+	// Merging the same running report again must keep the workload incomplete.
+	now2 := now1.Add(time.Minute)
+	cp2, err := Merge(cp1, Evidence{
+		Servers: []Observation{{
+			Server:    "alpha",
+			NodeID:    "node-a",
+			Report:    runningRep,
+			Inventory: makeInventory("alpha", "node-a", now2, RunningPair{Workload: w, ImageID: img}),
+		}},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now2)
+	if err != nil {
+		t.Fatalf("merge 2: %v", err)
+	}
+	if a := findAssessment(t, cp2, w); a.Complete || a.Severity() != "unknown" {
+		t.Fatalf("merge 2 promoted stale running evidence to complete: %+v (sev=%q)", a, a.Severity())
+	}
+
+	// Round-tripping the checkpoint and merging the same running report a third time must also stay incomplete.
+	reloaded, err := DecodeCheckpoint(encoded(t, cp2), now2)
+	if err != nil {
+		t.Fatalf("DecodeCheckpoint: %v", err)
+	}
+	now3 := now2.Add(time.Minute)
+	cp3, err := Merge(reloaded, Evidence{
+		Servers: []Observation{{
+			Server:    "alpha",
+			NodeID:    "node-a",
+			Report:    runningRep,
+			Inventory: makeInventory("alpha", "node-a", now3, RunningPair{Workload: w, ImageID: img}),
+		}},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now3)
+	if err != nil {
+		t.Fatalf("merge 3 after round-trip: %v", err)
+	}
+	if a := findAssessment(t, cp3, w); a.Complete || a.Severity() != "unknown" {
+		t.Fatalf("merge 3 after round-trip promoted stale running evidence: %+v (sev=%q)", a, a.Severity())
+	}
+
+	// A checkpoint containing a non-succeeded report as a contribution is rejected.
+	bad := cp1
+	bad.Contributions = []Contribution{{Server: "alpha", NodeID: "node-a", Report: *runningRep}}
+	if _, err := DecodeCheckpoint(encoded(t, bad), now2); err == nil {
+		t.Fatal("DecodeCheckpoint accepted running report in Contributions")
+	}
+
+	// A running report carrying retained failing findings still surfaces them without becoming complete.
+	runningCrit := *runningRep
+	runningCrit.Images = []Image{{ID: img, Owners: []Workload{w}, Findings: []Finding{critFinding("CVE-2026-9500")}}}
+	cpCrit, err := Merge(Checkpoint{}, Evidence{
+		Servers: []Observation{{
+			Server:    "alpha",
+			NodeID:    "node-a",
+			Report:    &runningCrit,
+			Inventory: makeInventory("alpha", "node-a", now1, RunningPair{Workload: w, ImageID: img}),
+		}},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now1)
+	if err != nil {
+		t.Fatalf("running critical merge: %v", err)
+	}
+	if a := findAssessment(t, cpCrit, w); a.Complete || a.Severity() != "critical" || len(cpCrit.Contributions) != 0 {
+		t.Fatalf("running critical = %+v (sev=%q, contribs=%d)", a, a.Severity(), len(cpCrit.Contributions))
+	}
+
+	// A fresh successful clean report makes the workload complete and OK.
+	now4 := t2.Add(10 * time.Minute)
+	freshSuccess := makeReport("alpha", "node-a", t2, now4, t3, Succeeded, "", []Image{
+		{ID: img, Owners: []Workload{w}, Findings: []Finding{}},
+	})
+	cp4, err := Merge(cp3, Evidence{
+		Servers: []Observation{{
+			Server:    "alpha",
+			NodeID:    "node-a",
+			Report:    freshSuccess,
+			Inventory: makeInventory("alpha", "node-a", now4, RunningPair{Workload: w, ImageID: img}),
+		}},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now4)
+	if err != nil {
+		t.Fatalf("merge 4 fresh success: %v", err)
+	}
+	if a := findAssessment(t, cp4, w); !a.Complete || a.Severity() != "ok" {
+		t.Fatalf("merge 4 fresh success = %+v (sev=%q), want complete ok", a, a.Severity())
+	}
+}
