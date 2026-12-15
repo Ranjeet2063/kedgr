@@ -165,12 +165,22 @@ func Merge(previous Checkpoint, evidence Evidence, now time.Time) (Checkpoint, e
 	}
 
 	prevContribs := make(map[string]Contribution, len(previous.Contributions))
+	prevSlotByServer := make(map[string]time.Time, len(previous.Contributions))
+	prevNodeByServer := make(map[string]string, len(previous.Contributions))
 	for _, c := range previous.Contributions {
 		prevContribs[c.NodeID] = c
+		if c.Report.Slot.After(prevSlotByServer[c.Server]) {
+			prevSlotByServer[c.Server] = c.Report.Slot
+			prevNodeByServer[c.Server] = c.NodeID
+		}
 	}
 	prevCovs := make(map[string]Coverage, len(previous.Coverage))
 	for _, c := range previous.Coverage {
 		prevCovs[c.NodeID] = c
+		if c.RequireAfter.After(prevSlotByServer[c.Server]) {
+			prevSlotByServer[c.Server] = c.RequireAfter
+			prevNodeByServer[c.Server] = c.NodeID
+		}
 	}
 	prevAssess := make(map[Workload]Assessment, len(previous.Assessments))
 	for _, a := range previous.Assessments {
@@ -182,7 +192,11 @@ func Merge(previous Checkpoint, evidence Evidence, now time.Time) (Checkpoint, e
 	for _, obs := range evidence.Servers {
 		prevC, hasPrevC := prevContribs[obs.NodeID]
 		prevV, hasPrevV := prevCovs[obs.NodeID]
-		st := evaluateServer(obs, prevC, hasPrevC, prevV, hasPrevV, evidence.Owners, now)
+		identityReqAfter := time.Time{}
+		if prevNode, ok := prevNodeByServer[obs.Server]; ok && prevNode != obs.NodeID {
+			identityReqAfter = prevSlotByServer[obs.Server]
+		}
+		st := evaluateServer(obs, prevC, hasPrevC, prevV, hasPrevV, identityReqAfter, evidence.Owners, now)
 		if !st.healthy {
 			allServersHealthy = false
 		}
@@ -243,7 +257,7 @@ func validateEvidenceInputs(ev Evidence) error {
 	return nil
 }
 
-func evaluateServer(obs Observation, prevC Contribution, hasPrevC bool, prevV Coverage, hasPrevV bool, owners []Owner, now time.Time) serverState {
+func evaluateServer(obs Observation, prevC Contribution, hasPrevC bool, prevV Coverage, hasPrevV bool, identityReqAfter time.Time, owners []Owner, now time.Time) serverState {
 	st := serverState{
 		server:         obs.Server,
 		nodeID:         obs.NodeID,
@@ -267,11 +281,20 @@ func evaluateServer(obs Observation, prevC Contribution, hasPrevC bool, prevV Co
 		lastSuccess = prevV.LastSuccess
 		nextSlot = prevV.Next
 	}
+	if identityReqAfter.After(reqAfter) {
+		reqAfter = identityReqAfter
+	}
 	if hasPrevC && prevC.Report.LastSuccess.After(lastSuccess) {
 		lastSuccess = prevC.Report.LastSuccess
 	}
 	if hasPrevC && nextSlot.IsZero() {
 		nextSlot = prevC.Report.Next
+	}
+	nextPassed := (!nextSlot.IsZero() && !now.Before(nextSlot)) ||
+		(hasPrevC && !prevC.Report.Next.IsZero() && !now.Before(prevC.Report.Next))
+	wasFailed := hasPrevV && prevV.Status == Failed
+	if hasPrevC && wasFailed && (nextPassed || obs.Server != prevC.Server) && prevC.Report.Slot.After(reqAfter) {
+		reqAfter = prevC.Report.Slot
 	}
 
 	if obs.Reason == "" && obs.Inventory != nil &&
@@ -293,7 +316,7 @@ func evaluateServer(obs Observation, prevC Contribution, hasPrevC bool, prevV Co
 	}
 
 	disconnect := func(reason string, next time.Time) {
-		if hasPrevC && prevC.Report.Slot.After(reqAfter) {
+		if hasPrevC && nextPassed && prevC.Report.Slot.After(reqAfter) {
 			reqAfter = prevC.Report.Slot
 		}
 		if next.IsZero() {
@@ -321,7 +344,7 @@ func evaluateServer(obs Observation, prevC Contribution, hasPrevC bool, prevV Co
 	case !st.invValid:
 		disconnect("stale inventory", obs.Report.Next)
 	default:
-		applyValidReport(&st, *obs.Report, hasPrevC, prevC, reqAfter, lastSuccess, now)
+		applyValidReport(&st, *obs.Report, hasPrevC, prevC, wasFailed, reqAfter, lastSuccess, now)
 	}
 
 	var evidenceImages []Image
@@ -340,7 +363,10 @@ func evaluateServer(obs Observation, prevC Contribution, hasPrevC bool, prevV Co
 	return st
 }
 
-func applyValidReport(st *serverState, r Report, hasPrevC bool, prevC Contribution, reqAfter, lastSuccess, now time.Time) {
+func applyValidReport(st *serverState, r Report, hasPrevC bool, prevC Contribution, wasFailed bool, reqAfter, lastSuccess, now time.Time) {
+	if hasPrevC && wasFailed && !r.Slot.Equal(prevC.Report.Slot) && prevC.Report.Slot.After(reqAfter) {
+		reqAfter = prevC.Report.Slot
+	}
 	switch r.Status {
 	case Pending:
 		if now.After(r.Next.Add(RunBudget)) {
@@ -418,6 +444,19 @@ func applyValidReport(st *serverState, r Report, hasPrevC bool, prevC Contributi
 		st.healthy = hasSuccess && (reqAfter.IsZero() || prevC.Report.Slot.After(reqAfter))
 
 	case Succeeded:
+		if hasPrevC && r.Slot.Before(prevC.Report.Slot) {
+			st.coverage = Coverage{
+				Server:       st.server,
+				NodeID:       st.nodeID,
+				Status:       Failed,
+				Reason:       "stale report",
+				LastSuccess:  prevC.Report.LastSuccess,
+				Next:         prevC.Report.Next,
+				RequireAfter: reqAfter,
+			}
+			st.healthy = false
+			return
+		}
 		if !reqAfter.IsZero() && !r.Slot.After(reqAfter) {
 			if r.LastSuccess.After(lastSuccess) {
 				lastSuccess = r.LastSuccess
@@ -429,19 +468,6 @@ func applyValidReport(st *serverState, r Report, hasPrevC bool, prevC Contributi
 				Reason:       "fresh scan required",
 				LastSuccess:  lastSuccess,
 				Next:         r.Next,
-				RequireAfter: reqAfter,
-			}
-			st.healthy = false
-			return
-		}
-		if hasPrevC && r.Slot.Before(prevC.Report.Slot) {
-			st.coverage = Coverage{
-				Server:       st.server,
-				NodeID:       st.nodeID,
-				Status:       Failed,
-				Reason:       "stale report",
-				LastSuccess:  prevC.Report.LastSuccess,
-				Next:         prevC.Report.Next,
 				RequireAfter: reqAfter,
 			}
 			st.healthy = false
