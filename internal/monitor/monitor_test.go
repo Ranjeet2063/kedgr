@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -826,7 +827,8 @@ func TestAlertCarriesTheCheckAsFields(t *testing.T) {
 		t.Fatalf("alerts: %+v", r.notifier.alerts)
 	}
 	first, reminder, recovered := r.notifier.alerts[0], r.notifier.alerts[1], r.notifier.alerts[2]
-	if first != (Alert{Project: "demo", Environment: "lab", Kind: "check", Name: "probe:site", State: Critical, Detail: "HTTP 503", Since: failedAt, Text: "🔴 demo/lab probe:site: HTTP 503"}) {
+	wantFirst := Alert{Project: "demo", Environment: "lab", Kind: "check", Name: "probe:site", State: Critical, Detail: "HTTP 503", Since: failedAt, Text: "🔴 demo/lab probe:site: HTTP 503"}
+	if !reflect.DeepEqual(first, wantFirst) {
 		t.Fatalf("first alert %+v", first)
 	}
 	if reminder.State != Critical || reminder.Kind != "check" || reminder.Since != failedAt || reminder.Text != "🔁 demo/lab still failing: probe:site: HTTP 503" {

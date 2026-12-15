@@ -50,6 +50,8 @@ ssh -M -S "$tunnel" -fNT -o BatchMode=yes -o ExitOnForwardFailure=yes \
   -R "$TG_LISTEN:$TG_LISTEN" -R "$HOOK_LISTEN:$HOOK_LISTEN" -R "$REG:$REG" "$server"
 
 peer="$PROJECT-two"
+# peer is always PROJECT-two, so PROJECT sorts first by Project then Environment.
+first=$PROJECT second=$peer
 cfg="$private/cli.json"
 setup_on() {
   local project=$1; shift
@@ -298,13 +300,13 @@ webhook_count() {
 notified() { inside /root/fixture-cluster notified "$cluster_dir/state/state.db" "$1" "$2" </dev/null; }
 server_delivered() {
   local name=$1 state=$2 text=$3 detail=$4
-  [ "$(telegram_count "$server_chat" "server $hostname $name$text" "$detail")" -ge 1 ] &&
+  [ "$(telegram_count "$server_chat" "server $hostname ($first/$ENVN, $second/$ENVN) $name$text" "$detail")" -ge 1 ] &&
     [ "$(webhook_count "$server_hook" "$name" "$state" "$detail" "$hostname")" -ge 1 ] &&
     notified "$name" "$state"
 }
 expect_server_delivery() {
   local name=$1 state=$2 text=$3 detail=$4
-  expect_eq "server Telegram $name $state" 1 "$(telegram_count "$server_chat" "server $hostname $name$text" "$detail")"
+  expect_eq "server Telegram $name $state" 1 "$(telegram_count "$server_chat" "server $hostname ($first/$ENVN, $second/$ENVN) $name$text" "$detail")"
   expect_eq "server webhook $name $state" 1 "$(webhook_count "$server_hook" "$name" "$state" "$detail" "$hostname")"
 }
 

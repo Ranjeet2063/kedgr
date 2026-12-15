@@ -2707,7 +2707,7 @@ kedgr alerts test -e prod
 
 If a check recovers before any configured channel receives its failure alert, the agent sends a recovery summary with the worst state and the start and end times, such as `✅ todo/prod probe:site was critical from 2026-11-16T10:00:01Z to 2026-11-16T10:00:31Z`. If more incidents end while the summary is waiting for delivery, it gives the number of incidents, their worst state, and the time from the first failure to the last recovery. The agent discards pending summaries when no alert channel is configured.
 
-Manifest alerts cover this environment's probes, apps and other environment checks. The agent evaluates host checks once and delivers host warnings and recoveries through the server-level destinations set by setup. Host alert text starts with the severity symbol and `server HOSTNAME`; a reminder starts `🔁 still failing: server HOSTNAME`. Without a server destination, the agent still records host checks and `doctor` reports that host problems alert nobody.
+Manifest alerts cover this environment's probes, apps and other environment checks. The agent evaluates host checks once and delivers host warnings and recoveries through the server-level destinations set by setup. Host alert text for this agent's own server starts with the severity symbol and `server HOSTNAME (PROJECT/ENV, ...)`, naming each hosted environment in sorted order; a reminder starts `🔁 still failing: server HOSTNAME (PROJECT/ENV, ...)`. A server that hosts no environment, and checks for another server, keep the bare `server HOSTNAME`. Without a server destination, the agent still records host checks and `doctor` reports that host problems alert nobody.
 
 ##### The webhook
 

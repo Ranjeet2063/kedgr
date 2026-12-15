@@ -69,7 +69,9 @@ type Monitor struct {
 	Server  string
 	// ServerFor maps a check name to its server name for alerts when set; an empty return falls back to Server.
 	ServerFor func(name string) string
-	Store     *state.Store
+	// Hosted is project/environment of each environment Server hosts, sorted; named in Server's alerts.
+	Hosted []string
+	Store  *state.Store
 	// Checks returns the checks to run. It is called every minute. A nil result means the configuration could not be
 	// read: the current checks keep running and the call is retried soon.
 	Checks func(ctx context.Context) []Check
@@ -660,6 +662,9 @@ func (m *Monitor) alertOf(name string, c state.CheckState, sendSummary, remindin
 		}
 	}
 	a := Alert{Project: m.Project, Environment: m.Env, Server: server, Kind: "check", Name: name, State: c.State, Detail: c.Detail, Since: c.Since}
+	if server == m.Server {
+		a.Hosted = m.Hosted
+	}
 	if sendSummary {
 		summary := c.Summary
 		a.State, a.Detail, a.Since = OK, "", summary.Ended

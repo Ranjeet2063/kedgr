@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -73,17 +72,7 @@ func Open(sh Shared, f File) (*Host, error) {
 	for _, c := range configs {
 		h.ids = append(h.ids, c.ID())
 	}
-	sorted := slices.Clone(h.ids)
-	slices.SortFunc(sorted, func(a, b scope.ID) int {
-		if n := strings.Compare(a.Project, b.Project); n != 0 {
-			return n
-		}
-		return strings.Compare(a.Environment, b.Environment)
-	})
-	names := make([]string, 0, len(sorted))
-	for _, id := range sorted {
-		names = append(names, id.String())
-	}
+	names := hostedNames(f.Environments)
 	for _, c := range configs {
 		id := c.ID()
 		c.hostedNames = names
