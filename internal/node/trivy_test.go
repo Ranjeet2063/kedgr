@@ -18,6 +18,7 @@ import (
 	"kedgr/internal/nodeproto"
 	"kedgr/internal/strictjson"
 	"kedgr/internal/trivy"
+	"kedgr/internal/trivyscan"
 )
 
 const (
@@ -159,13 +160,123 @@ func (d *mutableTrivyDocker) setRunningImage(containerID, imageID string) {
 
 type countingTrivyReader struct {
 	exchanges atomic.Int32
-	scans     atomic.Int32
 	inner     TrivyReader
 }
 
 func (c *countingTrivyReader) Exchange(ctx context.Context, o trivy.Ownership) (trivy.Report, trivy.InventorySnapshot, error) {
 	c.exchanges.Add(1)
 	return c.inner.Exchange(ctx, o)
+}
+
+// fakeTrivyScanner is an instrumented Scanner boundary whose Update and Scan
+// methods count every real scanner invocation and record scanned image IDs.
+type fakeTrivyScanner struct {
+	updates  atomic.Int32
+	scans    atomic.Int32
+	mu       sync.Mutex
+	scanned  []string
+	findings map[string][]trivy.Finding
+}
+
+func (s *fakeTrivyScanner) Update(context.Context) error {
+	s.updates.Add(1)
+	return nil
+}
+
+func (s *fakeTrivyScanner) Scan(_ context.Context, imageID string) ([]trivy.Finding, error) {
+	s.scans.Add(1)
+	s.mu.Lock()
+	s.scanned = append(s.scanned, imageID)
+	findings := slices.Clone(s.findings[imageID])
+	s.mu.Unlock()
+	if findings == nil {
+		findings = []trivy.Finding{}
+	}
+	return findings, nil
+}
+
+func (s *fakeTrivyScanner) scannedIDs() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.scanned)
+}
+
+// testNodeScanner pairs an instrumented fakeTrivyScanner with TrivyOwnership
+// and a committed report snapshot so tests can prove the counter observes a
+// real scan before verifying repeated exchanges trigger zero further scans.
+type testNodeScanner struct {
+	server    string
+	nodeID    string
+	owners    *TrivyOwnership
+	docker    trivyscan.Docker
+	committed func(string) (bool, error)
+	scanner   *fakeTrivyScanner
+
+	mu     sync.RWMutex
+	report trivy.Report
+}
+
+func (w *testNodeScanner) runSlot(ctx context.Context) error {
+	inv := trivyscan.Inventory{
+		Docker:    w.docker,
+		Ownership: w.owners.Get,
+		Committed: w.committed,
+	}
+	cur, err := inv.Current(ctx)
+	if err != nil {
+		return err
+	}
+	targets := trivyscan.Targets(cur)
+	if len(targets) > 0 {
+		if err := w.scanner.Update(ctx); err != nil {
+			return err
+		}
+	}
+	images := make([]trivy.Image, 0, len(targets))
+	for _, tgt := range targets {
+		findings, err := w.scanner.Scan(ctx, tgt.ImageID)
+		if err != nil {
+			return err
+		}
+		images = append(images, trivy.Image{
+			ID:       tgt.ImageID,
+			Owners:   tgt.Owners,
+			Findings: findings,
+		})
+	}
+	slot := trivy.Now().Add(-2 * time.Hour).UTC().Truncate(time.Second)
+	finished := slot.Add(2 * time.Minute)
+	w.mu.Lock()
+	w.report = trivy.Report{
+		Version:     1,
+		Server:      w.server,
+		NodeID:      w.nodeID,
+		Slot:        slot,
+		Finished:    finished,
+		Next:        slot.Add(24 * time.Hour),
+		LastSuccess: finished,
+		Status:      trivy.Succeeded,
+		Images:      images,
+	}
+	w.mu.Unlock()
+	return nil
+}
+
+func (w *testNodeScanner) snapshot() trivy.Report {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.report
+}
+
+func (w *testNodeScanner) exchange() TrivyExchange {
+	return TrivyExchange{
+		Server:    w.server,
+		NodeID:    w.nodeID,
+		Owners:    w.owners,
+		Report:    w.snapshot,
+		Docker:    w.docker,
+		Committed: w.committed,
+	}
 }
 
 func TestTrivyNodeRouteRequiresAuthentication(t *testing.T) {
@@ -290,25 +401,51 @@ func TestTrivyExchangeCannotTriggerOrChooseAnImage(t *testing.T) {
 	docker := newFakeDocker(t)
 	trivyDocker := &mutableTrivyDocker{}
 	trivyDocker.setRunningImage("c1", testImageA)
-	now := trivy.Now()
-	report := sampleTrivyReport(testTrivyServer, testTrivyNodeID, now, testImageA)
 	var owners TrivyOwnership
 	root := t.TempDir()
-	reader := &countingTrivyReader{
-		inner: TrivyExchange{
-			Server:    testTrivyServer,
-			NodeID:    testTrivyNodeID,
-			Owners:    &owners,
-			Report:    func() trivy.Report { return report },
-			Docker:    trivyDocker,
-			Committed: ComposeCommitted(root),
-		},
-	}
-	h := newTrivyTestHandler(t, docker.dial, root, reader)
-	validBody, err := json.Marshal(sampleOwnershipRequest(testTrivyServer, testTrivyNodeID))
+	req := sampleOwnershipRequest(testTrivyServer, testTrivyNodeID)
+	validBody, err := json.Marshal(req)
 	if err != nil {
 		t.Fatal(err)
 	}
+	initialOwn, err := decodeTrivyOwnership(validBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := owners.Set(initialOwn); err != nil {
+		t.Fatal(err)
+	}
+	scanner := &fakeTrivyScanner{
+		findings: map[string][]trivy.Finding{
+			testImageA: {{
+				Advisory:  "CVE-2026-0001",
+				Package:   "openssl",
+				Installed: "3.0.1",
+				Fixed:     "3.0.2",
+				Severity:  "CRITICAL",
+			}},
+		},
+	}
+	worker := &testNodeScanner{
+		server:    testTrivyServer,
+		nodeID:    testTrivyNodeID,
+		owners:    &owners,
+		docker:    trivyDocker,
+		committed: ComposeCommitted(root),
+		scanner:   scanner,
+	}
+	// First prove the instrumented scanner boundary observes a real scheduled scan.
+	if err := worker.runSlot(t.Context()); err != nil {
+		t.Fatalf("initial runSlot: %v", err)
+	}
+	if scanner.updates.Load() != 1 || scanner.scans.Load() != 1 || !slices.Equal(scanner.scannedIDs(), []string{testImageA}) {
+		t.Fatalf("control scan did not record invocation: updates=%d scans=%d ids=%v",
+			scanner.updates.Load(), scanner.scans.Load(), scanner.scannedIDs())
+	}
+	committedLastSuccess := worker.snapshot().LastSuccess
+
+	reader := &countingTrivyReader{inner: worker.exchange()}
+	h := newTrivyTestHandler(t, docker.dial, root, reader)
 
 	// Requests trying to smuggle an image target or scan trigger are refused.
 	for name, body := range map[string]string{
@@ -321,7 +458,7 @@ func TestTrivyExchangeCannotTriggerOrChooseAnImage(t *testing.T) {
 		}
 	}
 
-	// Repeated valid exchanges never invoke a scan or change LastSuccess.
+	// Repeated valid exchanges never invoke a scan or update, or change LastSuccess.
 	for i := range 5 {
 		w := serveBody(h, http.MethodPost, nodeproto.TrivyPath, authorized(), validBody)
 		if w.Code != http.StatusOK {
@@ -331,12 +468,16 @@ func TestTrivyExchangeCannotTriggerOrChooseAnImage(t *testing.T) {
 		if err := strictjson.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 			t.Fatalf("exchange %d decode: %v", i, err)
 		}
-		if !resp.Report.LastSuccess.Equal(report.LastSuccess) {
-			t.Fatalf("exchange %d LastSuccess = %v, want %v", i, resp.Report.LastSuccess, report.LastSuccess)
+		if !resp.Report.LastSuccess.Equal(committedLastSuccess) {
+			t.Fatalf("exchange %d LastSuccess = %v, want %v", i, resp.Report.LastSuccess, committedLastSuccess)
 		}
 	}
-	if reader.scans.Load() != 0 {
-		t.Fatalf("scan invocations = %d, want 0", reader.scans.Load())
+	if scanner.updates.Load() != 1 {
+		t.Fatalf("db updates after exchanges = %d, want 1 (0 from exchanges)", scanner.updates.Load())
+	}
+	if scanner.scans.Load() != 1 || !slices.Equal(scanner.scannedIDs(), []string{testImageA}) {
+		t.Fatalf("scans after exchanges = %d (%v), want 1 ([%s], 0 from exchanges)",
+			scanner.scans.Load(), scanner.scannedIDs(), testImageA)
 	}
 	if reader.exchanges.Load() != 5 {
 		t.Fatalf("exchange count = %d, want 5", reader.exchanges.Load())
@@ -347,25 +488,45 @@ func TestTrivyExchangeReturnsFreshInventoryWithOldReport(t *testing.T) {
 	docker := newFakeDocker(t)
 	trivyDocker := &mutableTrivyDocker{}
 	trivyDocker.setRunningImage("c1", testImageA)
-	now := trivy.Now()
-	reportA := sampleTrivyReport(testTrivyServer, testTrivyNodeID, now, testImageA)
 	var owners TrivyOwnership
 	root := t.TempDir()
-	reader := &countingTrivyReader{
-		inner: TrivyExchange{
-			Server:    testTrivyServer,
-			NodeID:    testTrivyNodeID,
-			Owners:    &owners,
-			Report:    func() trivy.Report { return reportA },
-			Docker:    trivyDocker,
-			Committed: ComposeCommitted(root),
-		},
-	}
-	h := newTrivyTestHandler(t, docker.dial, root, reader)
 	body, err := json.Marshal(sampleOwnershipRequest(testTrivyServer, testTrivyNodeID))
 	if err != nil {
 		t.Fatal(err)
 	}
+	initialOwn, err := decodeTrivyOwnership(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := owners.Set(initialOwn); err != nil {
+		t.Fatal(err)
+	}
+	scanner := &fakeTrivyScanner{
+		findings: map[string][]trivy.Finding{
+			testImageA: {{
+				Advisory:  "CVE-2026-0001",
+				Package:   "openssl",
+				Installed: "3.0.1",
+				Fixed:     "3.0.2",
+				Severity:  "CRITICAL",
+			}},
+		},
+	}
+	worker := &testNodeScanner{
+		server:    testTrivyServer,
+		nodeID:    testTrivyNodeID,
+		owners:    &owners,
+		docker:    trivyDocker,
+		committed: ComposeCommitted(root),
+		scanner:   scanner,
+	}
+	if err := worker.runSlot(t.Context()); err != nil {
+		t.Fatalf("initial runSlot: %v", err)
+	}
+	if scanner.scans.Load() != 1 || !slices.Equal(scanner.scannedIDs(), []string{testImageA}) {
+		t.Fatalf("control scan = %d (%v), want 1 ([%s])", scanner.scans.Load(), scanner.scannedIDs(), testImageA)
+	}
+	h := newTrivyTestHandler(t, docker.dial, root, worker.exchange())
 
 	// First exchange: image A in both committed report and live inventory.
 	w := serveBody(h, http.MethodPost, nodeproto.TrivyPath, authorized(), body)
@@ -399,8 +560,9 @@ func TestTrivyExchangeReturnsFreshInventoryWithOldReport(t *testing.T) {
 	if len(second.Inventory.Pairs) != 1 || second.Inventory.Pairs[0].ImageID != testImageB {
 		t.Fatalf("second inventory pairs = %+v, want fresh %s", second.Inventory.Pairs, testImageB)
 	}
-	if reader.scans.Load() != 0 {
-		t.Fatalf("scans = %d, want 0", reader.scans.Load())
+	if scanner.updates.Load() != 1 || scanner.scans.Load() != 1 || !slices.Equal(scanner.scannedIDs(), []string{testImageA}) {
+		t.Fatalf("scanner activity after replacement exchange: updates=%d scans=%d ids=%v, want 1/1/[%s]",
+			scanner.updates.Load(), scanner.scans.Load(), scanner.scannedIDs(), testImageA)
 	}
 }
 

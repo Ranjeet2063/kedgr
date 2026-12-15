@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -199,6 +200,10 @@ func TestTrivyWireConversionPreservesEvidence(t *testing.T) {
 	// Missing arrays, duplicate keys, unknown keys, bad timestamp offset and overflow are rejected.
 	validReportJSON, _ := json.Marshal(wireResp.Report)
 	validInvJSON, _ := json.Marshal(wireResp.Inventory)
+	invalidUTF8Finding := bytes.Replace(data, []byte("openssl"), []byte("open\xffssl"), 1)
+	if bytes.Equal(invalidUTF8Finding, data) {
+		t.Fatal("failed to construct invalid UTF-8 finding fixture")
+	}
 	for name, raw := range map[string][]byte{
 		"missing report":    []byte(`{"inventory":` + string(validInvJSON) + `}`),
 		"missing inventory": []byte(`{"report":` + string(validReportJSON) + `}`),
@@ -211,9 +216,15 @@ func TestTrivyWireConversionPreservesEvidence(t *testing.T) {
 		"missing findings":  []byte(`{"report":{"version":1,"server":"api2","node_id":"n2","slot":"2026-12-15T08:00:00Z","finished":"2026-12-15T08:03:00Z","next":"2026-12-16T08:00:00Z","last_success":"2026-12-15T08:03:00Z","status":"succeeded","images":[{"id":"` + trivyTestImgA + `","owners":[{"project":"shop","environment":"prod","app":"api","role":"web","kind":"image"}]}]},"inventory":` + string(validInvJSON) + `}`),
 		"duplicate member":  []byte(`{"report":` + string(validReportJSON) + `,"report":` + string(validReportJSON) + `,"inventory":` + string(validInvJSON) + `}`),
 		"unknown member":    []byte(`{"report":` + string(validReportJSON) + `,"inventory":` + string(validInvJSON) + `,"extra":true}`),
-		"bad tz offset":     []byte(`{"report":` + string(validReportJSON) + `,"inventory":{"server":"api2","node_id":"n2","observed_at":"2026-12-15T10:00:00+00:60","pairs":[]}}`),
-		"invalid utf8":      []byte("{\"report\":\xff,\"inventory\":{}}"),
-		"overflow":          append(slices.Clone(data), []byte(strings.Repeat(" ", trivy.MaxNodeResponseBytes))...),
+		// 11:00:00+00:60 normalizes in time.Time.UnmarshalJSON to 10:00:00Z (exact test clock),
+		// so only the pre-parse timestamp syntax guard rejects it.
+		"bad tz offset": []byte(`{"report":` + string(validReportJSON) + `,"inventory":{"server":"api2","node_id":"n2","observed_at":"2026-12-15T11:00:00+00:60","pairs":[]}}`),
+		// 09:03:00+00:60 normalizes to 08:03:00Z (matching last_success), so only syntax validation rejects it.
+		"bad report tz offset": bytes.Replace(data, []byte(`"finished":"2026-12-15T08:03:00Z"`), []byte(`"finished":"2026-12-15T09:03:00+00:60"`), 1),
+		// Raw 0xff inside a finding's package text in an otherwise valid response would be replaced
+		// with U+FFFD by encoding/json unless the pre-unmarshal UTF-8 guard rejects it.
+		"invalid utf8": invalidUTF8Finding,
+		"overflow":     append(slices.Clone(data), []byte(strings.Repeat(" ", trivy.MaxNodeResponseBytes))...),
 	} {
 		if _, _, err := decodeTrivyResponse(raw, "api2", "n2", now); err == nil {
 			t.Errorf("%s: decoded without error, want rejection", name)

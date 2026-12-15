@@ -29,6 +29,7 @@ import (
 	"kedgr/internal/metrics"
 	"kedgr/internal/node"
 	"kedgr/internal/nodeproto"
+	"kedgr/internal/trivy"
 )
 
 // The Host contract (plan 3c): one suite that every Host passes against a real Docker daemon, the agent's own daemon and a
@@ -80,15 +81,257 @@ func TestRemoteHostContract(t *testing.T) {
 	runHostContract(t, func(t *testing.T) engine.Host { return contractNode(t, sock, nodeproto.Routes) })
 }
 
-// TestRemoteHostOneProtocolBehind runs the remote contract against a node that serves the routes of the protocol before
-// this one (protocol 2), so an agent can still use a node not yet upgraded. Protocol 2 already supports every Host
-// method including RunCompose and LocalNetwork; only Hosts.TrivyReport requires protocol 3.
+// TestRemoteHostOneProtocolBehind verifies protocol 2 compatibility against the frozen protocol 2 allowlist and
+// handler fixture (hello reports protocol 2; TrivyPath is absent). The non-Docker allowlist and host-selection checks
+// always run; the full Docker contract runs when KEDGR_DOCKER_SOCKET is set.
 func TestRemoteHostOneProtocolBehind(t *testing.T) {
 	if nodeproto.Protocol != 3 {
 		t.Fatalf("protocol %d: run the contract against the routes of protocol %d, and expect what it lacks", nodeproto.Protocol, nodeproto.Protocol-1)
 	}
-	sock := contractSocket(t)
-	runHostContract(t, func(t *testing.T) engine.Host { return contractNode(t, sock, nodeproto.Routes) })
+	t.Run("protocol 2 allowlist and selection", verifyProtocol2FixtureAndSelection)
+	t.Run("docker contract", func(t *testing.T) {
+		sock := contractSocket(t)
+		runHostContract(t, func(t *testing.T) engine.Host { return contractProtocol2Node(t, sock) })
+	})
+}
+
+// protocol2Routes is the frozen Docker route allowlist shipped in protocol 2 (v3.0.0), matching
+// fingerprintRoutes[2] in internal/nodeproto/fingerprint_test.go. Keeping this list independent of nodeproto.Routes
+// ensures any future protocol 3+ route added to nodeproto.Routes is still rejected by the protocol 2 fixture.
+func protocol2Routes() []nodeproto.Route {
+	return []nodeproto.Route{
+		{Method: "GET", Path: []string{"version"}, Scope: nodeproto.ScopeRead},
+		{Method: "GET", Version: "v1.44", Path: []string{"info"}, Scope: nodeproto.ScopeRead},
+		{Method: "GET", Version: "v1.44", Path: []string{"system", "df"}, Scope: nodeproto.ScopeRead},
+		{Method: "GET", Version: "v1.44", Path: []string{"events"}, Query: []string{"since", "until", "filters"}, Scope: nodeproto.ScopeRead},
+		{Method: "GET", Version: "v1.44", Path: []string{"containers", "json"}, Query: []string{"all", "filters"}, Scope: nodeproto.ScopeRead},
+		{Method: "GET", Version: "v1.44", Path: []string{"networks"}, Query: []string{"filters"}, Scope: nodeproto.ScopeRead},
+		{Method: "GET", Version: "v1.44", Path: []string{"volumes"}, Query: []string{"filters"}, Scope: nodeproto.ScopeRead},
+		{Method: "GET", Version: "v1.44", Path: []string{"images", "json"}, Query: []string{"all"}, Scope: nodeproto.ScopeRead},
+		{Method: "GET", Version: "v1.44", Path: []string{"containers", "{id}", "json"}, Scope: nodeproto.ScopeContainer},
+		{Method: "GET", Version: "v1.44", Path: []string{"containers", "{id}", "stats"}, Query: []string{"stream", "one-shot"}, Scope: nodeproto.ScopeContainer},
+		{Method: "GET", Version: "v1.44", Path: []string{"containers", "{id}", "logs"}, Query: []string{"stdout", "stderr", "timestamps", "tail", "follow", "since"}, Scope: nodeproto.ScopeContainer},
+		{Method: "POST", Version: "v1.44", Path: []string{"containers", "{id}", "start"}, Scope: nodeproto.ScopeContainer},
+		{Method: "POST", Version: "v1.44", Path: []string{"containers", "{id}", "stop"}, Query: []string{"t"}, Scope: nodeproto.ScopeContainer},
+		{Method: "POST", Version: "v1.44", Path: []string{"containers", "{id}", "wait"}, Query: []string{"condition"}, Scope: nodeproto.ScopeContainer},
+		{Method: "DELETE", Version: "v1.44", Path: []string{"containers", "{id}"}, Query: []string{"force"}, Scope: nodeproto.ScopeContainer},
+		{Method: "POST", Version: "v1.44", Path: []string{"containers", "{id}", "attach"}, Query: []string{"stream", "stdin", "stdout", "stderr"}, Upgrade: true, Scope: nodeproto.ScopeContainer},
+		{Method: "POST", Version: "v1.44", Path: []string{"containers", "{id}", "resize"}, Query: []string{"h", "w"}, Scope: nodeproto.ScopeContainer},
+		{Method: "POST", Version: "v1.44", Path: []string{"containers", "{id}", "exec"}, Scope: nodeproto.ScopeContainer},
+		{Method: "POST", Version: "v1.44", Path: []string{"exec", "{id}", "start"}, Upgrade: true, Scope: nodeproto.ScopeExec},
+		{Method: "GET", Version: "v1.44", Path: []string{"exec", "{id}", "json"}, Scope: nodeproto.ScopeExec},
+		{Method: "POST", Version: "v1.44", Path: []string{"exec", "{id}", "resize"}, Query: []string{"h", "w"}, Scope: nodeproto.ScopeExec},
+		{Method: "GET", Version: "v1.44", Path: []string{"networks", "{id}"}, Scope: nodeproto.ScopeNetwork},
+		{Method: "GET", Version: "v1.44", Path: []string{"volumes", "{id}"}, Scope: nodeproto.ScopeVolume},
+		{Method: "DELETE", Version: "v1.44", Path: []string{"volumes", "{id}"}, Scope: nodeproto.ScopeVolume},
+		{Method: "GET", Version: "v1.44", Path: []string{"images", "{id}", "json"}, Scope: nodeproto.ScopeImage},
+		{Method: "GET", Version: "v1.48", Path: []string{"images", "{id}", "json"}, Query: []string{"manifests"}, Scope: nodeproto.ScopeImage},
+		{Method: "DELETE", Version: "v1.44", Path: []string{"images", "{id}"}, Scope: nodeproto.ScopeImage},
+		{Method: "GET", Version: "v1.44", Path: []string{"distribution", "{id}", "json"}, Scope: nodeproto.ScopeImage},
+		{Method: "POST", Version: "v1.44", Path: []string{"containers", "create"}, Query: []string{"name"}, Scope: nodeproto.ScopeCreateContainer},
+		{Method: "POST", Version: "v1.44", Path: []string{"volumes", "create"}, Scope: nodeproto.ScopeCreateVolume},
+		{Method: "POST", Version: "v1.44", Path: []string{"images", "create"}, Query: []string{"fromImage", "fromSrc", "repo", "tag", "changes"}, Scope: nodeproto.ScopeImageImport},
+	}
+}
+
+// protocol2NodeHandler wraps a node.Handler built with protocol2Routes() so it behaves as a shipped protocol 2 node:
+// HelloPath reports protocol 2 and TrivyPath is treated as an unknown route (403 route after authentication).
+func protocol2NodeHandler(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.EscapedPath() == nodeproto.TrivyPath {
+			r2 := r.Clone(r.Context())
+			r2.URL.Path = "/v1.44/protocol2-absent"
+			r2.URL.RawPath = ""
+			h.ServeHTTP(w, r2)
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.EscapedPath() == nodeproto.HelloPath && r.URL.RawQuery == "" {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, r)
+			if rec.Code != http.StatusOK {
+				for k, vs := range rec.Header() {
+					w.Header()[k] = vs
+				}
+				w.WriteHeader(rec.Code)
+				w.Write(rec.Body.Bytes()) //nolint:errcheck // Test wrapper forwards response bytes.
+				return
+			}
+			var hello nodeproto.Hello
+			if err := json.Unmarshal(rec.Body.Bytes(), &hello); err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			hello.Protocol = 2
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			json.NewEncoder(w).Encode(hello) //nolint:errcheck // Test wrapper writes hello JSON.
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
+type protocol2Cluster struct {
+	engine.Cluster
+	nodes []engine.Node
+}
+
+func (c protocol2Cluster) Nodes(context.Context) ([]engine.Node, error) {
+	return slices.Clone(c.nodes), nil
+}
+
+// verifyProtocol2FixtureAndSelection runs the non-Docker half of TestRemoteHostOneProtocolBehind so the frozen
+// protocol 2 allowlist, protocol 2 host selection and capability boundaries are always verified even without a live
+// Docker daemon.
+func verifyProtocol2FixtureAndSelection(t *testing.T) {
+	t.Helper()
+	routes := protocol2Routes()
+	allow, err := nodeproto.NewAllowlist(routes)
+	if err != nil {
+		t.Fatalf("frozen protocol 2 allowlist invalid: %v", err)
+	}
+	if _, _, ok := allow.Match(http.MethodGet, "/v1.44/networks/p2-net", "", false); !ok {
+		t.Fatal("frozen protocol 2 allowlist rejected LocalNetwork route")
+	}
+	if _, _, ok := allow.Match(http.MethodGet, "/v1.44/swarm", "", false); ok {
+		t.Fatal("frozen protocol 2 allowlist accepted disallowed /v1.44/swarm route")
+	}
+
+	dockerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1.44/info":
+			io.WriteString(w, `{"Swarm":{"NodeID":"nodep2"}}`) //nolint:errcheck // Test fake Docker response.
+		case "/v1.44/networks/p2-net":
+			io.WriteString(w, `{"Id":"net1","Name":"p2-net","Driver":"bridge","Scope":"local"}`) //nolint:errcheck // Test fake Docker response.
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(dockerSrv.Close)
+
+	token := make([]byte, 32)
+	rand.Read(token) //nolint:errcheck // crypto/rand.Read never fails.
+	dialDocker := func(ctx context.Context) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", dockerSrv.Listener.Addr().String())
+	}
+	root := t.TempDir()
+	f := node.File{Listen: "127.0.0.1:7711", DockerSocket: node.DefaultDockerSocket, TokenDigest: nodeproto.TokenDigest(token)}
+	inner, err := node.Handler(f, allow, dialDocker, allowHostSample{}, engine.Compose{Command: []string{root + "/no-compose"}}, root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seen []string
+	p2Handler := protocol2NodeHandler(inner)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.Method+" "+r.URL.Path)
+		p2Handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	hs, err := engine.HostsOf("agent", map[string]engine.Host{"agent": localNodeHost{nodeID: "nodeagent"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs.RegisterForTest(engine.Remote{NodeID: "nodep2", Token: token}, func(ctx context.Context) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
+	})
+	engine.Assemble(protocol2Cluster{nodes: []engine.Node{
+		{ID: "nodeagent", Hostname: "agent", Labels: map[string]string{"kedgr.server": "agent"}},
+		{ID: "nodep2", Hostname: "p2", Labels: map[string]string{"kedgr.server": "p2"}},
+	}}, hs)
+
+	res := hs.Resolver()
+	proto, err := res.Protocol(t.Context(), "p2")
+	if err != nil || proto != 2 {
+		t.Fatalf("Resolver.Protocol(p2) = %d, %v; want 2, nil", proto, err)
+	}
+	h, err := res.Host(t.Context(), "p2")
+	if err != nil {
+		t.Fatalf("Resolver.Host(p2) = %v; want protocol 2 host accepted", err)
+	}
+	netInfo, err := h.LocalNetwork(t.Context(), "p2-net")
+	if err != nil || netInfo.ID != "net1" || netInfo.Driver != "bridge" || netInfo.Scope != "local" {
+		t.Fatalf("LocalNetwork on protocol 2 fixture = %+v, %v", netInfo, err)
+	}
+	// RunCompose must reach the protocol 2 node's ComposePath (not be blocked locally by a behind-node refusal).
+	_, _, composeErr := h.RunCompose(t.Context(), engine.ComposeRun{Project: "shop-test-db", Dir: t.TempDir(), Command: engine.ComposeDown{}, NoFiles: true})
+	var se *engine.ServerError
+	if errors.As(composeErr, &se) {
+		t.Fatalf("RunCompose on protocol 2 returned ServerError %v, want request to reach node ComposePath", se)
+	}
+	if !slices.Contains(seen, "POST "+nodeproto.ComposePath) {
+		t.Fatalf("protocol 2 node requests = %q, want POST %s", seen, nodeproto.ComposePath)
+	}
+
+	// TrivyReport must refuse protocol 2 without posting to TrivyPath.
+	own := trivy.Ownership{Server: "p2", NodeID: "nodep2", Owners: []trivy.Owner{}}
+	if _, _, err := hs.TrivyReport(t.Context(), "nodep2", own); !errors.Is(err, engine.ErrTrivyUnsupported) {
+		t.Fatalf("TrivyReport on protocol 2 = %v, want ErrTrivyUnsupported", err)
+	}
+	if slices.Contains(seen, "POST "+nodeproto.TrivyPath) {
+		t.Fatalf("TrivyReport posted to TrivyPath on a protocol 2 node: %q", seen)
+	}
+
+	// Direct authenticated request to TrivyPath on the protocol 2 fixture returns 403 route.
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+nodeproto.TrivyPath, bytes.NewReader([]byte(`{}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+base64.RawURLEncoding.EncodeToString(token))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden || !strings.Contains(string(body), `"route"`) {
+		t.Fatalf("direct POST TrivyPath on protocol 2 fixture = %d %s, want 403 route", resp.StatusCode, body)
+	}
+}
+
+// contractProtocol2Node serves the frozen protocol 2 handler over sock and selects its Host via engine.Hosts.Host.
+func contractProtocol2Node(t *testing.T, sock string) engine.Host {
+	t.Helper()
+	allow, err := nodeproto.NewAllowlist(protocol2Routes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := make([]byte, 32)
+	rand.Read(token) //nolint:errcheck // crypto/rand.Read never fails.
+	dialDocker := func(ctx context.Context) (net.Conn, error) { return (&net.Dialer{}).DialContext(ctx, "unix", sock) }
+	f := node.File{Listen: "127.0.0.1:7711", DockerSocket: sock, TokenDigest: nodeproto.TokenDigest(token)}
+	inner, err := node.Handler(f, allow, dialDocker, allowHostSample{}, engine.Compose{Command: contractCompose()}, t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(protocol2NodeHandler(inner))
+	t.Cleanup(srv.Close)
+	dial := func(ctx context.Context) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", srv.Listener.Addr().String())
+	}
+	// Read the live daemon's Swarm node ID if it is in a Swarm, else use direct remote host with the frozen fixture.
+	raw := newRawDocker(sock)
+	code, b, err := raw.do("GET", "/v1.44/info", nil, nil)
+	if err == nil && code == http.StatusOK {
+		var info struct{ Swarm struct{ NodeID string } }
+		if json.Unmarshal(b, &info) == nil && info.Swarm.NodeID != "" {
+			hs, err := engine.HostsOf("agent", map[string]engine.Host{"agent": localNodeHost{nodeID: "contract-agent"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			hs.RegisterForTest(engine.Remote{NodeID: info.Swarm.NodeID, Token: token}, dial)
+			engine.Assemble(protocol2Cluster{nodes: []engine.Node{
+				{ID: "contract-agent", Hostname: "agent", Labels: map[string]string{"kedgr.server": "agent"}},
+				{ID: info.Swarm.NodeID, Hostname: "p2", Labels: map[string]string{"kedgr.server": "p2"}},
+			}}, hs)
+			h, err := hs.Host(t.Context(), "p2")
+			if err != nil {
+				t.Fatalf("Hosts.Host(p2) over protocol 2 fixture: %v", err)
+			}
+			return h
+		}
+	}
+	return engine.NewRemoteHostForTest(engine.Remote{NodeID: "contract", Token: token}, dial)
 }
 
 // contractNode serves node.Handler with routes over the daemon at sock and answers the remote Host that reaches it.

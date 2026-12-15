@@ -19,6 +19,7 @@ import (
 	"kedgr/internal/node"
 	"kedgr/internal/nodeproto"
 	"kedgr/internal/trivy"
+	"kedgr/internal/trivyscan"
 )
 
 type loopbackTrivyDocker struct {
@@ -78,6 +79,97 @@ type localNodeHost struct {
 
 func (h localNodeHost) NodeID(context.Context) (string, error) { return h.nodeID, nil }
 
+type loopbackFakeScanner struct {
+	updates  atomic.Int32
+	scans    atomic.Int32
+	mu       sync.Mutex
+	scanned  []string
+	findings map[string][]trivy.Finding
+}
+
+func (s *loopbackFakeScanner) Update(context.Context) error {
+	s.updates.Add(1)
+	return nil
+}
+
+func (s *loopbackFakeScanner) Scan(_ context.Context, imageID string) ([]trivy.Finding, error) {
+	s.scans.Add(1)
+	s.mu.Lock()
+	s.scanned = append(s.scanned, imageID)
+	out := slices.Clone(s.findings[imageID])
+	s.mu.Unlock()
+	if out == nil {
+		out = []trivy.Finding{}
+	}
+	return out, nil
+}
+
+func (s *loopbackFakeScanner) scannedIDs() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.scanned)
+}
+
+type loopbackNodeScanner struct {
+	server    string
+	nodeID    string
+	owners    *node.TrivyOwnership
+	docker    trivyscan.Docker
+	committed func(string) (bool, error)
+	scanner   *loopbackFakeScanner
+
+	mu     sync.RWMutex
+	report trivy.Report
+}
+
+func (w *loopbackNodeScanner) runSlot(ctx context.Context) error {
+	inv := trivyscan.Inventory{
+		Docker:    w.docker,
+		Ownership: w.owners.Get,
+		Committed: w.committed,
+	}
+	cur, err := inv.Current(ctx)
+	if err != nil {
+		return err
+	}
+	targets := trivyscan.Targets(cur)
+	if len(targets) > 0 {
+		if err := w.scanner.Update(ctx); err != nil {
+			return err
+		}
+	}
+	images := make([]trivy.Image, 0, len(targets))
+	for _, tgt := range targets {
+		findings, err := w.scanner.Scan(ctx, tgt.ImageID)
+		if err != nil {
+			return err
+		}
+		images = append(images, trivy.Image{ID: tgt.ImageID, Owners: tgt.Owners, Findings: findings})
+	}
+	slot := trivy.Now().Add(-2 * time.Hour).UTC().Truncate(time.Second)
+	finished := slot.Add(time.Minute)
+	w.mu.Lock()
+	w.report = trivy.Report{
+		Version:     1,
+		Server:      w.server,
+		NodeID:      w.nodeID,
+		Slot:        slot,
+		Finished:    finished,
+		Next:        slot.Add(24 * time.Hour),
+		LastSuccess: finished,
+		Status:      trivy.Succeeded,
+		Images:      images,
+	}
+	w.mu.Unlock()
+	return nil
+}
+
+func (w *loopbackNodeScanner) snapshot() trivy.Report {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.report
+}
+
 // TestTrivyLoopbackExchange exercises a real authenticated node.Handler over
 // loopback TCP with engine.Hosts.TrivyReport: unauthorized refusal, valid
 // exchange, repeated reads without scans, and changed running image alongside
@@ -102,35 +194,50 @@ func TestTrivyLoopbackExchange(t *testing.T) {
 		t.Fatal(err)
 	}
 	root := t.TempDir()
-	now := trivy.Now()
-	slot := now.Add(-2 * time.Hour).UTC().Truncate(time.Second)
-	finished := slot.Add(time.Minute)
-	reportA := trivy.Report{
-		Version:     1,
-		Server:      "worker-1",
-		NodeID:      "nodeworker1",
-		Slot:        slot,
-		Finished:    finished,
-		Next:        slot.Add(24 * time.Hour),
-		LastSuccess: finished,
-		Status:      trivy.Succeeded,
-		Images: []trivy.Image{{
-			ID:     imgA,
-			Owners: []trivy.Workload{{Project: "shop", Environment: "prod", App: "api", Role: "web", Kind: "image"}},
-			Findings: []trivy.Finding{{
+	own := trivy.Ownership{
+		Server: "worker-1",
+		NodeID: "nodeworker1",
+		Owners: []trivy.Owner{{
+			Workload:    trivy.Workload{Project: "shop", Environment: "prod", App: "api", Role: "web", Kind: "image"},
+			ServiceID:   "svc1",
+			ServiceName: "shop_prod_api_web",
+		}},
+	}
+
+	var owners node.TrivyOwnership
+	if err := owners.Set(own); err != nil {
+		t.Fatal(err)
+	}
+	trivyDocker := &loopbackTrivyDocker{}
+	trivyDocker.setImage("c1", imgA)
+	scanner := &loopbackFakeScanner{
+		findings: map[string][]trivy.Finding{
+			imgA: {{
 				Advisory:  "CVE-2026-0001",
 				Package:   "openssl",
 				Installed: "3.0.1",
 				Fixed:     "3.0.2",
 				Severity:  "CRITICAL",
 			}},
-		}},
+		},
 	}
-
-	var owners node.TrivyOwnership
-	var scans atomic.Int32
-	trivyDocker := &loopbackTrivyDocker{}
-	trivyDocker.setImage("c1", imgA)
+	worker := &loopbackNodeScanner{
+		server:    "worker-1",
+		nodeID:    "nodeworker1",
+		owners:    &owners,
+		docker:    trivyDocker,
+		committed: node.ComposeCommitted(root),
+		scanner:   scanner,
+	}
+	// Prove the instrumented scanner detects a real scheduled scan first.
+	if err := worker.runSlot(t.Context()); err != nil {
+		t.Fatalf("initial runSlot: %v", err)
+	}
+	if scanner.updates.Load() != 1 || scanner.scans.Load() != 1 || !slices.Equal(scanner.scannedIDs(), []string{imgA}) {
+		t.Fatalf("control scan = updates:%d scans:%d ids:%v, want 1/1/[%s]",
+			scanner.updates.Load(), scanner.scans.Load(), scanner.scannedIDs(), imgA)
+	}
+	committedLastSuccess := worker.snapshot().LastSuccess
 
 	f := node.File{
 		Listen:       "127.0.0.1:7711",
@@ -144,7 +251,7 @@ func TestTrivyLoopbackExchange(t *testing.T) {
 		Server:    "worker-1",
 		NodeID:    "nodeworker1",
 		Owners:    &owners,
-		Report:    func() trivy.Report { return reportA },
+		Report:    worker.snapshot,
 		Docker:    trivyDocker,
 		Committed: node.ComposeCommitted(root),
 	})
@@ -155,15 +262,6 @@ func TestTrivyLoopbackExchange(t *testing.T) {
 	t.Cleanup(nodeSrv.Close)
 
 	// Unauthorized request over HTTP is refused with 401.
-	own := trivy.Ownership{
-		Server: "worker-1",
-		NodeID: "nodeworker1",
-		Owners: []trivy.Owner{{
-			Workload:    trivy.Workload{Project: "shop", Environment: "prod", App: "api", Role: "web", Kind: "image"},
-			ServiceID:   "svc1",
-			ServiceName: "shop_prod_api_web",
-		}},
-	}
 	rawReq, _ := json.Marshal(own)
 	unauthResp, err := http.Post(nodeSrv.URL+nodeproto.TrivyPath, "application/json", bytes.NewReader(rawReq))
 	if err != nil {
@@ -197,14 +295,15 @@ func TestTrivyLoopbackExchange(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second TrivyReport: %v", err)
 	}
-	if len(rep2.Images) != 1 || rep2.Images[0].ID != imgA || !rep2.LastSuccess.Equal(reportA.LastSuccess) {
+	if len(rep2.Images) != 1 || rep2.Images[0].ID != imgA || !rep2.LastSuccess.Equal(committedLastSuccess) {
 		t.Fatalf("second report changed: %+v", rep2)
 	}
 	if len(inv2.Pairs) != 1 || inv2.Pairs[0].ImageID != imgB {
 		t.Fatalf("second inventory = %+v, want %s", inv2, imgB)
 	}
-	if scans.Load() != 0 {
-		t.Fatalf("scans = %d, want 0", scans.Load())
+	if scanner.updates.Load() != 1 || scanner.scans.Load() != 1 || !slices.Equal(scanner.scannedIDs(), []string{imgA}) {
+		t.Fatalf("scanner activity after remote exchanges: updates=%d scans=%d ids=%v, want 1/1/[%s]",
+			scanner.updates.Load(), scanner.scans.Load(), scanner.scannedIDs(), imgA)
 	}
 
 	// Wrong server name is rejected by the live node over HTTP.
