@@ -9,6 +9,9 @@
 │   ╰── ● running · healthy · up 12m · restarts 2 · sha256:abcdef01 · bbbbbbbbbbbb                                     │
 │     Docker name: demo-prod-api-web                                                                                   │
 │                                                                                                                      │
+│ Checks  1 check                                                                                                      │
+│   vulnerabilities:api/web critical: 1 critical, 0 high; CVE-2026-0001 openssl 1.1.1 (fix 1.1.2) [worker]             │
+│                                                                                                                      │
 │ Recent deploys  last 3                                                                                               │
 │   ✔ 10m ago   v1.0.2 · sha256:abcdef01 commit c3                                                                     │
 │   ✖ 40m ago   rolled back  commit cbad                                                                               │
@@ -23,9 +26,6 @@
 │ Backups  1 backup                                                                                                    │
 │   main-db  volume data  0 */6 * * *                                                                                  │
 │       ✔ last success 3h ago · 3.0 MiB                                                                                │
-│                                                                                                                      │
-│                                                                                                                      │
-│                                                                                                                      │
 │                                                                                                                      │
 │                                                                                                                      │
 │                                                                                                                      │
