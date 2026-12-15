@@ -53,6 +53,7 @@ func TestParseImageRequiresMatchingImmutableID(t *testing.T) {
 		data     []byte
 		expected string
 	}{
+		{"matching malformed", bytes.Replace(good, []byte(id), []byte("sha256:123"), 1), "sha256:123"},
 		{"mismatch", good, imageID(2)}, {"bad expected", good, "tag:latest"}, {"missing", bytes.Replace(good, []byte(`"ImageID"`), []byte(`"OtherID"`), 1), id}, {"bad image", bytes.Replace(good, []byte(id), []byte("sha256:123"), 1), id}, {"uppercase", bytes.Replace(good, []byte(id), []byte(strings.ToUpper(id)), 1), id}, {"missing metadata", []byte(`{"SchemaVersion":2,"ArtifactType":"container_image"}`), id},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

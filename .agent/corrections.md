@@ -583,3 +583,11 @@
 - Proven: Restoring missing ownership rejects the ownership unavailable round trip; bypassing timestamp syntax accepts impossible offsets; removing the report wire UTF-8 check accepts invalid finding package and advisory bytes. All three mutations fail their tests.
 - Existing violations: 1 reason, 5 timestamp fields and 1 masked fixture fixed; 0 baselined. The declined allocation finding remains unchanged.
 - Follow-up: none.
+
+## 2026-12-15: Isolate Trivy image ID grammar from equality
+- Rule: In Trivy image ID validity tests, supply the same malformed value in the report and expected ID, because an identity mismatch can hide a missing grammar check.
+- Level: 2. Runtime input needs validation; the behavioral regression test detects removal of the existing grammar guard without changing the public contract.
+- Enforced by: TestParseImageRequiresMatchingImmutableID/matching_malformed in internal/trivy/parse_test.go.
+- Proven: Without imageDigest.MatchString(expectedID), existing cases pass but the new case fails with accepted unproven identity: [], <nil>. Restoring the guard passes.
+- Existing violations: 1 masked test case fixed; 0 baselined. Production validation was already correct and remains unchanged.
+- Follow-up: none.
