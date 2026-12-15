@@ -41,7 +41,8 @@ const bootstrapSchema = `
  CREATE TABLE IF NOT EXISTS handoff_file_tokens (environment TEXT NOT NULL, name TEXT NOT NULL, digest TEXT NOT NULL, scope TEXT NOT NULL, agent INTEGER NOT NULL, PRIMARY KEY(environment, name));
  CREATE TABLE IF NOT EXISTS handoff_exports (environment TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL, PRIMARY KEY(environment, kind, name, sha256));
  CREATE TABLE IF NOT EXISTS servers ` + serversTable + `;
- CREATE TABLE IF NOT EXISTS retained_data ` + retainedDataTable + `;`
+ CREATE TABLE IF NOT EXISTS retained_data ` + retainedDataTable + `;
+ CREATE TABLE IF NOT EXISTS trivy_checkpoint ` + trivyCheckpointTable + `;`
 
 // The handoff tables' columns and CHECK constraints, shared by the bootstrap DDL and the schema 27 rebuild. Each
 // constraint holds because only the transitions in handoff.go write these tables:
@@ -130,6 +131,12 @@ const retainedDataTable = `(environment TEXT NOT NULL, volume TEXT NOT NULL, ser
 	` CHECK (external IN (0,1)),` +
 	` CHECK (kind='image' AND project='' AND external=0 OR kind='compose' AND project<>''))`
 
+// trivyCheckpointTable holds the cluster's single persisted Trivy assessment checkpoint.
+// Only the cluster store reads and writes it.
+const trivyCheckpointTable = `(id TEXT PRIMARY KEY NOT NULL, payload BLOB NOT NULL,` +
+	` CHECK (typeof(id)='text' AND id='cluster' AND length(CAST(id AS BLOB))=7),` +
+	` CHECK (typeof(payload)='blob' AND length(payload)>0 AND length(payload)<=33554432))`
+
 type schemaStep struct {
 	apply        func(*sql.Tx) error
 	existingOnly bool
@@ -157,6 +164,7 @@ var schemaSteps = [...]schemaStep{
 	29: {apply: schema29, existingOnly: true},
 	30: {}, // The retained_data table is created by the unconditional bootstrap DDL.
 	31: {apply: schema31, existingOnly: true},
+	32: {}, // The trivy_checkpoint table is created by the unconditional bootstrap DDL.
 }
 
 const schemaVersion = len(schemaSteps) - 1

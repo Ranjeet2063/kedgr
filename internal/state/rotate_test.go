@@ -831,7 +831,7 @@ func TestEverySealedColumnIsRotated(t *testing.T) {
 	plain := map[string]bool{
 		"operations.request_hash": true, "operations.public_request": true, "audit.retired_request_hash": true,
 		"events.data": true, "releases.manifest": true, "environment_settings.manifest": true, "environment_settings.apps": true, "approvals.plan": true,
-		"handoff_volumes.labels": true, "handoff_apps.pins": true,
+		"handoff_volumes.labels": true, "handoff_apps.pins": true, "trivy_checkpoint.payload": true,
 	}
 	// Sealed values issued for a peer server: a rotation never reseals or rewrites them (amendment A8-14).
 	peer := map[string]bool{"handoff.receipt": true, "handoff.completion": true}
