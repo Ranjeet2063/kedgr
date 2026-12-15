@@ -54,3 +54,13 @@ On 2026-12-14 the owner ran v3.0.0-rc.3, then the released v3.0.0:
 
 - `kedgr migrate` with `--host` moved the Pi's dev environment to an amd64 VM and back, with `--cleanup` after each move. After each move `doctor` reported no drift, the next plan kept the PostgreSQL container, and every row was still there.
 - `kedgr setup -e dev` from the released v3.0.0 CLI upgraded the Pi's agent in place. It downloaded the release and verified its checksum, kept the key and tokens, and `doctor` reported no drift.
+
+On 2026-12-15 the pinned Trivy v0.77.0 Linux amd64 binary was smoke-tested in WSL with Kedgr revision `2e0e474a`:
+
+- The database update took 16 seconds. The persistent private cache occupied about 2.0 GB afterwards.
+- A scan by full immutable local image ID took 7.5 seconds and accepted 12 findings for that exact ID.
+- One scan peaked at about 300 MB of temporary space. After success, failure and cancellation, 0 bytes remained in the invocation temporary directories.
+
+These observations describe this smoke run, not a resource limit or a guarantee for other images or hosts. The run does not establish production-server or arm64 behavior. Cache size and temporary export space are separate costs. Priority settings reduce contention but cannot guarantee zero service impact; Docker daemon work can run outside the scanner's priority settings, and Linux I/O scheduler support varies.
+
+Latency measurement: to be added

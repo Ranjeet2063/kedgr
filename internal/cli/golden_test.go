@@ -87,6 +87,8 @@ func appsOnTwoServers() []api.App {
 
 func TestCLIOutput(t *testing.T) {
 	cases := map[string]func(*testing.T) string{
+		"setup-trivy.golden":            goldenTrivySetup,
+		"help-setup.golden":             goldenSetupHelp,
 		"setup-summary.golden":          goldenSetup,
 		"setup-servers.golden":          goldenSetupServers,
 		"doctor.golden":                 goldenDoctor,

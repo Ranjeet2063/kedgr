@@ -1,0 +1,2 @@
+  ✓ trivy       installed trivy v0.77.0 and prepared /var/lib/kedgr/trivy (daily at 02:00 UTC (+0000), next 2026-12-15 02:00 +0000 UTC)
+  ✓ trivy       installed trivy v0.77.0 and prepared /var/lib/kedgr-node/trivy (daily at 02:00 UTC (+0000), next 2026-12-15 02:00 +0000 UTC)

@@ -28,6 +28,7 @@ Kedgr makes choices so that you do not have to. If you disagree with several of 
 - Migration and hook steps around a deploy, and a deploy lock.
 - Live logs (with per-replica filtering), CPU, memory and disk metrics, and OpenTelemetry export.
 - Health probes and alerts to Telegram.
+- Opt-in daily Trivy scans of running managed images on each server, with vulnerability checks and existing Telegram and webhook alerts. See [setup and resource limits](docs/user-guide.md#daily-vulnerability-scans).
 - Scheduled commands inside app containers.
 - Volume backups to S3-compatible storage with restore, and snapshots of the agent's own state.
 - `kedgr setup` installs Docker, Swarm, the agent, and `kedgr node` across a multi-server Swarm cluster over SSH.
