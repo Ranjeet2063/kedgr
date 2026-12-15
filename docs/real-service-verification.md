@@ -58,11 +58,16 @@ On 2026-12-14 the owner ran v3.0.0-rc.3, then the released v3.0.0:
 On 2026-12-15 the pinned Trivy v0.77.0 Linux amd64 binary was smoke-tested in WSL with Kedgr revision `2e0e474a`:
 
 - The database update took 16 seconds. The persistent private cache occupied about 2.0 GB afterwards.
-- A scan by full immutable local image ID took 7.5 seconds and accepted 12 findings for that exact ID: 4 critical and 8 high.
-- Later smoke checks that day confirmed that moving the source tag kept the result for the same immutable ID, and scanning an absent image ID failed without an external request. A warm rescan took 342 ms. A failed database refresh kept the previous database and findings.
-- Effective scanner priorities were nice 19 and idle I/O class 3. The private cache occupied 2,007,699,588 bytes. Peak temporary space was 310 MB during database preparation and 79 MB during a scan. After success, failure and cancellation, 0 bytes remained in the invocation temporary directories.
+- A scan by full immutable local image ID took 7.5 seconds and accepted 12 findings for that exact ID.
+- Temporary space peaked at about 300 MB, with 0 bytes left afterwards.
 
-These observations describe this smoke run, not a resource limit or a guarantee for other images or hosts. The run does not establish production-server or arm64 behavior. Cache size and temporary export space are separate costs. Priority settings reduce contention but cannot guarantee zero service impact; Docker daemon work can run outside the scanner's priority settings, and Linux I/O scheduler support varies.
+On 2026-12-15 the extended smoke test ran with the same pinned Trivy binary at Kedgr revision `063631f4`:
+
+- The cold database update took 10.001 seconds and the initial scan took 2.486 seconds, returning 12 findings: 4 critical and 8 high.
+- Moving the source tag kept the result for the same immutable ID, and scanning an absent image ID failed without an external request. A warm rescan took 342 ms. A failed database refresh kept the previous database and findings.
+- Effective scanner priorities were nice 19 and idle I/O class 3. The private cache occupied 2,007,699,588 bytes. Peak temporary space was 310 MB during database preparation and 79 MB during a scan, with zero residual temporary space.
+
+These observations describe these smoke runs, not a resource limit or a guarantee for other images or hosts. The runs do not establish production-server or arm64 behavior. Cache size and temporary export space are separate costs. Priority settings reduce contention but cannot guarantee zero service impact; Docker daemon work can run outside the scanner's priority settings, and Linux I/O scheduler support varies.
 
 A separate paired measurement on 2026-12-15 used Trivy v0.77.0 with a fully warmed database and image-analysis cache. Environment: WSL kernel `6.18.58.1-microsoft-standard-WSL2`, scheduler `none`, Intel i9-12900K with 6 guest CPUs and 16,773,111,808 bytes RAM, Docker 29.7.2 `overlayfs` on ext4 `/dev/sdd`, image size 35,481,721 bytes from Docker's Size field.
 
