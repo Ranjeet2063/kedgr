@@ -64,7 +64,8 @@ func (w *Monitoring) vulnerabilityChecks(ctx context.Context) ([]monitor.Check, 
 			if prior.State == monitor.Warning || prior.State == monitor.Critical {
 				detail := prior.Detail
 				if !strings.Contains(detail, "coverage incomplete") {
-					detail += "; coverage incomplete"
+					const note = "; coverage incomplete"
+					detail = trivyBoundDetail(detail, trivy.MaxDetailBytes-len(note)) + note
 				}
 				return monitor.Result{State: prior.State, Detail: trivyCheckDetail(detail)}
 			}
@@ -79,8 +80,19 @@ func trivyCoverageComplete(cp trivy.Checkpoint) bool {
 	if len(cp.Coverage) == 0 {
 		return false
 	}
+	now := trivy.Now()
 	for _, cov := range cp.Coverage {
-		if cov.Status != trivy.Succeeded || (!cov.Next.IsZero() && trivy.Now().After(cov.Next.Add(trivy.RunBudget))) {
+		covered := cov.Status == trivy.Succeeded
+		if cov.Status == trivy.Running {
+			for _, contribution := range cp.Contributions {
+				if contribution.Server == cov.Server && contribution.NodeID == cov.NodeID && contribution.Report.Status == trivy.Succeeded &&
+					(cov.RequireAfter.IsZero() || contribution.Report.Slot.After(cov.RequireAfter)) && !now.After(contribution.Report.Next.Add(trivy.RunBudget)) {
+					covered = true
+					break
+				}
+			}
+		}
+		if !covered || (!cov.Next.IsZero() && now.After(cov.Next.Add(trivy.RunBudget))) {
 			return false
 		}
 	}
@@ -116,11 +128,15 @@ func trivyImagePrefix(id string) string {
 }
 
 func trivyCheckDetail(detail string) string {
-	detail = cleanText(detail, trivy.MaxDetailBytes)
-	if len(detail) <= trivy.MaxDetailBytes {
+	return trivyBoundDetail(detail, trivy.MaxDetailBytes)
+}
+
+func trivyBoundDetail(detail string, limit int) string {
+	detail = cleanText(detail, limit)
+	if len(detail) <= limit {
 		return detail
 	}
-	cut := trivy.MaxDetailBytes - 3
+	cut := limit - 3
 	for cut > 0 && !utf8.RuneStart(detail[cut]) {
 		cut--
 	}

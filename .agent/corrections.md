@@ -591,3 +591,11 @@
 - Proven: Without imageDigest.MatchString(expectedID), existing cases pass but the new case fails with accepted unproven identity: [], <nil>. Restoring the guard passes.
 - Existing violations: 1 masked test case fixed; 0 baselined. Production validation was already correct and remains unchanged.
 - Follow-up: none.
+
+## 2026-12-15: Preserve Trivy coverage evidence during rescans and truncation
+- Rule: In Trivy workload checks, preserve a complete assessment backed by a current successful contribution during a running scan, and reserve space for the incomplete-coverage note before truncating persisted detail, because scan activity does not invalidate fresh evidence and truncation must not hide missing coverage.
+- Level: 2. Runtime contribution freshness and UTF-8 byte bounds require behavioral checks within the existing checkpoint types.
+- Enforced by: TestVulnerabilityChecksKeepFreshSuccessDuringRescan and TestVulnerabilityRestartKeepsCoverageNoteAtDetailLimit in internal/agent/trivy_checks_test.go.
+- Proven: Before the fixes, the rescan test changed OK to unknown and added incomplete coverage to failing details; the restart test lost the coverage note at the detail limit. Both pass after the fixes.
+- Existing violations: 2 fixed, 0 baselined; both coverage-predicate callers use the shared fix.
+- Follow-up: none for these two corrections.

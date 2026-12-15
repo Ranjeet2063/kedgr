@@ -6,6 +6,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"unicode/utf8"
 
 	"kedgr/internal/deploy"
 	"kedgr/internal/monitor"
@@ -122,6 +123,105 @@ func TestVulnerabilityCheckTransitionsAndReminders(t *testing.T) {
 		vulnerabilityStep(publish, cp)
 		vulnerabilityDeliveries(t, ch, 2, "recovered")
 		vulnerabilityStep(publish, cp)
+		vulnerabilityDeliveries(t, ch, 0, "")
+	})
+}
+
+func TestVulnerabilityChecksKeepFreshSuccessDuringRescan(t *testing.T) {
+	for _, tc := range []struct {
+		state   string
+		finding trivy.Finding
+	}{
+		{monitor.OK, trivy.Finding{}},
+		{monitor.Warning, trivyHighFinding},
+		{monitor.Critical, trivyCritFinding},
+	} {
+		t.Run(tc.state, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				now := trivy.Now()
+				workload := vulnerabilityFixture(tc.finding).Assessments[0].Workload
+				findings := []trivy.Finding{}
+				if tc.finding.Advisory != "" {
+					findings = append(findings, tc.finding)
+				}
+				report := trivy.Report{
+					Version: 1, Server: "agent", NodeID: strings.Repeat("a", 25),
+					Slot: now.Add(-24 * time.Hour), Finished: now.Add(-24*time.Hour + time.Minute),
+					LastSuccess: now.Add(-24*time.Hour + time.Minute), Next: now, Status: trivy.Succeeded,
+					Images: []trivy.Image{{ID: trivyImgA, Owners: []trivy.Workload{workload}, Findings: findings}},
+				}
+				inventory := trivy.InventorySnapshot{Server: report.Server, NodeID: report.NodeID, ObservedAt: now, Pairs: []trivy.RunningPair{{Workload: workload, ImageID: trivyImgA}}}
+				evidence := trivy.Evidence{
+					Servers: []trivy.Observation{{Server: report.Server, NodeID: report.NodeID, Report: &report, Inventory: &inventory}},
+					Owners:  []trivy.Owner{{Workload: workload, ServiceID: "svc-web", ServiceName: "demo-lab-api-web"}}, OwnershipComplete: true,
+				}
+				cp, err := trivy.Merge(trivy.Checkpoint{}, evidence, now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				s := bothChannelsStore(t, "http://hook.example.test/hook", "", `,"reminder":"0s"`)
+				ch := make(chan clusterDelivery, 16)
+				w, publish := vulnerabilityMonitor(t, s, &cp, ch)
+				startVulnerabilityMonitor(t, w)
+				before := vulnerabilityRow(t, s)
+				if before.State != tc.state {
+					t.Fatalf("previous success: %+v", before)
+				}
+				count := 2
+				if tc.state == monitor.OK {
+					count = 0
+				}
+				vulnerabilityDeliveries(t, ch, count, tc.finding.Advisory)
+				report.Status, report.Slot, report.Finished, report.Next = trivy.Running, now, time.Time{}, now.Add(24*time.Hour)
+				cp, err = trivy.Merge(cp, evidence, now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(cp.Assessments) != 1 || !cp.Assessments[0].Complete || cp.Coverage[0].Status != trivy.Running {
+					t.Fatalf("rescan lost healthy merge evidence: %+v", cp)
+				}
+				vulnerabilityStep(publish, cp)
+				after := vulnerabilityRow(t, s)
+				if after.State != tc.state || after.Detail != before.Detail || after.Since != before.Since || after.Notified != before.Notified {
+					t.Fatalf("running rescan changed fresh assessment: before %+v; after %+v", before, after)
+				}
+				vulnerabilityDeliveries(t, ch, 0, "")
+			})
+		})
+	}
+}
+
+func TestVulnerabilityRestartKeepsCoverageNoteAtDetailLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var dir, key string
+		s := openIngressStoreWithOpener(t, func(d, k, e string) (*state.Store, error) { dir, key = d, k; return state.Open(d, k, e) })
+		prefix := "CVE-2026-0001 "
+		detail := prefix + strings.Repeat("é", (trivy.MaxDetailBytes-len(prefix))/2)
+		detail += strings.Repeat("x", trivy.MaxDetailBytes-len(detail))
+		since := trivy.Now().Add(-time.Hour)
+		if err := s.PutCheck(context.Background(), state.CheckState{Name: "vulnerabilities:api/web", State: monitor.Critical, Detail: detail, Since: since, NotifiedState: monitor.Critical, Notified: since}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		reopened, err := state.Open(dir, key, "lab")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reopened.Close()
+		cp := trivy.Checkpoint{Version: 1}
+		ch := make(chan clusterDelivery, 16)
+		w, _ := vulnerabilityMonitor(t, reopened, &cp, ch)
+		stop := startVulnerabilityMonitor(t, w)
+		defer stop()
+		row := vulnerabilityRow(t, reopened)
+		if row.State != monitor.Critical || row.NotifiedState != monitor.Critical || !row.Since.Equal(since) || !row.Notified.Equal(since) {
+			t.Fatalf("restart changed incident checkpoint: %+v", row)
+		}
+		if !strings.HasPrefix(row.Detail, prefix) || !strings.Contains(row.Detail, "coverage incomplete") || len(row.Detail) > trivy.MaxDetailBytes || !utf8.ValidString(row.Detail) {
+			t.Fatalf("restart lost coverage note at detail limit: bytes %d, detail %q", len(row.Detail), row.Detail)
+		}
 		vulnerabilityDeliveries(t, ch, 0, "")
 	})
 }
