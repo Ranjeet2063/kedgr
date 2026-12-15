@@ -185,10 +185,10 @@ image_side=$(running_image "$server_b" "com.docker.compose.project=$PROJECT-$ENV
 image_b=$(running_image "$server_a" "com.docker.swarm.service.name=$PROJECT-$ENVN-local-main") || die "cannot read local independent image"
 [ "$image_a" = "$image_remote" ] && [ "$image_a" = "$image_side" ] && [ "$image_b" != "$image_a" ] || die "unexpected shared or independent image identities"
 remote_running=$(complete_listing inside "$server_b" docker ps --no-trunc --format '{{.ID}}' | sort) || die "cannot record remote running containers"
-high='[{"advisory":"CVE-2090-11701","package":"musl","installed":"1.0","fixed":"1.1","severity":"CRITICAL"}]'
+shared_finding='[{"advisory":"CVE-2090-11701","package":"musl","installed":"1.0","fixed":"1.1","severity":"CRITICAL"}]'
 local_finding='[{"advisory":"CVE-2090-11702","package":"openssl","installed":"1.0","fixed":"2.0","severity":"CRITICAL"}]'
 for server in "$server_a" "$server_b"; do
-  image_result "$server" "$image_a" "$high" || die "cannot seed shared image findings"
+  image_result "$server" "$image_a" "$shared_finding" || die "cannot seed shared image findings"
 done
 collect_cluster || die "cannot publish deployed ownership before the first slot"
 check_workload side/svc unknown 'coverage incomplete'
@@ -252,7 +252,7 @@ other_environment_isolated || die "retained remote findings leaked to comparison
 trivy_cluster_checks >"$LOG/trivy-cluster-returned-old-report.json" || die "cannot save reconnection coverage evidence"
 pass "step 4: returned node accepts ownership but its old report remains incomplete until a newer successful slot"
 
-image_result "$server_a" "$image_a" "$high" || die "cannot restore local shared findings"
+image_result "$server_a" "$image_a" "$shared_finding" || die "cannot restore local shared findings"
 set_trivy_result "$server_a" clean || die "cannot advance agent fixture generation"
 set_trivy_result "$server_b" clean || die "cannot advance worker fixture generation"
 TRIVY_SERVERS=("$server_a" "$server_b")
