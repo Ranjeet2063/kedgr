@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -1853,4 +1854,83 @@ func TestMergeTransientDisconnectAndOutageRecovery(t *testing.T) {
 			t.Fatalf("new node identity fresh slot coverage = %+v, want Succeeded", cov)
 		}
 	})
+}
+
+func TestMergeCollectionBlipsAroundDailySlot(t *testing.T) {
+	for _, phase := range []string{"before_slot", "running", "missed_slot", "clock_skew"} {
+		t.Run(phase, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				next := Now().Add(time.Minute)
+				workload := mergeWorkload("prod", "web", "app")
+				report := makeReport("alpha", "node-a", next.Add(-24*time.Hour), next.Add(-23*time.Hour), next, Succeeded, "", []Image{{ID: imageID(1), Owners: []Workload{workload}, Findings: []Finding{}}})
+				if phase == "clock_skew" {
+					report.Finished, report.LastSuccess = Now().Add(20*time.Second), Now().Add(20*time.Second)
+				}
+				ev := Evidence{Owners: []Owner{imageOwner(workload, "svc-web", "shop-prod-web-app")}, OwnershipComplete: true}
+				cp := Checkpoint{}
+				collect := func(reason string) Coverage {
+					t.Helper()
+					ev.Servers = []Observation{{Server: "alpha", NodeID: "node-a", Report: report, Inventory: makeInventory("alpha", "node-a", Now()), Reason: reason}}
+					ev.Servers[0].Inventory.Pairs = []RunningPair{{Workload: workload, ImageID: imageID(1)}}
+					var err error
+					cp, err = Merge(cp, ev, Now())
+					if err != nil {
+						t.Fatal(err)
+					}
+					// Exercise the persisted state between every collection.
+					data, err := json.Marshal(cp)
+					if err != nil {
+						t.Fatal(err)
+					}
+					cp, err = DecodeCheckpoint(data, Now().Add(ClockSkew))
+					if err != nil {
+						t.Fatal(err)
+					}
+					return findCoverage(t, cp, "node-a")
+				}
+				if cov := collect(""); cov.Status != Succeeded {
+					t.Fatalf("initial coverage = %+v, want succeeded", cov)
+				}
+				if phase == "running" {
+					<-time.After(time.Until(next))
+					report.Status, report.Slot, report.Finished, report.Next = Running, next, time.Time{}, next.Add(24*time.Hour)
+					if cov := collect(""); cov.Status != Running || !findAssessment(t, cp, workload).Complete {
+						t.Fatalf("initial running coverage = %+v", cov)
+					}
+				} else {
+					<-time.After(time.Until(next.Add(-20 * time.Second)))
+				}
+				collect("timeout")
+				if phase == "missed_slot" {
+					<-time.After(30 * time.Second)
+				} else {
+					<-time.After(10 * time.Second)
+				}
+				cov := collect("")
+				if phase == "missed_slot" {
+					if cov.Status != Failed || cov.Reason != "fresh scan required" {
+						t.Fatalf("missed-slot recovery = %+v", cov)
+					}
+					return
+				}
+				want := Succeeded
+				if phase == "running" {
+					want = Running
+				}
+				if cov.Status != want || !cov.RequireAfter.IsZero() || !findAssessment(t, cp, workload).Complete {
+					t.Errorf("recovery = %+v; assessment = %+v", cov, findAssessment(t, cp, workload))
+				}
+				if phase == "running" {
+					report.Status, report.Finished, report.LastSuccess = Succeeded, Now(), Now()
+					report.Images[0].Findings = []Finding{critFinding("CVE-2026-9999")}
+					if cov := collect(""); cov.Status != Succeeded || !cov.RequireAfter.IsZero() {
+						t.Fatalf("completed coverage = %+v", cov)
+					}
+					if a := findAssessment(t, cp, workload); !a.Complete || a.Severity() != "critical" {
+						t.Fatalf("completed assessment = %+v", a)
+					}
+				}
+			})
+		})
+	}
 }

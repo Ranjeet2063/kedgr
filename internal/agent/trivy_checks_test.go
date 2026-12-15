@@ -362,3 +362,90 @@ func TestDisableRetiresChecksWithoutRecovery(t *testing.T) {
 		vulnerabilityDeliveries(t, ch, 0, "")
 	})
 }
+
+func TestVulnerabilityChecksCombineKindsDuringMigration(t *testing.T) {
+	for _, newKind := range []string{"image", "compose"} {
+		for _, oldLast := range []bool{false, true} {
+			order := "old_first"
+			if oldLast {
+				order = "old_last"
+			}
+			t.Run(newKind+"/"+order, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					s := bothChannelsStore(t, "http://hook.example.test/hook", "", `,"reminder":"0s"`)
+					cp := vulnerabilityFixture(trivy.Finding{})
+					oldKind := "image"
+					if newKind == oldKind {
+						oldKind = "compose"
+					}
+					cp.Assessments[0].Workload.Kind = oldKind
+					ch := make(chan clusterDelivery, 16)
+					w, publish := vulnerabilityMonitor(t, s, &cp, ch)
+					startVulnerabilityMonitor(t, w)
+					old := cp.Assessments[0]
+					old.Complete = false
+					current := vulnerabilityFixture(trivyCritFinding).Assessments[0]
+					current.Workload.Kind = newKind
+					cp.Assessments = []trivy.Assessment{old, current}
+					if oldLast {
+						cp.Assessments = []trivy.Assessment{current, old}
+					}
+					cp.Coverage[0].Status = trivy.Failed
+					vulnerabilityStep(publish, cp)
+					row := vulnerabilityRow(t, s)
+					if row.State != monitor.Critical || !strings.Contains(row.Detail, trivyCritFinding.Advisory) {
+						t.Fatalf("new %s finding hidden by old %s: %+v", newKind, oldKind, row)
+					}
+					if !strings.Contains(row.Detail, "image: ") || !strings.Contains(row.Detail, "compose: ") || !strings.Contains(row.Detail, "coverage incomplete") || len(row.Detail) > trivy.MaxDetailBytes {
+						t.Fatalf("combined detail = %q", row.Detail)
+					}
+					vulnerabilityDeliveries(t, ch, 2, trivyCritFinding.Advisory)
+					// A clean new kind cannot close the incident while the old kind is incomplete.
+					current.Findings = nil
+					cp.Assessments = []trivy.Assessment{old, current}
+					cp.Coverage[0].Status = trivy.Succeeded
+					vulnerabilityStep(publish, cp)
+					if row := vulnerabilityRow(t, s); row.State != monitor.Critical {
+						t.Fatalf("incomplete old kind recovered: %+v", row)
+					}
+					vulnerabilityDeliveries(t, ch, 0, "")
+					// Complete clean evidence for both kinds permits recovery.
+					cp.Assessments[0].Complete = true
+					vulnerabilityStep(publish, cp)
+					if row := vulnerabilityRow(t, s); row.State != monitor.OK {
+						t.Fatalf("complete clean kinds = %+v", row)
+					}
+					vulnerabilityDeliveries(t, ch, 2, "recovered")
+					// Retained incidents stay under their own kind, alongside current findings.
+					old.Retained = &trivy.RetainedIncident{Severity: monitor.Critical, ImageIDs: []string{trivyImgA}}
+					current = vulnerabilityFixture(trivyHighFinding).Assessments[0]
+					current.Workload.Kind = newKind
+					cp.Assessments = []trivy.Assessment{old, current}
+					vulnerabilityStep(publish, cp)
+					row = vulnerabilityRow(t, s)
+					if row.State != monitor.Critical || !strings.Contains(row.Detail, oldKind+": previous image") || !strings.Contains(row.Detail, trivyHighFinding.Advisory) {
+						t.Fatalf("kind details lost: %+v", row)
+					}
+					vulnerabilityDeliveries(t, ch, 2, trivyHighFinding.Advisory)
+					current.Findings[0].Finding.Package = strings.Repeat("é", 100)
+					current.Findings[0].Finding.Fixed = strings.Repeat("1", 100)
+					cp.Assessments = []trivy.Assessment{old, current}
+					vulnerabilityStep(publish, cp)
+					row = vulnerabilityRow(t, s)
+					if len(row.Detail) > trivy.MaxDetailBytes || !utf8.ValidString(row.Detail) || !strings.Contains(row.Detail, oldKind+": previous image") || !strings.Contains(row.Detail, newKind+": 0 critical, 1 high") || !strings.Contains(row.Detail, trivyHighFinding.Advisory) {
+						t.Fatalf("bounded kind details lost: %+v", row)
+					}
+					vulnerabilityDeliveries(t, ch, 0, "")
+					// Once merge retires the old kind, the new clean kind can recover alone.
+					current.Findings = nil
+					cp.Assessments = []trivy.Assessment{current}
+					vulnerabilityStep(publish, cp)
+					if row := vulnerabilityRow(t, s); row.State != monitor.OK {
+						t.Fatalf("retired old kind blocked recovery: %+v", row)
+					}
+					vulnerabilityDeliveries(t, ch, 2, "recovered")
+				})
+			})
+		}
+	}
+}
