@@ -599,3 +599,11 @@
 - Proven: Before the fixes, the rescan test changed OK to unknown and added incomplete coverage to failing details; the restart test lost the coverage note at the detail limit. Both pass after the fixes.
 - Existing violations: 2 fixed, 0 baselined; both coverage-predicate callers use the shared fix.
 - Follow-up: none for these two corrections.
+
+## 2026-12-15: Keep Trivy verification independent and owned
+- Rule: Trivy scenarios preserve the resolved harness root across HOME changes, count Telegram independently of webhook delivery, and declare two-server prerequisites; smoke fixtures own their images and require positive absent-ID inspection evidence.
+- Level: 2. These are runtime harness and Docker facts, checked through real scenarios, self-checks and focused regression cases.
+- Enforced by: default-root runs of 116/117, trivyfixture/delivery-self-check.sh, tests/ci-prepare.sh, TestRealTrivySmoke image ownership/inventory checks and TestRealTrivyMissingImageEvidence.
+- Proven: Before the fixes both default-root scenarios lost digests.env/src; a Telegram-only recovery counted zero; both isolated prerequisite selections omitted the build; the smoke selected an unowned image; ping-only Docker evidence was accepted. Each regression was observed before its corresponding fix.
+- Existing violations: 5 findings fixed, including both scenario callers; 0 baselined.
+- Follow-up: none.

@@ -1,0 +1,38 @@
+usage: kedgr setup -e ENV [--host USER@SERVER | --server NAME | --local] [--project NAME] [--listen ADDRESS:PORT] [--network NAME] [--protected]
+                    [--manifest-dir DIR] [--binary PATH] [--key-file PATH] [--new-token] [--show-token] [--config PATH]
+                    [--no-install-docker] [--cluster-alerts FILE|none] [--enable-trivy [--trivy-hour H] | --disable-trivy]
+                    [--dry-run] [--json] [--verbose]
+       kedgr setup --cluster-secret NAME -e ENV [--host USER@SERVER | --server NAME | --local]
+                    [--project NAME] [--manifest-dir DIR] [--dry-run] [--json] [--verbose]
+       kedgr setup --remove -e ENV [--host USER@SERVER | --server NAME | --local] [--project NAME]
+                    [--manifest-dir DIR] [--config PATH] [--purge] [--dry-run] [--json] [--verbose]
+       kedgr setup --leave -e ENV (--server NAME | --host USER@SERVER) [--project NAME] [--manifest-dir DIR]
+                    [--dry-run] [--json] [--verbose]
+Flags:
+  --binary VALUE          Install this Linux build of Kedgr
+  --cluster-alerts VALUE  Replace server alert destinations from YAML, or clear with none
+  --cluster-secret VALUE  Store a server alert credential from hidden input or stdin
+  --config VALUE          Update this CLI configuration file
+  --disable-trivy         Disable daily Trivy vulnerability scans
+  --dry-run               Preview what would happen without making changes
+  -e VALUE                Environment to set up or remove
+  --enable-trivy          Enable daily Trivy vulnerability scans (default 02:00 local time)
+  --host VALUE            SSH destination for setup (USER@SERVER or an SSH alias)
+  --json                  Print output as JSON
+  --key-file VALUE        Install a saved 32-byte encryption key when rebuilding
+  --leave                 Drain, leave the Swarm, stop kedgr-node, unregister and remove a non-agent server
+  --listen VALUE          Private address and port for the agent API
+  --local                 Set up the server this command runs on
+  --manifest-dir VALUE    Read the manifest from this directory
+  --network VALUE         Shared network to use when there is no manifest
+  --new-token             Add another admin token
+  --no-install-docker     Stop if Docker is missing
+  --project VALUE         Project to set up (required without a manifest)
+  --protected             Mark the environment protected when there is no manifest
+  --purge                 With --remove, delete the environment's state
+  --remove                Remove one hosted environment after destroying its apps
+  --server VALUE          Select the server to set up from the manifest
+  --show-token            Print the new admin token even when saved
+  --trivy-hour VALUE      Local hour (0-23) for daily Trivy scans (with --enable-trivy)
+  --verbose               Print setup commands and exit statuses to stderr
+  -h, --help              Show this help

@@ -712,6 +712,53 @@ kedgr setup -e prod --project todo --host ops@10.0.0.5 --cluster-alerts server-a
 
 Each `--cluster-secret` command reads one hidden or piped value and can preload or replace a credential. It starts the agent again and verifies startup. Hosted workloads keep running during the service interruption. Add `--dry-run` to preview the operation without reading a value. `--cluster-alerts none` clears the destinations and keeps the cluster state and key.
 
+#### Daily vulnerability scans
+
+Daily scans are opt-in. With a CLI and agent that include Trivy support, enable them for the selected environment's cluster:
+
+```bash
+kedgr setup -e prod --enable-trivy
+kedgr setup -e prod --enable-trivy --trivy-hour 23
+```
+
+First enable defaults to 02:00 on each server's local clock. The hour accepts decimal integers from 0 through 23 and requires `--enable-trivy`. Setup reports each server's time zone, numeric offset and next local run, so check the output on UTC hosts. There is no cron expression or manifest key. `kedgr help setup` includes:
+
+<!-- kedgr-output: help-setup.golden lines=1-4 -->
+```text
+usage: kedgr setup -e ENV [--host USER@SERVER | --server NAME | --local] [--project NAME] [--listen ADDRESS:PORT] [--network NAME] [--protected]
+                    [--manifest-dir DIR] [--binary PATH] [--key-file PATH] [--new-token] [--show-token] [--config PATH]
+                    [--no-install-docker] [--cluster-alerts FILE|none] [--enable-trivy [--trivy-hour H] | --disable-trivy]
+                    [--dry-run] [--json] [--verbose]
+```
+
+For two UTC servers, the scanner steps report the agent and node directories separately:
+
+<!-- kedgr-output: setup-trivy.golden -->
+```text
+  ✓ trivy       installed trivy v0.77.0 and prepared /var/lib/kedgr/trivy (daily at 02:00 UTC (+0000), next 2026-12-15 02:00 +0000 UTC)
+  ✓ trivy       installed trivy v0.77.0 and prepared /var/lib/kedgr-node/trivy (daily at 02:00 UTC (+0000), next 2026-12-15 02:00 +0000 UTC)
+```
+
+Ordinary setup reruns preserve the saved setting. While scanning remains enabled, rerunning setup with `--enable-trivy` keeps the hour unless you supply another. Disabling removes the saved scanner configuration; enabling after a disable defaults to 02:00 unless you give `--trivy-hour`. In a multi-server manifest, an explicit enable, hour change or disable requires full-cluster setup, without `--server`, `--host` or `--local`. A node-only setup without these flags inherits the agent's saved setting, including when adding a node. Upgrade the agent first, then nodes. Protocol 2 nodes still support Compose, but need an upgrade for scans; protocol 1 is unsupported.
+
+To stop scanning:
+
+```bash
+kedgr setup -e prod --disable-trivy
+```
+
+Disable stops scheduled scans and collection, removes Trivy checks and reminders silently, and leaves the binary and private cache on disk. It sends no recovery notification. The disabled choice survives setup reruns. Re-enabling waits for a new successful assessment before treating coverage as complete. A fresh installation without these flags downloads nothing for Trivy and starts no scanner or collector.
+
+A server scans only at its daily slot. Restarting skips missed slots rather than starting a daytime catch-up scan. A saved slot claim prevents duplicate runs across restarts, and runs never overlap. If daylight saving skips the selected hour, that day has no run; if the hour repeats, only its first occurrence runs.
+
+Setup installs pinned Trivy v0.77.0 for Linux amd64 or arm64 at `/usr/local/lib/kedgr/trivy`, verifying the archive and executable against hashes compiled into Kedgr. When a server has running managed images, it updates its own advisory database and scans its local running managed Swarm tasks and Compose containers. With no running managed images, the daily run publishes an empty success without starting Trivy. Unrelated containers, stopped workloads, one-offs and temporary helpers are excluded. Replicas and owners sharing an immutable local image ID share one scan on that server. During a rolling update, both images are scanned while both run. A moved tag cannot change the scanned image, and scanning never pulls a replacement.
+
+Scans run independently of deployment and monitoring, without the deploy lock. Every invocation, including database updates, verifies CPU niceness 19 and idle I/O priority, equivalent to `ionice -c 3`, in the scanner process tree. If either priority cannot be applied, scanning fails with a warning instead of falling back to normal priority. These settings reduce contention; they cannot guarantee zero impact. Linux I/O scheduler support varies, and Docker daemon work can run outside the scanner's priority settings.
+
+Each server scans one image at a time with Trivy parallelism one. The daily run is limited to one hour, a database update to ten minutes and an individual image scan to fifteen minutes. Output is bounded. Shutdown cancels and reaps scanner processes.
+
+Scanner data is private to `kedgr`, under `/var/lib/kedgr/trivy` on the agent and `/var/lib/kedgr-node/trivy` on nodes. `cache/` holds persistent database and scan data. Each invocation uses a private directory under `tmp/` for Docker image exports and temporary files, removed after success, failure or cancellation. Startup reclaims abandoned temporary files. There is no hard temporary-byte quota. Allow free space for the persistent database and the exported contents of the largest image, in addition to Docker's own storage. If storage fills, the attempt fails, coverage becomes incomplete and previous findings remain. The [real-service record](real-service-verification.md) gives observed cache and temporary-space use; sizes vary with images and advisory data.
+
 #### What setup leaves on the server
 
 | Item | Location and owner |
@@ -1174,7 +1221,7 @@ Compose rules to remember:
   - Bind mounts, volume bind devices and `env_file` paths name paths on **that server**, not on the agent's server. Neither a bind mount nor a volume's bind `device` (such as `device: ./data` with `o: bind`) may point inside `/var/lib/kedgr-node/compose` on that server, which each deploy replaces.
   - `kedgr node` runs Compose there with `HOME` set to the project directory (and `/var/lib/kedgr-node/compose` for its version check), so only a system-wide Compose plugin works (for example under `/usr/libexec/docker/cli-plugins`), or a standalone Compose binary configured on the node.
   - When `docker compose up` fails on another server, the stored diagnostic is the fixed text `logs unavailable` (with `up`'s exit status when it exited non-zero), not Compose's output, because Compose there can read host files the agent never sees and cannot redact.
-  - If that server runs an older `kedgr node` (protocol 1), the deploy is refused before any change with `server <name> runs an older kedgr node that cannot run Compose; upgrade it with kedgr setup`.
+  - Protocol 2 nodes support Compose. Protocol 1 is outside the supported window and is refused with `server <name> runs a node this agent does not support`; upgrade the agent first, then nodes with `kedgr setup`.
 
 `examples/todo/deploy/postgres.yml`:
 
@@ -2627,7 +2674,7 @@ The agent runs on the host, where Docker service names do not resolve. It runs `
 
 #### Alerts
 
-Alerts go to Telegram, to an HTTP webhook, or to both. Both channels follow the same rules, and `reminder` and `deploys` are set once, for every channel.
+Alerts go to Telegram, to an HTTP webhook, or to both. Both channels follow the same rules, and `reminder` and `deploys` are set once, for every channel. Enabled vulnerability checks use these environment channels and the same reminder setting; per-server Trivy health uses the cluster channels. See [vulnerability findings and recovery](#vulnerabilities-in-running-images).
 
 ```yaml
 alerts:
@@ -2782,6 +2829,20 @@ A token with an expiry has a check too, named `token:<name>` (`kedgr checks` lis
 
 Make the new token, give it to CI, then `kedgr token revoke` the old one.
 
+#### Vulnerabilities in running images
+
+When scans are enabled, `kedgr checks -e prod` includes `vulnerabilities:<app>/<role>` for image apps and `vulnerabilities:<app>/<service>` for Compose apps. The TUI shows the selected managed app's findings in the Checks section of app details. Text and `--json` checks use the existing checks API. Findings stay within their owning project and environment.
+
+Any critical finding makes the check critical, even without a fix. A high finding warns only when a fixed version is available. Critical takes precedence. A complete successful assessment with neither is OK. Details include actionable counts and a bounded sample of advisory IDs, packages, fixed versions and affected servers. Identical findings on the same image across replicas and servers are deduplicated, retaining the affected server names. On a server with running managed images, the database is refreshed at each daily run, so a new advisory can alert on an unchanged running image. A server with no running managed images publishes an empty success without starting Trivy.
+
+Before assessment, a workload is unknown with incomplete coverage. Inventory, database, priority, timeout, invalid-report and storage failures retain previous findings, including across agent restarts. Healthy servers still contribute new findings when another server is unreachable. Partial results cannot clear or lower an existing failing incident. Collection runs every minute and after a local scan finishes. A single failed collection makes that collection incomplete; a valid return of the same current report and fresh inventory can restore coverage without another scan. If a server misses its slot while unreachable, or returns after a collection failure with a different report or identity, a newer successful scan is required. An expected report becomes overdue after its next slot plus the one-hour run budget.
+
+Every collection compares reports with fresh running image IDs. If a deploy replaces an assessed image, the replacement awaits its own assessment. Old findings are not shown as findings on the replacement; an unresolved incident identifies the previous image and pending replacement instead. A rescan in progress can keep using a still-current successful assessment.
+
+Only the agent sends alerts, through the existing environment Telegram and webhook settings. Transitions and configured reminders work as for other checks. Same-severity changes update details and appear in reminders without creating another transition alert. Recovery requires a complete successful assessment of the current images; a clean result from only one server cannot recover an incident during incomplete cluster coverage. Disabling retires checks without a recovery.
+
+Scanner health is separate from findings. `kedgr checks --cluster -e prod` includes `trivy:<server>` for the agent and each registered node, with last success and next run. It starts unknown and pending, shows scan activity, warns for failed, overdue or unavailable coverage, and is OK when coverage is complete. A healthy scanner can still find critical vulnerabilities. Scanner-health alerts use server channels configured by `--cluster-alerts`; workload findings use environment channels. Cluster details contain coverage information rather than workload findings.
+
 #### How fast an alert arrives
 
 The agent follows Docker's event feed. A container of your apps that dies, runs out of memory or changes health, and a service that is updated or removed, wake the restart, down and drift checks at once, so their alerts arrive within seconds instead of at the next read. The checks decide as before: for example a down check still waits two minutes before it turns critical. While the feed is open, the agent reads Docker's inventory for these checks every three minutes, and every minute while it is not. If the feed drops, the agent reconnects by itself, from the time of the last event, and reads the inventory once when it is back. A deploy reacts to the same events and ends sooner, and a deploy never depends on them.
@@ -2826,6 +2887,8 @@ NAME             STATE  SINCE                 DETAIL
 api-health       ok     2026-11-16T10:21:50Z  ...
 backup:main-db   ok     2026-11-16T10:30:00Z  last success 3h ago, 38 MiB
 ```
+
+With scanning enabled, use `kedgr checks --cluster -e prod` for per-server Trivy coverage and `kedgr checks -e prod --json` for workload findings in JSON.
 
 `doctor` (step 1) shows the same state for the agent itself.
 
@@ -3488,6 +3551,8 @@ The picker groups configured contexts by their `host` label, or by their agent U
 
 The picker checks up to four configured contexts at once, using each context's own URL and token. Names shown only in notices get no status reads. Outstanding reads are cancelled when the picker closes. Press `/` to filter by host or context name, and Esc to apply the filter. The filter stays applied as status updates arrive and the terminal resizes.
 
+With daily scans enabled, managed app details include a wrapped Checks section for the selected app's roles or Compose services. A failed checks read shows an unavailable indication and preserves previous findings. See [vulnerability checks](#vulnerabilities-in-running-images).
+
 The header shows the environment, a badge when it is protected, and the host. Four tabs:
 
 | Tab | What it shows |
@@ -3974,6 +4039,8 @@ kedgr df --server api1 -e prod
 ```
 
 `kedgr doctor` includes the `servers` check (warning when a node is `behind`, critical on any node fault) and the `docker_versions` check (warning when ready nodes report different Docker versions). The cluster monitor checks `server:<name>` and `disk:<server>:<mount>` for each remote server plus `swarm_managers` and `docker_versions` every 30 seconds and alerts through the agent's cluster alert channels. In `kedgr ui`, the Server tab lists every server so you can switch meters between them; `kedgr mcp` exposes `list_servers`.
+
+Daily vulnerability scans use each server's own local clock and Docker Engine. Enable or disable them with full-cluster setup; ordinary node-only setup inherits the saved agent setting. Upgrade the agent before the nodes. A protocol 2 node can run Compose while its Trivy coverage warns until it is upgraded. The agent merges findings and sends one alert per affected workload, including remote-only Compose services. See [daily vulnerability scans](#daily-vulnerability-scans) and [coverage and findings](#vulnerabilities-in-running-images).
 
 #### Place apps and the ingress connector
 
@@ -4618,6 +4685,7 @@ If you rely on any of these scenarios, test them in a non-production environment
 - **SSH and server addresses** — SSH through jump hosts, a reboot that preserves the server's address and the v1.0.0 agent's error message and recovery procedure after an address change (see "The server's address changed").
 - **S3** — Providers other than Cloudflare R2, interruption by `kill -9` during a snapshot and large state databases.
 - **Scheduled backups** — Automatic backups and state snapshots on a rebuilt server.
+- **Trivy**: Scans on production servers and Linux arm64.
 - **OpenTelemetry** — Sending data to a collector over HTTPS, backend authorization and whether the agent meets its 30 MB memory target with telemetry enabled.
 - **Approvals** — Expiry after the default 15 minutes and an agent restart while an approval is pending.
 - **MCP** — Connections over standard input and output with clients such as Claude Code and Claude Desktop.

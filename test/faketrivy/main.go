@@ -23,6 +23,9 @@ import (
 
 const fixtureEnv = "FAKETRIVY_DIR"
 
+// defaultDir is set only by the isolated e2e build's linker flags.
+var defaultDir string
+
 type invocation struct {
 	Args       []string `json:"args"`
 	ImageID    string   `json:"image_id"`
@@ -45,6 +48,9 @@ func main() {
 func run(args []string, stdout, stderr io.Writer) int {
 	dir := os.Getenv(fixtureEnv)
 	if dir == "" {
+		dir = defaultDir
+	}
+	if dir == "" {
 		fmt.Fprintln(stderr, "FAKETRIVY_DIR is required")
 		return 2
 	}
@@ -53,7 +59,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
-	result, generation, err := loadFixture(dir)
+	result, generation, err := loadFixture(dir, imageID)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -208,8 +214,17 @@ func hasFlag(args []string, name string) bool {
 	return false
 }
 
-func loadFixture(dir string) (fixtureResult, int, error) {
-	data, err := os.ReadFile(filepath.Join(dir, "result.json"))
+func loadFixture(dir, imageID string) (fixtureResult, int, error) {
+	name := filepath.Join(dir, "result.json")
+	if imageID != "" {
+		override := filepath.Join(dir, "image-"+strings.TrimPrefix(imageID, "sha256:")+".json")
+		if _, err := os.Stat(override); err == nil {
+			name = override
+		} else if !os.IsNotExist(err) {
+			return fixtureResult{}, 0, err
+		}
+	}
+	data, err := os.ReadFile(name)
 	if err != nil {
 		return fixtureResult{}, 0, err
 	}

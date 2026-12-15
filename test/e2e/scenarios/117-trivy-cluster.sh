@@ -1,0 +1,301 @@
+#!/bin/bash
+# Real two-host scans, central alerts, deferred freshness after a missed node slot.
+set -uo pipefail
+scenario_started=$SECONDS
+. "$(dirname "$0")/../lib.sh"
+. "$RUN/digests.env"
+export E2E_ROOT
+export FS_HOME="$RUN/trivy-cluster-home"
+export HOME="$FS_HOME"
+bash "$REPO/test/e2e/trivyfixture/self-checks.sh" || { fail "Trivy fixture self-checks" "self-check failed"; finish; }
+TWO_SERVERS_NAME=trivy-cluster
+. "$REPO/test/e2e/two-servers.sh"
+export HOME="$FS_HOME"
+. "$REPO/test/e2e/trivy.sh"
+TRIVY_LABEL=117-trivy-cluster
+trivy_begin || die "cannot prepare scanner fixture"
+TRIVY_STARTED=$scenario_started
+start_server "$server_b" || die "cannot start worker fixture"
+ip_a=$(bash "$fixture" ip "$server_a") || die "cannot read scanner address"
+ip_b=$(bash "$fixture" ip "$server_b") || die "cannot read worker address"
+[ -n "$ip_a" ] && [ -n "$ip_b" ] || die "empty fixture address"
+other_env="${ENVN}other"
+node_dir=/var/lib/kedgr-node/trivy
+
+cat >"$TRIVY_MANIFEST/kedgr.yml" <<YML
+project: $PROJECT
+servers:
+  scanner:
+    ssh: ops@$server_a
+    address: $ip_a
+    agent: true
+  worker:
+    ssh: ops@$server_b
+    address: $ip_b
+alerts:
+  reminder: 0s
+  telegram:
+    bot_token_secret: TELEGRAM_BOT_TOKEN
+    chat_id: "1"
+  webhook:
+    url_secret: ALERT_WEBHOOK_URL
+apps:
+  web:
+    kind: image
+    image: $REG/e2e/web
+    placement:
+      every_server: true
+    roles:
+      main:
+        health:
+          test: ["CMD", "true"]
+          interval: 2s
+          timeout: 2s
+          start_period: 1s
+          retries: 3
+  side:
+    kind: compose
+    file: compose.yml
+    placement:
+      server: worker
+  local:
+    kind: image
+    image: $REG/e2e/web
+    placement:
+      server: scanner
+    roles:
+      main:
+        health:
+          test: ["CMD", "true"]
+          interval: 2s
+          timeout: 2s
+          start_period: 1s
+          retries: 3
+YML
+
+export_setup_token() {
+  local file=$1 env=$2 token token_env
+  token=$(jq -ser '.[] | select(.server == "scanner") | .token // empty' "$file") || token=
+  if [ -n "$token" ]; then
+    token_env=$(jq -er --arg p "$PROJECT" --arg e "$env" '.projects[$p].environments[$e].token_env' "$TRIVY_CONFIG") || return 1
+    export "$token_env=$token"
+  fi
+}
+setup_cluster() {
+  local label=$1
+  shift
+  "$TRIVY_KEDGR" setup -e "$ENVN" --binary "$TRIVY_KEDGR" --no-install-docker --manifest-dir "$TRIVY_MANIFEST" \
+    --config "$TRIVY_CONFIG" --json "$@" </dev/null >"$LOG/trivy-cluster-setup-$label.json" 2>"$LOG/trivy-cluster-setup-$label.stderr" || return 1
+  jq -se 'length == 2 and ([.[].server] == ["scanner","worker"]) and all(.ok)' "$LOG/trivy-cluster-setup-$label.json" >/dev/null || return 1
+  export_setup_token "$LOG/trivy-cluster-setup-$label.json" "$ENVN"
+}
+image_result() {
+  local server=$1 id=$2 findings=$3
+  [[ "$id" =~ ^sha256:[a-f0-9]{64}$ ]] || return 1
+  jq -cn --argjson findings "$findings" '{mode:"vulnerable",findings:$findings}' |
+    inside "$server" sh -c 'cat > "$1" && chown kedgr:kedgr "$1"' sh "/var/lib/kedgr-faketrivy/image-${id#sha256:}.json"
+}
+running_image() {
+  local server=$1 label=$2 ids image
+  ids=$(complete_listing inside "$server" docker ps -q --no-trunc --filter "label=$label") || return 1
+  [[ "$ids" =~ ^[a-f0-9]{64}$ ]] || return 1
+  image=$(inside "$server" docker inspect --format '{{.Image}}' "$ids") || return 1
+  [[ "$image" =~ ^sha256:[a-f0-9]{64}$ ]] || return 1
+  printf '%s\n' "$image"
+}
+collect_cluster() {
+  local now next at
+  now=$(curl --noproxy '*' -fsS "$TRIVY_CLOCK_URL/now") || return 1
+  next=$(date -u -d "$now + 1 minute" +%Y-%m-%dT%H:%M:%SZ) || return 1
+  wait_trivy_state 'collector subscription' trivy_clock_waiting "$server_a" "$next" || return 1
+  at=$(date -u -d "$now + 2 minutes" +%Y-%m-%dT%H:%M:%SZ) || return 1
+  advance_trivy_slot "$at"
+}
+cluster_scanned() {
+  wait_trivy_report "$server_a" succeeded "$TRIVY_SLOT" || return 1
+  wait_trivy_report "$server_b" succeeded "$TRIVY_SLOT" "$node_dir" || return 1
+  collect_cluster || return 1
+  wait_trivy_state 'agent complete coverage' trivy_cluster_is ok 'coverage complete' scanner || return 1
+  wait_trivy_state 'worker complete coverage' trivy_cluster_is ok 'coverage complete' worker
+}
+deliveries_are() {
+  local name=$1 state=$2 want=$3 transport count
+  for transport in webhook telegram; do
+    count=$(trivy_delivery_count "$transport" "vulnerabilities:$name" "$state") || return 1
+    [ "$count" = "$want" ] || return 1
+  done
+}
+assert_delivery() { wait_trivy_state "$3 $2 deliveries for $1" deliveries_are "$@" || die "unexpected deliveries for $1"; }
+check_workload() { wait_trivy_state "$1 $2 $3" trivy_check_is "vulnerabilities:$1" "$2" "$3" || die "wrong workload assessment"; }
+other_environment_isolated() {
+  local rows
+  rows=$("$TRIVY_KEDGR" checks -e "$other_env" --config "$TRIVY_CONFIG" --json) || return 1
+  jq -e 'type == "array" and all(.[]; (.name | startswith("vulnerabilities:")) | not)' <<<"$rows" >/dev/null
+}
+merged_servers() {
+  local rows
+  rows=$(trivy_checks) || return 1
+  jq -e '.[] | select(.name == "vulnerabilities:web/main" and .state == "critical") | .detail | contains("scanner") and contains("worker")' <<<"$rows" >/dev/null || return 1
+  jq -e '.[] | select(.name == "vulnerabilities:side/svc" and .state == "critical") | .detail | contains("worker") and (contains("scanner") | not)' <<<"$rows" >/dev/null
+}
+checks_absent() {
+  local rows
+  rows=$(trivy_checks) || return 1
+  jq -e 'all(.[]; (.name | startswith("vulnerabilities:")) | not)' <<<"$rows" >/dev/null || return 1
+  rows=$(trivy_cluster_checks) || return 1
+  jq -e 'all(.[]; (.name | startswith("trivy:")) | not)' <<<"$rows" >/dev/null
+}
+worker_ready() {
+  local rows
+  rows=$(trivy_cli server list --json) || return 1
+  jq -e '[.[] | select(.name == "worker" and .node == "current")] | length == 1' <<<"$rows" >/dev/null
+}
+
+# Both machines use the same pinned archive and controlled clock via real SSH setup.
+setup_cluster off || die "initial two-server setup failed"
+for server in "$server_a" "$server_b"; do
+  install_trivy_fixture "$server" || die "cannot prepare scanner fixture"
+  set_trivy_result "$server" clean || die "cannot initialize findings"
+done
+setup_cluster enabled --enable-trivy || die "cannot enable Trivy across the cluster"
+for server in "$server_a" "$server_b"; do
+  hash=$(inside "$server" sha256sum /usr/local/lib/kedgr/trivy) || die "cannot hash installed scanner"
+  [ "${hash%% *}" = "$TRIVY_BINARY_SHA" ] || die "wrong installed scanner"
+done
+"$TRIVY_KEDGR" setup -e "$other_env" --server scanner --binary "$TRIVY_KEDGR" --no-install-docker \
+  --manifest-dir "$TRIVY_MANIFEST" --config "$TRIVY_CONFIG" --json </dev/null \
+  >"$LOG/trivy-cluster-other-setup.json" 2>"$LOG/trivy-cluster-other-setup.stderr" || die "cannot create comparison environment"
+export_setup_token "$LOG/trivy-cluster-other-setup.json" "$other_env" || die "cannot read comparison credential"
+ssh -S "$private/$server_a.ssh" -O forward -R "$TG_LISTEN:$TG_LISTEN" -R "$HOOK_LISTEN:$HOOK_LISTEN" "$server_a" || die "cannot forward receivers"
+config=$(inside "$server_a" cat /etc/kedgr/agent.json) || die "cannot read agent settings"
+inside "$server_a" systemctl stop kedgr.service || die "cannot stop agent before receiver configuration"
+jq --arg tg "http://$TG_LISTEN" '.telegram_api_url=$tg' <<<"$config" |
+  inside "$server_a" sh -c 'cat > /etc/kedgr/agent.json && chown kedgr:kedgr /etc/kedgr/agent.json && chmod 0600 /etc/kedgr/agent.json' || die "cannot configure Telegram receiver"
+inside "$server_a" systemctl start kedgr.service || die "cannot start agent"
+wait_trivy_state 'agent API' trivy_cli checks --json || die "agent did not start"
+trivy_cli secret set TELEGRAM_BOT_TOKEN <"$RUN/tg-token" >/dev/null || die "cannot set Telegram secret"
+printf '%s' "http://$HOOK_LISTEN/trivy/$PROJECT/$ENVN" | trivy_cli secret set ALERT_WEBHOOK_URL >/dev/null || die "cannot set webhook secret"
+pass "step 1: real SSH setup enabled verified scanners on agent and worker"
+
+trivy_deploy web "$WEB_V1_DIGEST" || die "global web deployment failed"
+trivy_deploy side || die "remote Compose deployment failed"
+trivy_deploy local "$WEB_V2_DIGEST" || die "independent local deployment failed"
+image_a=$(running_image "$server_a" "com.docker.swarm.service.name=$PROJECT-$ENVN-web-main") || die "cannot read agent's shared image"
+image_remote=$(running_image "$server_b" "com.docker.swarm.service.name=$PROJECT-$ENVN-web-main") || die "cannot read worker's shared image"
+image_side=$(running_image "$server_b" "com.docker.compose.project=$PROJECT-$ENVN-side") || die "cannot read remote Compose image"
+image_b=$(running_image "$server_a" "com.docker.swarm.service.name=$PROJECT-$ENVN-local-main") || die "cannot read local independent image"
+[ "$image_a" = "$image_remote" ] && [ "$image_a" = "$image_side" ] && [ "$image_b" != "$image_a" ] || die "unexpected shared or independent image identities"
+remote_running=$(complete_listing inside "$server_b" docker ps --no-trunc --format '{{.ID}}' | sort) || die "cannot record remote running containers"
+shared_finding='[{"advisory":"CVE-2090-11701","package":"musl","installed":"1.0","fixed":"1.1","severity":"CRITICAL"}]'
+local_finding='[{"advisory":"CVE-2090-11702","package":"openssl","installed":"1.0","fixed":"2.0","severity":"CRITICAL"}]'
+for server in "$server_a" "$server_b"; do
+  image_result "$server" "$image_a" "$shared_finding" || die "cannot seed shared image findings"
+done
+collect_cluster || die "cannot publish deployed ownership before the first slot"
+check_workload side/svc unknown 'coverage incomplete'
+advance_trivy_slot || die "cannot advance both workers"
+initial_slot=$TRIVY_SLOT
+cluster_scanned || die "initial cluster scan failed"
+check_workload web/main critical CVE-2090-11701
+check_workload side/svc critical CVE-2090-11701
+check_workload local/main ok '0 critical'
+wait_trivy_state 'merged affected server names' merged_servers || die "incorrect merged scope"
+other_environment_isolated || die "remote findings leaked to another environment"
+for name in web/main side/svc; do assert_delivery "$name" critical 1; done
+for server in "$server_a" "$server_b"; do
+  records=$(trivy_invocations "$server") || die "cannot read independent scan records"
+  want=$(jq -cn --arg a "$image_a" --arg b "$image_b" --arg server "$server" --arg agent "$server_a" 'if $server == $agent then [$a,$b]|sort else [$a] end') || die "cannot calculate expected images"
+  jq -e --argjson want "$want" '[.[] | select(.image_id != "") | .image_id] | sort == $want' <<<"$records" >/dev/null || die "image was omitted or scanned more than once"
+  [ "$(trivy_invocation_count "$server" update)" = 1 ] || die "expected one database update per host"
+  jq -e 'all(.nice == 19 and .io_class == 3)' <<<"$records" >/dev/null || die "scanner priorities differ"
+done
+pass "step 2: independent low-priority scans deduplicate local IDs and centrally alert once with correct servers and environment"
+
+# Keep the worker down across its expected slot, so this is a deferred-freshness outage.
+old_report=$(trivy_report "$server_b" "$node_dir") || die "cannot capture worker's successful report"
+expected_slot=$(jq -er .next <<<"$old_report") || die "worker report has no next slot"
+worker_calls=$(trivy_invocation_count "$server_b" all) || die "cannot count worker invocations"
+inside "$server_b" systemctl stop kedgr-node.service || die "cannot stop worker service"
+still_running=$(complete_listing inside "$server_b" docker ps --no-trunc --format '{{.ID}}' | sort) || die "cannot list remote workloads after node stop"
+[ "$still_running" = "$remote_running" ] || die "stopping node altered running workloads"
+image_result "$server_a" "$image_a" '[]' || die "cannot clean the agent's shared image"
+image_result "$server_a" "$image_b" "$local_finding" || die "cannot introduce independent local finding"
+set_trivy_result "$server_a" clean || die "cannot advance agent generation"
+TRIVY_SERVERS=("$server_a")
+advance_trivy_slot || die "cannot cross missed remote slot"
+[ "$TRIVY_SLOT" = "$expected_slot" ] || die "outage did not span the worker's expected slot"
+wait_trivy_report "$server_a" succeeded "$TRIVY_SLOT" || die "healthy agent did not scan during outage"
+collect_cluster || die "cannot collect while worker is down"
+wait_trivy_state 'worker coverage warning after missed slot' trivy_cluster_is warning '' worker || die "missing worker coverage warning"
+report=$(trivy_report "$server_a") || die "cannot read healthy local report"
+jq -e --arg a "$image_a" --arg b "$image_b" 'any(.images[]; .id == $a and (.findings | length == 0)) and any(.images[]; .id == $b and any(.findings[]; .advisory == "CVE-2090-11702"))' <<<"$report" >/dev/null || die "local collection did not separate clean and vulnerable images"
+check_workload web/main critical CVE-2090-11701
+check_workload side/svc critical CVE-2090-11701
+check_workload local/main critical CVE-2090-11702
+assert_delivery local/main critical 1
+for name in web/main side/svc; do assert_delivery "$name" ok 0; done
+inside "$server_a" systemctl restart kedgr.service || die "cannot restart agent during outage"
+wait_trivy_state 'restarted agent API' trivy_cli checks --json || die "agent did not recover"
+check_workload web/main critical CVE-2090-11701
+check_workload side/svc critical CVE-2090-11701
+check_workload local/main critical CVE-2090-11702
+for name in web/main side/svc; do assert_delivery "$name" ok 0; done
+pass "step 3: missed worker slot leaves incidents open while healthy local collection adds an alert; restart preserves findings"
+
+inside "$server_b" systemctl start kedgr-node.service || die "cannot restart worker"
+wait_trivy_state 'authenticated node readiness' worker_ready || die "restarted worker did not answer"
+collect_cluster || die "cannot exchange ownership after node restart"
+wait_trivy_state 'old returned report requires a fresh scan' trivy_cluster_is warning 'fresh scan required' worker || die "old report incorrectly restored complete coverage"
+[ "$(trivy_report "$server_b" "$node_dir")" = "$old_report" ] || die "node changed its old report before a new slot"
+[ "$(trivy_invocation_count "$server_b" all)" = "$worker_calls" ] || die "worker caught up a missed slot"
+for name in web/main side/svc; do assert_delivery "$name" ok 0; done
+other_environment_isolated || die "retained remote findings leaked to comparison environment"
+trivy_cluster_checks >"$LOG/trivy-cluster-returned-old-report.json" || die "cannot save reconnection coverage evidence"
+pass "step 4: returned node accepts ownership but its old report remains incomplete until a newer successful slot"
+
+image_result "$server_a" "$image_a" "$shared_finding" || die "cannot restore local shared findings"
+set_trivy_result "$server_a" clean || die "cannot advance agent fixture generation"
+set_trivy_result "$server_b" clean || die "cannot advance worker fixture generation"
+TRIVY_SERVERS=("$server_a" "$server_b")
+advance_trivy_slot || die "cannot advance fresh cluster slot"
+cluster_scanned || die "fresh cluster scan did not reconcile"
+[ "$TRIVY_SLOT" != "$initial_slot" ] && [ "$TRIVY_SLOT" != "$expected_slot" ] || die "worker did not scan a newer slot"
+wait_trivy_state 'reconciled server contributions' merged_servers || die "fresh contributions were not reconciled"
+for name in web/main side/svc local/main; do assert_delivery "$name" critical 1; assert_delivery "$name" ok 0; done
+for server in "$server_a" "$server_b"; do
+  image_result "$server" "$image_a" '[]' || die "cannot clear shared findings"
+  set_trivy_result "$server" clean || die "cannot advance clean generation"
+done
+image_result "$server_a" "$image_b" '[]' || die "cannot clear local finding"
+advance_trivy_slot || die "cannot advance complete clean slot"
+cluster_scanned || die "complete clean cluster scan failed"
+for name in web/main side/svc local/main; do
+  check_workload "$name" ok '0 critical'
+  assert_delivery "$name" ok 1
+  assert_delivery "$name" critical 1
+done
+other_environment_isolated || die "clean scan changed another environment's scope"
+pass "step 5: newer vulnerable reports reconcile both hosts; complete clean reports recover each logical workload once"
+
+setup_cluster disabled --disable-trivy || die "cannot disable the cluster"
+wait_trivy_state 'removed cluster scanner checks' checks_absent || die "disabled checks remain"
+for server in "$server_a" "$server_b"; do
+  file=/etc/kedgr/agent.json
+  [ "$server" = "$server_a" ] || file=/etc/kedgr/node.json
+  config=$(inside "$server" cat "$file") || die "cannot read disabled configuration"
+  jq -e '(.cluster.trivy // .trivy) == null' <<<"$config" >/dev/null || die "server still enables Trivy"
+done
+calls_a=$(trivy_invocation_count "$server_a" all) || die "cannot count final agent invocations"
+calls_b=$(trivy_invocation_count "$server_b" all) || die "cannot count final worker invocations"
+now=$(curl --noproxy '*' -fsS "$TRIVY_CLOCK_URL/now") || die "cannot read final clock"
+next=$(date -u -d "$now + 1 day" +%Y-%m-%dT%H:%M:%SZ) || die "cannot calculate disabled boundary"
+advance_trivy_slot "$next" || die "cannot advance disabled cluster clock"
+checks_absent || die "clock advance recreated checks"
+[ "$(trivy_invocation_count "$server_a" all)" = "$calls_a" ] && [ "$(trivy_invocation_count "$server_b" all)" = "$calls_b" ] || die "disabled worker invoked scanner"
+for server in "$server_a" "$server_b"; do
+  records=$(trivy_invocations "$server") || die "cannot read final priority records"
+  jq -e 'length > 0 and all(.nice == 19 and .io_class == 3)' <<<"$records" >/dev/null || die "an invocation missed low priorities"
+done
+for name in web/main side/svc local/main; do assert_delivery "$name" ok 1; done
+pass "step 6: both services persist disabled settings and remain idle across another daily boundary without synthetic recovery"
+finish

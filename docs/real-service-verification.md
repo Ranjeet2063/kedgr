@@ -54,3 +54,34 @@ On 2026-12-14 the owner ran v3.0.0-rc.3, then the released v3.0.0:
 
 - `kedgr migrate` with `--host` moved the Pi's dev environment to an amd64 VM and back, with `--cleanup` after each move. After each move `doctor` reported no drift, the next plan kept the PostgreSQL container, and every row was still there.
 - `kedgr setup -e dev` from the released v3.0.0 CLI upgraded the Pi's agent in place. It downloaded the release and verified its checksum, kept the key and tokens, and `doctor` reported no drift.
+
+On 2026-12-15 the pinned Trivy v0.77.0 Linux amd64 binary was smoke-tested in WSL with Kedgr revision `2e0e474a`:
+
+- The database update took 16 seconds. The persistent private cache occupied about 2.0 GB afterwards.
+- A scan by full immutable local image ID took 7.5 seconds and accepted 12 findings for that exact ID.
+- Temporary space peaked at about 300 MB, with 0 bytes left afterwards.
+
+On 2026-12-15 the extended smoke test ran with the same pinned Trivy binary at Kedgr revision `063631f4`:
+
+- The cold database update took 10.001 seconds and the initial scan took 2.486 seconds, returning 12 findings: 4 critical and 8 high.
+- Moving the source tag kept the result for the same immutable ID, and scanning an absent image ID failed without an external request. A warm rescan took 342 ms. A failed database refresh kept the previous database and findings.
+- Effective scanner priorities were nice 19 and idle I/O class 3. The private cache occupied 2,007,699,588 bytes. Peak temporary space was 310 MB during database preparation and 79 MB during a scan, with zero residual temporary space.
+
+These observations describe these smoke runs, not a resource limit or a guarantee for other images or hosts. The runs do not establish production-server or arm64 behavior. Cache size and temporary export space are separate costs. Priority settings reduce contention but cannot guarantee zero service impact; Docker daemon work can run outside the scanner's priority settings, and Linux I/O scheduler support varies.
+
+A separate paired measurement on 2026-12-15 used Trivy v0.77.0 with a fully warmed database and image-analysis cache. Environment: WSL kernel `6.18.58.1-microsoft-standard-WSL2`, scheduler `none`, Intel i9-12900K with 6 guest CPUs and 16,773,111,808 bytes RAM, Docker 29.7.2 `overlayfs` on ext4 `/dev/sdd`, image size 35,481,721 bytes from Docker's Size field.
+
+The HTTP container had 2 CPUs and 256 MiB RAM, serving 4 KiB file-backed responses to 16 persistent clients. A foreground worker read and overwrote 64 KiB then fsynced a fixed 256 MiB dataset on the same device as Docker, cache and scanner temp; the scanner container had 4 CPUs and 4 GiB RAM. Each baseline window matched its scan window. B means baseline, S means scan; timings below are milliseconds. Differences are median(S) minus median(B), with percentages relative to median(B).
+
+| Pair/order | Window ms | HTTP p50 B → S | HTTP p95 B → S | HTTP p99 B → S | Write/fsync p95 B → S | Errors B → S |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 B/S | 221.958 | 0.343022 → 0.290857 | 0.835242 → 0.832118 | 1.324636 → 1.374808 | 112.410587 → 21.846397 | 0 → 0 |
+| 2 S/B | 239.762 | 0.287644 → 0.338750 | 0.776075 → 1.030751 | 1.233610 → 2.054027 | 14.966745 → 14.955986 | 0 → 0 |
+| 3 B/S | 220.226 | 0.318694 → 0.271196 | 0.782378 → 0.735727 | 1.238242 → 1.440620 | 12.692419 → 21.483356 | 0 → 0 |
+| Medians | 221.958 | 0.318694 → 0.290857 | 0.782378 → 0.832118 | 1.238242 → 1.440620 | 14.966745 → 21.483356 | 0 → 0 |
+| Absolute difference | 0 | -0.027837 | +0.049740 | +0.202378 | +6.516611 | 0 |
+| Percentage difference | 0% | -8.735% | +6.358% | +16.344% | +43.541% | n/a: zero baseline |
+
+Cold database preparation took 9.533 s and first image analysis 1.144 s. All three warm daily database-update-plus-scan runs succeeded in 0.220 to 0.240 s, median 0.222 s, with 24 high findings on this measurement image. Observed priorities were nice 19 and idle I/O class 3. Sampled private-temp allocation peaked at 310,018,048 bytes during cold database preparation and 36,024,320 bytes during first analysis; warm runs had zero observed export, peak temp, residual temp and cache growth. No matching open-but-unlinked scanner file was observed.
+
+Warm windows were only about 0.2 s, with 13 to 28 completed fsync writes each, so write p95 is sensitive to individual writes; guest-wide I/O pressure and disk counters do not isolate scanner work or expose the Windows host queue, and counter endpoints lagged by up to 9.7 ms. These warmed, sampled observations include instrumentation overhead and establish neither a service-impact bound nor zero impact; no pass/fail threshold is claimed.

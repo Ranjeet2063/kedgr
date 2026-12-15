@@ -22,6 +22,79 @@ import (
 	"kedgr/internal/trivy"
 )
 
+func TestFakeTrivyDirectoryPrecedence(t *testing.T) {
+	previous := defaultDir
+	t.Cleanup(func() { defaultDir = previous })
+	envDir, compiledDir := t.TempDir(), t.TempDir()
+	writeResult(t, envDir, fixtureResult{Mode: "clean"}, 11)
+	writeResult(t, compiledDir, fixtureResult{Mode: "clean"}, 22)
+	args := []string{"image", "--download-db-only", "--cache-dir", compiledDir,
+		"--docker-host", "unix://" + filepath.ToSlash(filepath.Join(compiledDir, "docker.sock")), "--config", "fixture.yaml",
+		"--ignorefile", "fixture.ignore", "--parallel", "1", "--skip-version-check",
+		"--disable-telemetry", "--timeout", "10m"}
+	defaultDir = compiledDir
+	t.Setenv(fixtureEnv, envDir)
+	var stdout, stderr bytes.Buffer
+	if code := run(args, &stdout, &stderr); code != 0 {
+		t.Fatalf("environment directory: exit %d: %s", code, stderr.String())
+	}
+	if got := readInvocations(t, envDir); len(got) != 1 || got[0].Generation != 11 {
+		t.Fatalf("environment did not win: %+v", got)
+	}
+	t.Setenv(fixtureEnv, "")
+	if code := run(args, &stdout, &stderr); code != 0 {
+		t.Fatalf("compiled directory: exit %d: %s", code, stderr.String())
+	}
+	if got := readInvocations(t, compiledDir); len(got) != 1 || got[0].Generation != 22 {
+		t.Fatalf("compiled directory not used: %+v", got)
+	}
+	defaultDir = ""
+	stderr.Reset()
+	if code := run(args, &stdout, &stderr); code != 2 || stderr.String() != "FAKETRIVY_DIR is required\n" {
+		t.Fatalf("missing directory: exit %d: %q", code, stderr.String())
+	}
+}
+
+func TestFakeTrivyPerImageResult(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv(fixtureEnv, dir)
+	writeResult(t, dir, fixtureResult{Mode: "clean"}, 7)
+	id := "sha256:" + strings.Repeat("a", 64)
+	finding := trivy.Finding{Advisory: "CVE-2090-11701", Package: "musl", Installed: "1.0", Fixed: "1.1", Severity: "HIGH"}
+	body, err := json.Marshal(fixtureResult{Mode: "vulnerable", Findings: []trivy.Finding{finding}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "image-"+strings.TrimPrefix(id, "sha256:")+".json"), body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"image", "--image-src", "docker", "--scanners", "vuln", "--format", "json", "--exit-code", "0",
+		"--skip-db-update", "--list-all-pkgs=false", "--cache-dir", dir,
+		"--docker-host", "unix://" + filepath.ToSlash(filepath.Join(dir, "docker.sock")),
+		"--config", "fixture.yaml", "--ignorefile", "fixture.ignore", "--parallel", "1", "--skip-version-check", "--disable-telemetry", "--timeout", "10m", id}
+	for _, overridden := range []bool{true, false} {
+		wantID := id
+		if !overridden {
+			wantID = "sha256:" + strings.Repeat("b", 64)
+		}
+		args[len(args)-1] = wantID
+		var stdout, stderr bytes.Buffer
+		if code := run(args, &stdout, &stderr); code != 0 {
+			t.Fatalf("scan: exit %d: %s", code, stderr.String())
+		}
+		got, err := trivy.ParseImage(stdout.Bytes(), wantID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if overridden && (len(got) != 1 || got[0] != finding) {
+			t.Fatalf("per-image findings ignored: %+v", got)
+		}
+		if !overridden && len(got) != 0 {
+			t.Fatalf("override leaked to another image: %+v", got)
+		}
+	}
+}
+
 func TestFakeTrivyContract(t *testing.T) {
 	bin := buildFake(t)
 	dir := t.TempDir()
