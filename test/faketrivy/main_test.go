@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -170,64 +172,22 @@ func TestFakeTrivyContract(t *testing.T) {
 	if out, err := runFake(t, bin, dir, badScan...); err == nil {
 		t.Fatalf("tag scan accepted: %q", out)
 	}
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"update timeout", replaceFlag(updateArgs, "--timeout", "nonsense")},
+		{"update docker-host", replaceFlag(updateArgs, "--docker-host", "tcp://remote:2375")},
+		{"scan timeout", replaceFlag(scanArgs, "--timeout", "nonsense")},
+		{"scan docker-host", replaceFlag(scanArgs, "--docker-host", "tcp://remote:2375")},
+	} {
+		if out, err := runFake(t, bin, dir, tc.args...); err == nil {
+			t.Fatalf("%s accepted: %q", tc.name, out)
+		}
+	}
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ln.Close() })
-	if err := os.WriteFile(filepath.Join(dir, "block.addr"), []byte(ln.Addr().String()), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	writeResult(t, dir, fixtureResult{Mode: "blocked"}, 3)
-	done := make(chan runResult, 1)
-	go func() {
-		out, err := runFake(t, bin, dir, scanArgs...)
-		done <- runResult{out: out, err: err}
-	}()
-	accepted := make(chan net.Conn, 1)
-	go func() {
-		conn, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		accepted <- conn
-	}()
-	var conn net.Conn
-	select {
-	case conn = <-accepted:
-	case res := <-done:
-		t.Fatalf("blocked invocation finished before acknowledgement: out=%q err=%v", res.out, res.err)
-	case <-time.After(time.Minute):
-		t.Fatal("blocked invocation never acknowledged entry")
-	}
-	ack := make(chan string, 1)
-	ackErr := make(chan error, 1)
-	go func() {
-		line, err := bufio.NewReader(conn).ReadString('\n')
-		if err != nil {
-			ackErr <- err
-			return
-		}
-		ack <- line
-	}()
-	var line string
-	select {
-	case line = <-ack:
-	case err := <-ackErr:
-		conn.Close()
-		t.Fatalf("acknowledgement read failed: %v", err)
-	case res := <-done:
-		conn.Close()
-		t.Fatalf("blocked invocation finished without acknowledgement: out=%q err=%v", res.out, res.err)
-	case <-time.After(time.Minute):
-		conn.Close()
-		t.Fatal("blocked invocation never sent acknowledgement")
-	}
-	if line != "entered\n" {
-		conn.Close()
-		t.Fatalf("acknowledgement = %q", line)
-	}
+	conn, done := startBlocked(t, bin, dir, listenBlock(t, dir), scanArgs, 3)
+	waitEntered(t, conn, done)
 	select {
 	case res := <-done:
 		conn.Close()
@@ -256,6 +216,21 @@ func TestFakeTrivyContract(t *testing.T) {
 	inv = readInvocations(t, dir)
 	if inv[len(inv)-1].Generation != 3 || inv[len(inv)-1].ImageID != imageID {
 		t.Fatalf("blocked invocation record: %+v", inv[len(inv)-1])
+	}
+
+	cut, cutDone := startBlocked(t, bin, dir, listenBlock(t, dir), scanArgs, 4)
+	waitEntered(t, cut, cutDone)
+	if err := cut.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case res := <-cutDone:
+		var ee *exec.ExitError
+		if !errors.As(res.err, &ee) || ee.ExitCode() == 0 || len(res.out) != 0 {
+			t.Fatalf("cut after acknowledgement: out=%q err=%v", res.out, res.err)
+		}
+	case <-time.After(time.Minute):
+		t.Fatal("cut blocked invocation did not exit")
 	}
 }
 
@@ -303,6 +278,118 @@ func readInvocations(t *testing.T, dir string) []invocation {
 		t.Fatalf("invocations: %v\n%s", err, data)
 	}
 	return out
+}
+
+func replaceFlag(args []string, name, value string) []string {
+	out := append([]string{}, args...)
+	for i := 0; i+1 < len(out); i++ {
+		if out[i] == name {
+			out[i+1] = value
+			return out
+		}
+	}
+	panic("flag " + name + " missing")
+}
+
+func listenBlock(t *testing.T, dir string) <-chan net.Conn {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	if err := os.WriteFile(filepath.Join(dir, "block.addr"), []byte(ln.Addr().String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		accepted <- conn
+	}()
+	return accepted
+}
+
+func startBlocked(t *testing.T, bin, dir string, accepted <-chan net.Conn, args []string, generation int) (net.Conn, <-chan runResult) {
+	t.Helper()
+	writeResult(t, dir, fixtureResult{Mode: "blocked"}, generation)
+	ctx, cancel := context.WithCancel(context.Background())
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Env = append(os.Environ(), fixtureEnv+"="+dir)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	done := make(chan runResult, 1)
+	joined := make(chan struct{})
+	go func() {
+		err := cmd.Wait()
+		if err != nil && stderr.Len() > 0 {
+			err = errors.Join(err, errors.New(strings.TrimSpace(stderr.String())))
+		}
+		done <- runResult{out: stdout.Bytes(), err: err}
+		close(joined)
+	}()
+	var mu sync.Mutex
+	var conn net.Conn
+	t.Cleanup(func() {
+		mu.Lock()
+		c := conn
+		mu.Unlock()
+		if c != nil {
+			_ = c.Close()
+		}
+		cancel()
+		select {
+		case <-joined:
+		case <-time.After(time.Minute):
+			_ = cmd.Process.Kill()
+			<-joined
+		}
+	})
+	select {
+	case c := <-accepted:
+		mu.Lock()
+		conn = c
+		mu.Unlock()
+		return c, done
+	case res := <-done:
+		t.Fatalf("blocked invocation finished before acknowledgement: out=%q err=%v", res.out, res.err)
+	case <-time.After(time.Minute):
+		t.Fatal("blocked invocation never acknowledged entry")
+	}
+	panic("unreachable")
+}
+
+func waitEntered(t *testing.T, conn net.Conn, done <-chan runResult) {
+	t.Helper()
+	ack := make(chan string, 1)
+	ackErr := make(chan error, 1)
+	go func() {
+		line, err := bufio.NewReader(conn).ReadString('\n')
+		if err != nil {
+			ackErr <- err
+			return
+		}
+		ack <- line
+	}()
+	select {
+	case line := <-ack:
+		if line != "entered\n" {
+			t.Fatalf("acknowledgement = %q", line)
+		}
+	case err := <-ackErr:
+		t.Fatalf("acknowledgement read failed: %v", err)
+	case res := <-done:
+		t.Fatalf("blocked invocation finished without acknowledgement: out=%q err=%v", res.out, res.err)
+	case <-time.After(time.Minute):
+		t.Fatal("blocked invocation never sent acknowledgement")
+	}
 }
 
 func runFake(t *testing.T, bin, dir string, args ...string) ([]byte, error) {

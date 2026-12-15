@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"kedgr/internal/trivy"
 )
@@ -108,7 +109,10 @@ func matchUpdate(args []string) error {
 		"--skip-version-check", "--disable-telemetry",
 		"--timeout", "",
 	}
-	return matchForm(args, want)
+	if err := matchForm(args, want); err != nil {
+		return err
+	}
+	return validateHostAndTimeout(args)
 }
 
 func matchScan(args []string) (string, error) {
@@ -130,6 +134,9 @@ func matchScan(args []string) (string, error) {
 		"",
 	}
 	if err := matchForm(args, want); err != nil {
+		return "", err
+	}
+	if err := validateHostAndTimeout(args); err != nil {
 		return "", err
 	}
 	id := args[len(args)-1]
@@ -156,6 +163,40 @@ func matchForm(args, want []string) error {
 		}
 	}
 	return nil
+}
+
+func validateHostAndTimeout(args []string) error {
+	host, ok := flagValue(args, "--docker-host")
+	if !ok || !validDockerHost(host) {
+		return fmt.Errorf("unexpected command")
+	}
+	timeout, ok := flagValue(args, "--timeout")
+	if !ok {
+		return fmt.Errorf("unexpected command")
+	}
+	d, err := time.ParseDuration(timeout)
+	if err != nil || d <= 0 {
+		return fmt.Errorf("unexpected command")
+	}
+	return nil
+}
+
+func flagValue(args []string, name string) (string, bool) {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == name {
+			return args[i+1], true
+		}
+	}
+	return "", false
+}
+
+func validDockerHost(v string) bool {
+	const prefix = "unix://"
+	if !strings.HasPrefix(v, prefix) {
+		return false
+	}
+	path := v[len(prefix):]
+	return path != "" && filepath.IsAbs(path)
 }
 
 func hasFlag(args []string, name string) bool {
