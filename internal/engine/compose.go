@@ -21,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	"kedgr/internal/nodeproto"
+	"kedgr/internal/procgroup"
 )
 
 // MaxComposeOutput is the byte limit for Compose output, excluding stderr's extra byte of context.
@@ -253,8 +254,8 @@ func (c Compose) Run(ctx context.Context, r ComposeRun) (stdout, stderr []byte, 
 	}
 	args = append(args, command...)
 	cmd := exec.CommandContext(ctx, c.Command[0], args...)
-	prepareCommand(cmd)
-	cmd.Cancel = func() error { return killCommand(cmd) }
+	procgroup.Prepare(cmd)
+	cmd.Cancel = func() error { return procgroup.Kill(cmd) }
 	cmd.Dir = r.Dir
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + r.Dir, "DOCKER_HOST=" + c.Host, "COMPOSE_STATUS_STDOUT=1"}
 	if r.DockerConfig != "" {
@@ -294,8 +295,8 @@ func (c Compose) Version(ctx context.Context, home string) (string, error) {
 	}
 	args := append(append([]string(nil), c.Command[1:]...), "version")
 	cmd := exec.CommandContext(ctx, c.Command[0], args...)
-	prepareCommand(cmd)
-	cmd.Cancel = func() error { return killCommand(cmd) }
+	procgroup.Prepare(cmd)
+	cmd.Cancel = func() error { return procgroup.Kill(cmd) }
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + home, "DOCKER_HOST=" + c.Host}
 	cmd.WaitDelay = time.Second
 	var out boundedBuffer

@@ -26,6 +26,7 @@ HOOK_BIN=$E2E_ROOT/bin/fakewebhook
 S3_BIN=$E2E_ROOT/bin/fakes3
 CF_BIN=$E2E_ROOT/bin/fakecloudflare
 CFD_BIN=$E2E_ROOT/bin/fakecloudflared
+TRIVY_BIN=$E2E_ROOT/bin/faketrivy
 TUI_BIN=$E2E_ROOT/bin/tuidriver
 MCP_BIN=$E2E_ROOT/bin/mcpdriver
 NAMES_BIN=$E2E_ROOT/bin/fixture-names

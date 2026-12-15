@@ -1,0 +1,296 @@
+package agent
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"slices"
+	"strings"
+
+	"kedgr/internal/engine"
+	"kedgr/internal/manifest"
+	"kedgr/internal/trivy"
+)
+
+type serverOwnership struct {
+	Ownership trivy.Ownership
+	Err       error
+}
+
+type ownershipRead struct {
+	Servers  map[string]serverOwnership
+	Gaps     []trivy.Gap
+	Complete bool
+}
+
+var errServerOwnershipUnavailable = errors.New("server ownership unavailable")
+
+// trivyOwnership builds per-server physical ownership from all healthy hosted
+// environments and manager metadata without opening remote node connections or
+// holding Host.claimsMu or deploy locks.
+func (h *Host) trivyOwnership(ctx context.Context) ownershipRead {
+	read := ownershipRead{Servers: map[string]serverOwnership{}}
+	if h == nil || h.cluster == nil || h.cluster.shared.Engine == nil {
+		return read
+	}
+	e := h.cluster.shared.Engine
+	cl, hs := e.Cluster(), e.Hosts()
+	if cl == nil || hs == nil {
+		return read
+	}
+
+	agentServer := hs.AgentServer()
+	registered := hs.RegisteredNodeIDs()
+	agentNodeID, err := hs.NodeIDOf(ctx, agentServer)
+	if err != nil || agentNodeID == "" || !manifest.ValidServerName(agentServer) {
+		for _, id := range registered {
+			read.Servers[id] = serverOwnership{
+				Ownership: trivy.Ownership{NodeID: id, Owners: []trivy.Owner{}},
+				Err:       errServerOwnershipUnavailable,
+			}
+		}
+		return read
+	}
+
+	read.Complete = len(h.failed) == 0 && len(h.order) == len(h.ids)
+	read.Servers[agentNodeID] = serverOwnership{
+		Ownership: trivy.Ownership{Server: agentServer, NodeID: agentNodeID, Owners: []trivy.Owner{}},
+	}
+
+	var (
+		nodes    []engine.Node
+		names    map[string]string
+		nodesErr error
+	)
+	nodes, nodesErr = cl.Nodes(ctx)
+	if nodesErr == nil {
+		var resolver *engine.Resolver
+		if resolver, nodesErr = hs.ResolverOver(ctx, nodes); nodesErr == nil {
+			names, nodesErr = resolver.Names(ctx)
+		}
+	}
+	if nodesErr != nil {
+		read.Complete = false
+	}
+
+	nameToNode := map[string]string{agentServer: agentNodeID}
+	for id, name := range names {
+		if name != "" {
+			nameToNode[name] = id
+		}
+	}
+	for _, nodeID := range registered {
+		if nodeID == agentNodeID {
+			continue
+		}
+		if nodesErr != nil {
+			read.Servers[nodeID] = serverOwnership{
+				Ownership: trivy.Ownership{NodeID: nodeID, Owners: []trivy.Owner{}},
+				Err:       errServerOwnershipUnavailable,
+			}
+			continue
+		}
+		name, ok := names[nodeID]
+		if !ok || !manifest.ValidServerName(name) {
+			read.Complete = false
+			read.Servers[nodeID] = serverOwnership{
+				Ownership: trivy.Ownership{NodeID: nodeID, Owners: []trivy.Owner{}},
+				Err:       errServerOwnershipUnavailable,
+			}
+			continue
+		}
+		read.Servers[nodeID] = serverOwnership{
+			Ownership: trivy.Ownership{Server: name, NodeID: nodeID, Owners: []trivy.Owner{}},
+		}
+	}
+
+	var swarmOwners []trivy.Owner
+	composeByNode := map[string][]trivy.Owner{}
+	for _, r := range h.order {
+		scopeID := r.Config.ID()
+		if h.failed[scopeID] != "" || r.deployment == nil || r.deployment.Store == nil {
+			read.Complete = false
+			continue
+		}
+
+		bindings, err := r.deployment.Store.Bindings(ctx, "")
+		if err != nil {
+			read.Complete = false
+		} else {
+			for _, b := range bindings {
+				if b.ServiceID == "" || b.Name == "" {
+					continue
+				}
+				w := trivy.Workload{
+					Project:     scopeID.Project,
+					Environment: scopeID.Environment,
+					App:         b.App,
+					Role:        b.Role,
+					Kind:        "image",
+				}
+				live, err := cl.InspectService(ctx, b.Name)
+				if err != nil {
+					var status *engine.StatusError
+					if errors.As(err, &status) && status.Code == 404 {
+						continue
+					}
+					read.Complete = false
+					read.Gaps = append(read.Gaps, trivy.Gap{Workload: w, Reason: "service inspection failed"})
+					continue
+				}
+				var spec *struct{ Name string }
+				if live.ID == "" || len(live.Spec) == 0 || json.Unmarshal(live.Spec, &spec) != nil || spec == nil || spec.Name == "" || spec.Name != b.Name {
+					read.Complete = false
+					read.Gaps = append(read.Gaps, trivy.Gap{Workload: w, Reason: "service inspection failed"})
+					continue
+				}
+				if live.ID != b.ServiceID {
+					continue
+				}
+				swarmOwners = append(swarmOwners, trivy.Owner{
+					Workload:    w,
+					ServiceID:   b.ServiceID,
+					ServiceName: b.Name,
+				})
+			}
+		}
+
+		sites, err := r.deployment.AppliedComposeSites(ctx)
+		if err != nil {
+			read.Complete = false
+			continue
+		}
+		for _, site := range sites {
+			w := trivy.Workload{
+				Project:     scopeID.Project,
+				Environment: scopeID.Environment,
+				App:         site.App,
+				Kind:        "compose",
+			}
+			nodeID, gap := resolveComposePlacement(site.Where, w, agentNodeID, agentServer, nodes, nodesErr, nameToNode, read.Servers)
+			if gap != nil {
+				read.Gaps = append(read.Gaps, *gap)
+				continue
+			}
+			composeByNode[nodeID] = append(composeByNode[nodeID], trivy.Owner{
+				Workload:       w,
+				ComposeProject: site.Project,
+			})
+		}
+	}
+
+	for nodeID, entry := range read.Servers {
+		if entry.Err != nil {
+			continue
+		}
+		owners := make([]trivy.Owner, 0, len(swarmOwners)+len(composeByNode[nodeID]))
+		owners = append(owners, swarmOwners...)
+		owners = append(owners, composeByNode[nodeID]...)
+		slices.SortFunc(owners, compareOwner)
+		entry.Ownership.Owners = owners
+		if trivy.ValidateOwnership(entry.Ownership) != nil {
+			entry.Err = errServerOwnershipUnavailable
+			entry.Ownership.Owners = []trivy.Owner{}
+			read.Complete = false
+		}
+		read.Servers[nodeID] = entry
+	}
+	slices.SortFunc(read.Gaps, compareGap)
+	return read
+}
+
+func resolveComposePlacement(
+	where manifest.Where,
+	w trivy.Workload,
+	agentNodeID, agentServer string,
+	nodes []engine.Node,
+	nodesErr error,
+	nameToNode map[string]string,
+	servers map[string]serverOwnership,
+) (string, *trivy.Gap) {
+	switch target := where.(type) {
+	case nil, manifest.Anywhere:
+		return agentNodeID, nil
+	case manifest.OnServer:
+		if target.Server == agentServer {
+			return agentNodeID, nil
+		}
+		if nodesErr != nil {
+			return "", &trivy.Gap{Workload: w, Reason: "compose placement unavailable"}
+		}
+		nodeID, ok := nameToNode[target.Server]
+		if !ok {
+			return "", &trivy.Gap{Workload: w, Reason: "compose server unavailable"}
+		}
+		entry, registered := servers[nodeID]
+		if !registered {
+			return "", &trivy.Gap{Workload: w, NodeID: nodeID, Reason: "compose server unregistered"}
+		}
+		if entry.Err != nil {
+			return "", &trivy.Gap{Workload: w, NodeID: nodeID, Reason: "server ownership unavailable"}
+		}
+		return nodeID, nil
+	case manifest.OnLabels:
+		if nodesErr != nil {
+			return "", &trivy.Gap{Workload: w, Reason: "compose placement unavailable"}
+		}
+		// Single-server data-placement rule: a Compose app without OnServer can
+		// only prove unique placement in a single-server cluster whose eligible
+		// node matches every label.
+		if len(nodes) != 1 {
+			return "", &trivy.Gap{Workload: w, Reason: "ambiguous compose placement"}
+		}
+		n := nodes[0]
+		if n.State != "ready" || n.Availability != "active" || !hasNodeLabels(n, target.Labels) {
+			return "", &trivy.Gap{Workload: w, Reason: "ambiguous compose placement"}
+		}
+		entry, registered := servers[n.ID]
+		if !registered {
+			return "", &trivy.Gap{Workload: w, NodeID: n.ID, Reason: "compose server unregistered"}
+		}
+		if entry.Err != nil {
+			return "", &trivy.Gap{Workload: w, NodeID: n.ID, Reason: "server ownership unavailable"}
+		}
+		return n.ID, nil
+	default:
+		return "", &trivy.Gap{Workload: w, Reason: "ambiguous compose placement"}
+	}
+}
+
+func hasNodeLabels(n engine.Node, labels manifest.Labels) bool {
+	for _, p := range labels.Pairs() {
+		v, ok := n.Labels[p.Key]
+		if !ok || !strings.EqualFold(v, p.Value) {
+			return false
+		}
+	}
+	return true
+}
+
+func compareWorkload(a, b trivy.Workload) int {
+	return cmp.Or(
+		cmp.Compare(a.Project, b.Project),
+		cmp.Compare(a.Environment, b.Environment),
+		cmp.Compare(a.App, b.App),
+		cmp.Compare(a.Role, b.Role),
+		cmp.Compare(a.Kind, b.Kind),
+	)
+}
+
+func compareOwner(a, b trivy.Owner) int {
+	return cmp.Or(
+		compareWorkload(a.Workload, b.Workload),
+		cmp.Compare(a.ServiceID, b.ServiceID),
+		cmp.Compare(a.ServiceName, b.ServiceName),
+		cmp.Compare(a.ComposeProject, b.ComposeProject),
+	)
+}
+
+func compareGap(a, b trivy.Gap) int {
+	return cmp.Or(
+		compareWorkload(a.Workload, b.Workload),
+		cmp.Compare(a.NodeID, b.NodeID),
+		cmp.Compare(a.Reason, b.Reason),
+	)
+}

@@ -1595,8 +1595,16 @@ func (c *Controller) absentClaims(ctx context.Context, claims []state.Claim) []s
 	return gone
 }
 
-// AppliedComposeProjects maps each applied Compose project to its app key.
-func (c *Controller) AppliedComposeProjects(ctx context.Context) (map[string]string, error) {
+// AppliedComposeProject is one applied Compose app's project name, app key and placement.
+type AppliedComposeProject struct {
+	Project string
+	App     string
+	Where   manifest.Where
+}
+
+// AppliedComposeSites returns each applied Compose app's project name, app key and placement,
+// sorted by project name and app key.
+func (c *Controller) AppliedComposeSites(ctx context.Context) ([]AppliedComposeProject, error) {
 	if c.Store == nil {
 		return nil, errors.New("state unavailable")
 	}
@@ -1604,7 +1612,7 @@ func (c *Controller) AppliedComposeProjects(ctx context.Context) (map[string]str
 	if err != nil {
 		return nil, err
 	}
-	projects := map[string]string{}
+	sites := make([]AppliedComposeProject, 0)
 	for _, app := range apps {
 		m, compose, err := c.appliedCompose(ctx, app)
 		if err != nil {
@@ -1615,8 +1623,31 @@ func (c *Controller) AppliedComposeProjects(ctx context.Context) (map[string]str
 			return nil, errors.New("applied app unavailable")
 		}
 		if compose {
-			projects[m.ComposeProject(c.Environment, app)] = app
+			sites = append(sites, AppliedComposeProject{
+				Project: m.ComposeProject(c.Environment, app),
+				App:     app,
+				Where:   m.RoleWhere(app, ""),
+			})
 		}
+	}
+	slices.SortFunc(sites, func(a, b AppliedComposeProject) int {
+		if a.Project != b.Project {
+			return strings.Compare(a.Project, b.Project)
+		}
+		return strings.Compare(a.App, b.App)
+	})
+	return sites, nil
+}
+
+// AppliedComposeProjects maps each applied Compose project to its app key.
+func (c *Controller) AppliedComposeProjects(ctx context.Context) (map[string]string, error) {
+	sites, err := c.AppliedComposeSites(ctx)
+	if err != nil {
+		return nil, err
+	}
+	projects := make(map[string]string, len(sites))
+	for _, site := range sites {
+		projects[site.Project] = site.App
 	}
 	return projects, nil
 }
