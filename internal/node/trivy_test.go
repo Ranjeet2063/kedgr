@@ -243,7 +243,7 @@ func TestTrivyNodeRouteRequiresAuthentication(t *testing.T) {
 
 	// Invalid owner inventories are rejected with 400 body.
 	for name, body := range map[string]string{
-		"not json":      "{",
+		"not json":       "{",
 		"missing owners": `{"server":"worker-1","node_id":"abcdefghijklmnopqrstuvwxy"}`,
 		"null owners":    `{"server":"worker-1","node_id":"abcdefghijklmnopqrstuvwxy","owners":null}`,
 		"unknown field":  `{"server":"worker-1","node_id":"abcdefghijklmnopqrstuvwxy","owners":[],"extra":1}`,

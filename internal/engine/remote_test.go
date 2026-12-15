@@ -134,7 +134,7 @@ func TestHostChecksTheHello(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name   string
-		status int         // 0: nothing serves the node, so its listener never accepts
+		status int // 0: nothing serves the node, so its listener never accepts
 		body   string
 		fault  ServerFault // 0: the remote host
 	}{
