@@ -670,7 +670,7 @@ func (c *trivyCollector) collect(ctx context.Context) {
 		Owners:            owners,
 		Gaps:              read.Gaps,
 		OwnershipComplete: read.Complete,
-	}, validNow)
+	}, now)
 	if err != nil {
 		c.logWarn(ctx, "trivy merge failed")
 		return

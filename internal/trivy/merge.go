@@ -44,10 +44,12 @@ type Assessment struct {
 }
 
 type Coverage struct {
-	Server       string    `json:"server"`
-	NodeID       string    `json:"node_id"`
-	Status       Status    `json:"status"`
-	Reason       string    `json:"reason,omitempty"`
+	Server string `json:"server"`
+	NodeID string `json:"node_id"`
+	Status Status `json:"status"`
+	Reason string `json:"reason,omitempty"`
+	// Slot and Next describe the last valid report observed, including a running scan.
+	Slot         time.Time `json:"slot,omitzero"`
 	LastSuccess  time.Time `json:"last_success"`
 	Next         time.Time `json:"next"`
 	RequireAfter time.Time `json:"require_after"`
@@ -156,7 +158,7 @@ func Merge(previous Checkpoint, evidence Evidence, now time.Time) (Checkpoint, e
 		return Checkpoint{}, errEvidence
 	}
 	if !isEmptyCheckpoint(previous) {
-		if err := validateCheckpoint(previous, now); err != nil {
+		if err := validateCheckpoint(previous, now.Add(ClockSkew)); err != nil {
 			return Checkpoint{}, err
 		}
 	}
@@ -177,6 +179,10 @@ func Merge(previous Checkpoint, evidence Evidence, now time.Time) (Checkpoint, e
 	prevCovs := make(map[string]Coverage, len(previous.Coverage))
 	for _, c := range previous.Coverage {
 		prevCovs[c.NodeID] = c
+		if c.Slot.After(prevSlotByServer[c.Server]) {
+			prevSlotByServer[c.Server] = c.Slot
+			prevNodeByServer[c.Server] = c.NodeID
+		}
 		if c.RequireAfter.After(prevSlotByServer[c.Server]) {
 			prevSlotByServer[c.Server] = c.RequireAfter
 			prevNodeByServer[c.Server] = c.NodeID
@@ -276,10 +282,12 @@ func evaluateServer(obs Observation, prevC Contribution, hasPrevC bool, prevV Co
 	reqAfter := time.Time{}
 	lastSuccess := time.Time{}
 	nextSlot := time.Time{}
+	observedSlot := time.Time{}
 	if hasPrevV {
 		reqAfter = prevV.RequireAfter
 		lastSuccess = prevV.LastSuccess
 		nextSlot = prevV.Next
+		observedSlot = prevV.Slot
 	}
 	if identityReqAfter.After(reqAfter) {
 		reqAfter = identityReqAfter
@@ -290,16 +298,18 @@ func evaluateServer(obs Observation, prevC Contribution, hasPrevC bool, prevV Co
 	if hasPrevC && nextSlot.IsZero() {
 		nextSlot = prevC.Report.Next
 	}
-	nextPassed := (!nextSlot.IsZero() && !now.Before(nextSlot)) ||
-		(hasPrevC && !prevC.Report.Next.IsZero() && !now.Before(prevC.Report.Next))
+	if observedSlot.IsZero() && hasPrevC {
+		observedSlot = prevC.Report.Slot
+	}
+	nextPassed := !nextSlot.IsZero() && !now.Before(nextSlot)
 	wasFailed := hasPrevV && prevV.Status == Failed
-	if hasPrevC && wasFailed && (nextPassed || obs.Server != prevC.Server) && prevC.Report.Slot.After(reqAfter) {
-		reqAfter = prevC.Report.Slot
+	if wasFailed && (nextPassed || obs.Server != st.prevServerName) && observedSlot.After(reqAfter) {
+		reqAfter = observedSlot
 	}
 
 	if obs.Reason == "" && obs.Inventory != nil &&
 		obs.Inventory.NodeID == obs.NodeID && obs.Inventory.Server == obs.Server &&
-		ValidateInventory(*obs.Inventory, now) == nil &&
+		ValidateInventory(*obs.Inventory, now.Add(ClockSkew)) == nil &&
 		now.Sub(obs.Inventory.ObservedAt) <= MaxInventoryAge {
 		st.invValid = true
 		for _, pair := range obs.Inventory.Pairs {
@@ -316,8 +326,8 @@ func evaluateServer(obs Observation, prevC Contribution, hasPrevC bool, prevV Co
 	}
 
 	disconnect := func(reason string, next time.Time) {
-		if hasPrevC && nextPassed && prevC.Report.Slot.After(reqAfter) {
-			reqAfter = prevC.Report.Slot
+		if nextPassed && observedSlot.After(reqAfter) {
+			reqAfter = observedSlot
 		}
 		if next.IsZero() {
 			next = nextSlot
@@ -327,6 +337,7 @@ func evaluateServer(obs Observation, prevC Contribution, hasPrevC bool, prevV Co
 			NodeID:       obs.NodeID,
 			Status:       Failed,
 			Reason:       safeReason(reason, "disconnected"),
+			Slot:         observedSlot,
 			LastSuccess:  lastSuccess,
 			Next:         next,
 			RequireAfter: reqAfter,
@@ -339,12 +350,14 @@ func evaluateServer(obs Observation, prevC Contribution, hasPrevC bool, prevV Co
 		disconnect(obs.Reason, nextSlot)
 	case obs.Report == nil:
 		disconnect("missing report", nextSlot)
-	case obs.Report.NodeID != obs.NodeID || obs.Report.Server != obs.Server || ValidateReport(*obs.Report, now) != nil:
+	case obs.Report.NodeID != obs.NodeID || obs.Report.Server != obs.Server || ValidateReport(*obs.Report, now.Add(ClockSkew)) != nil:
 		disconnect("invalid report", nextSlot)
 	case !st.invValid:
 		disconnect("stale inventory", obs.Report.Next)
+		st.coverage.Slot = obs.Report.Slot
 	default:
-		applyValidReport(&st, *obs.Report, hasPrevC, prevC, wasFailed, reqAfter, lastSuccess, now)
+		applyValidReport(&st, *obs.Report, hasPrevC, prevC, observedSlot, wasFailed, reqAfter, lastSuccess, now)
+		st.coverage.Slot = obs.Report.Slot
 	}
 
 	var evidenceImages []Image
@@ -363,9 +376,9 @@ func evaluateServer(obs Observation, prevC Contribution, hasPrevC bool, prevV Co
 	return st
 }
 
-func applyValidReport(st *serverState, r Report, hasPrevC bool, prevC Contribution, wasFailed bool, reqAfter, lastSuccess, now time.Time) {
-	if hasPrevC && wasFailed && !r.Slot.Equal(prevC.Report.Slot) && prevC.Report.Slot.After(reqAfter) {
-		reqAfter = prevC.Report.Slot
+func applyValidReport(st *serverState, r Report, hasPrevC bool, prevC Contribution, observedSlot time.Time, wasFailed bool, reqAfter, lastSuccess, now time.Time) {
+	if wasFailed && !r.Slot.Equal(observedSlot) && observedSlot.After(reqAfter) {
+		reqAfter = observedSlot
 	}
 	switch r.Status {
 	case Pending:
@@ -865,6 +878,9 @@ func checkCheckpointTimestamps(assessmentsRaw, coverageRaw json.RawMessage) erro
 		return errCheckpoint
 	}
 	for _, cov := range coverage {
+		if slot, ok := cov["slot"]; ok && !validTimestamp(slot) {
+			return errCheckpoint
+		}
 		for _, key := range []string{"last_success", "next", "require_after"} {
 			if !validTimestamp(cov[key]) {
 				return errCheckpoint
@@ -903,7 +919,7 @@ func validateCheckpoint(cp Checkpoint, now time.Time) error {
 	}
 	seenCov := make(map[string]bool, len(cp.Coverage))
 	for _, cov := range cp.Coverage {
-		if !validServer(cov.Server, cov.NodeID) || seenCov[cov.NodeID] || !validCoverageStatus(cov.Status) || !validText(cov.Reason, maxReasonBytes, true) || cov.LastSuccess.After(now) || cov.RequireAfter.After(now) {
+		if !validServer(cov.Server, cov.NodeID) || seenCov[cov.NodeID] || !validCoverageStatus(cov.Status) || !validText(cov.Reason, maxReasonBytes, true) || cov.Slot.After(now) || (!cov.Slot.IsZero() && !cov.Next.After(cov.Slot)) || cov.LastSuccess.After(now) || cov.RequireAfter.After(now) {
 			return errCheckpoint
 		}
 		seenCov[cov.NodeID] = true
