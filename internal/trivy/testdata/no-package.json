@@ -1,0 +1,7 @@
+{
+  "SchemaVersion": 2,
+  "ArtifactType": "container_image",
+  "Metadata": {
+    "ImageID": "sha256:024f72ecae673edb15e97a56739fd6c8a44a67f71bb8fcb729b1fa430c617b75"
+  }
+}
