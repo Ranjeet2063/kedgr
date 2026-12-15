@@ -126,12 +126,12 @@ func (s *trivyFakeScanner) scans() []string {
 
 type trivySyncHost struct {
 	engine.Host
-	mu           sync.Mutex
-	nodeID       string
-	nodeErr      error
-	containers   []engine.InventoryContainer
-	snapshots    map[string]engine.ContainerSnapshot
-	images       map[string]engine.Image
+	mu             sync.Mutex
+	nodeID         string
+	nodeErr        error
+	containers     []engine.InventoryContainer
+	snapshots      map[string]engine.ContainerSnapshot
+	images         map[string]engine.Image
 	invCalls       int
 	shouldBlockInv func() bool
 	blockInv       chan struct{}

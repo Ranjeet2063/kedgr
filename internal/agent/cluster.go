@@ -28,15 +28,15 @@ const (
 
 // Cluster owns the agent's server state and alert configuration.
 type Cluster struct {
-	store       *state.Store
-	alerts      *ClusterAlerts
-	alertConfig Config
-	hostname    string
-	shared      Shared
-	samples     monitor.Samples
-	root        string
-	mu          sync.Mutex
-	remoteRoots map[string]string
+	store         *state.Store
+	alerts        *ClusterAlerts
+	alertConfig   Config
+	hostname      string
+	shared        Shared
+	samples       monitor.Samples
+	root          string
+	mu            sync.Mutex
+	remoteRoots   map[string]string
 	mon           *monitor.Monitor
 	trivySnapshot func() trivy.Checkpoint
 	cancel        context.CancelFunc
