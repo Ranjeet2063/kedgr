@@ -52,6 +52,9 @@ wait_trivy_state 'second accepted coverage' trivy_cluster_is ok 'coverage comple
 report=$(trivy_report "$server_a") || die "cannot read second report"
 jq -e --arg slot "$second" '.slot == $slot and .finished == $slot and .last_success == $slot' <<<"$report" >/dev/null || die "timestamps do not use the shared scanner clock"
 [ "$(trivy_invocation_count "$server_a" scan)" = 2 ] || die "two clock advances did not produce two scans"
+coverage=$(trivy_cluster_checks) || die "cannot read monitor timestamp"
+real_year=$(date -u +%Y)
+jq -e --arg year "$real_year" '.[] | select(.name == "trivy:scanner") | .since | startswith($year + "-")' <<<"$coverage" >/dev/null || die "scanner clock changed ordinary monitor time"
 pass "clock self-check: two acknowledged daily slots publish accepted future timestamps and OK coverage"
 
 curl --noproxy '*' -fsS "$TRIVY_CLOCK_URL/block" >/dev/null || die "cannot arm scan gate"
@@ -67,4 +70,12 @@ real_after=$(date +%s)
 curl --noproxy '*' -fsS "$TRIVY_CLOCK_URL/release" >/dev/null || die "cannot release scanner"
 wait_trivy_report "$server_a" succeeded "$TRIVY_SLOT" || die "released scanner did not finish"
 pass "freshness self-check: scanner becomes overdue after virtual budget while real time stays within the budget"
+inside "$server_a" systemctl stop kedgr.service || die "cannot stop self-check agent"
+no_clock_waiters() {
+  local state host
+  state=$(trivy_clock_state) || return 1
+  host=$(inside "$server_a" hostname) || return 1
+  jq -e --arg host "$host" 'all(.waiters[]; .host != $host)' <<<"$state" >/dev/null
+}
+wait_trivy_state 'cancelled clock subscriptions' no_clock_waiters || die "clock kept cancelled acknowledgements"
 finish

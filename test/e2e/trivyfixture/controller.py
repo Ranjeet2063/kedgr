@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import select
 import socket
 import ssl
 import threading
@@ -28,6 +29,7 @@ def main():
     args = parser.parse_args()
     root = Path(args.root)
     changed = threading.Condition()
+    subscriptions = {}
     state = {"now": instant("2090-01-01T01:00:00Z"), "waiters": {}, "entered": 0, "downloads": 0, "reads": {}}
     release = threading.Event()
     release.set()
@@ -49,6 +51,9 @@ def main():
         def do_GET(self):
             url = urlsplit(self.path)
             query = parse_qs(url.query)
+            if url.path == "/wait":
+                self.wait_clock(query)
+                return
             with changed:
                 if "host" in query:
                     host = query["host"][0]
@@ -63,18 +68,9 @@ def main():
                         self.reply("clock must advance monotonically", 400)
                         return
                     state["now"] = at
-                    changed.notify_all()
+                    for wake in subscriptions.values():
+                        wake.sendall(b"w")
                     self.reply(stamp(at))
-                elif url.path == "/wait":
-                    at = instant(query["at"][0])
-                    key = object()
-                    state["waiters"][key] = {"host": query["host"][0], "pid": query["pid"][0], "at": stamp(at)}
-                    changed.notify_all()
-                    try:
-                        changed.wait_for(lambda: state["now"] >= at)
-                        self.reply(stamp(state["now"]))
-                    finally:
-                        state["waiters"].pop(key, None)
                 elif url.path == "/block":
                     release.clear()
                     state["entered"] = 0
@@ -84,6 +80,33 @@ def main():
                     self.reply("released")
                 else:
                     self.reply("unknown fixture endpoint", 404)
+
+        def wait_clock(self, query):
+            at = instant(query["at"][0])
+            key = object()
+            reader, writer = socket.socketpair()
+            with changed:
+                host = query["host"][0]
+                state["reads"][host] = state["reads"].get(host, 0) + 1
+                state["waiters"][key] = {"host": host, "pid": query["pid"][0], "at": stamp(at)}
+                subscriptions[key] = writer
+            try:
+                while True:
+                    with changed:
+                        if state["now"] >= at:
+                            self.reply(stamp(state["now"]))
+                            return
+                    ready, _, _ = select.select([reader, self.connection], [], [])
+                    # Request cancellation removes the acknowledgement as well.
+                    if self.connection in ready:
+                        return
+                    reader.recv(1)
+            finally:
+                with changed:
+                    subscriptions.pop(key, None)
+                    state["waiters"].pop(key, None)
+                reader.close()
+                writer.close()
 
     class Assets(Clock):
         def do_GET(self):

@@ -187,7 +187,9 @@ trivy_setup() {
   fi
 }
 trivy_deploy() {
-  trivy_cli deploy "$1" --version "$2" --manifest-dir "$TRIVY_MANIFEST" >"$LOG/trivy-deploy-$1.out" 2>&1 || return 1
+  local version=()
+  [ -z "${2:-}" ] || version=(--version "$2")
+  trivy_cli deploy "$1" "${version[@]}" --manifest-dir "$TRIVY_MANIFEST" >"$LOG/trivy-deploy-$1.out" 2>&1 || return 1
   grep -Fq 'state: succeeded' "$LOG/trivy-deploy-$1.out"
 }
 
