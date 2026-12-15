@@ -128,10 +128,10 @@ PY
   curl --noproxy '*' --max-time 20 -fsS --get --data-urlencode "at=$at" "$TRIVY_CLOCK_URL/advance" >/dev/null
 }
 
-trivy_report() { inside "$1" cat /var/lib/kedgr/trivy/state.json | jq -ce .report; }
+trivy_report() { inside "$1" cat "${2:-/var/lib/kedgr/trivy}/state.json" | jq -ce .report; }
 trivy_report_is() {
   local report
-  report=$(trivy_report "$1") || return 1
+  report=$(trivy_report "$1" "${4:-/var/lib/kedgr/trivy}") || return 1
   jq -e --arg status "$2" --arg slot "$3" '.status == $status and .slot == $slot' <<<"$report" >/dev/null
 }
 wait_trivy_report() { wait_trivy_state "report $2 for $3" trivy_report_is "$@"; }
@@ -140,7 +140,7 @@ trivy_cluster_checks() { trivy_cli checks --cluster --json; }
 trivy_cluster_is() {
   local checks
   checks=$(trivy_cluster_checks) || return 1
-  jq -e --arg state "$1" --arg detail "$2" '[.[] | select(.name == "trivy:scanner")] | length == 1 and all(.state == $state and (.detail | contains($detail)))' <<<"$checks" >/dev/null
+  jq -e --arg name "trivy:${3:-scanner}" --arg state "$1" --arg detail "$2" '[.[] | select(.name == $name)] | length == 1 and all(.state == $state and (.detail | contains($detail)))' <<<"$checks" >/dev/null
 }
 trivy_check_is() {
   local checks
