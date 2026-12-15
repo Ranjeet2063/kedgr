@@ -153,7 +153,7 @@ The [user guide](docs/user-guide.md) goes on from here with a todo app that has 
 
 ## How it compares
 
-Kedgr's author wrote this section, so read it with that in mind. Every cell below comes from the project's own documentation or repository, checked on 2026-11-17. "—" means the documentation checked does not say, so treat it as unknown, not as "no". Versions change; follow the links under the tables.
+Kedgr's author wrote this section, so read it with that in mind. Every cell below comes from the project's own documentation or repository, checked on 2026-11-17; the image vulnerability scans row was checked on 2026-12-16. "—" means the documentation checked does not say, so treat it as unknown, not as "no". Versions change; follow the links under the tables.
 
 ### What they are
 
@@ -178,13 +178,14 @@ Kedgr's author wrote this section, so read it with that in mind. Every cell belo
 | Public ingress and TLS | No proxy. Optional Cloudflare Tunnel managed by Kedgr | kamal-proxy, with Let's Encrypt on a single server | Traefik. Cloudflare Tunnel by a manual guide | Traefik (default), Caddy, or your own. Cloudflare Tunnel by a manual guide | nginx by default. Caddy, HAProxy, OpenResty and Traefik also documented | nginx with Let's Encrypt |
 | Backups | Volumes to S3-compatible storage on a schedule, restore, agent state snapshots | — | Database backups to S3 destinations, and volume backups | Scheduled database and volume backups to S3 and others | A documented manual procedure | Documented manual procedures |
 | Health checks and alerts | Probes and built-in conditions. Alerts to Telegram and an HTTP webhook | — | Notifications of deploy results (Slack, Discord, Telegram, email) | Monitoring and notifications (email, Discord, Telegram, Slack, Pushover, webhook) | — | NetData monitoring, with optional alerts |
+| Image vulnerability scans | Opt-in daily Trivy scan of the running images on every server, at the lowest CPU and I/O priority. Alerts to Telegram and an HTTP webhook | — | — | Opt-in per server: Syft and Grype at each deploy and daily on running images. Can block deploys. Email alerts by default | — | — |
 | AI agent access | MCP server. Agent tokens, and changes held for approval on protected environments | — | MCP server, with the permissions of its API key | MCP server, with the permissions of its API token | — | — |
 
 Main documentation and sources:
 
 - Kamal: [kamal-deploy.org](https://kamal-deploy.org/docs/installation/), [repository](https://github.com/basecamp/kamal)
 - Dokploy: [docs.dokploy.com](https://docs.dokploy.com/docs/core), [repository](https://github.com/Dokploy/dokploy)
-- Coolify: [coolify.io/docs](https://coolify.io/docs), [repository](https://github.com/coollabsio/coolify)
+- Coolify: [coolify.io/docs](https://coolify.io/docs), [repository](https://github.com/coollabsio/coolify), [image scanning](https://coolify.io/docs/core/security/image-scanning)
 - Dokku: [dokku.com/docs](https://dokku.com/docs/getting-started/installation/), [repository](https://github.com/dokku/dokku)
 - CapRover: [caprover.com/docs](https://caprover.com/docs/get-started), [repository](https://github.com/caprover/caprover)
 
