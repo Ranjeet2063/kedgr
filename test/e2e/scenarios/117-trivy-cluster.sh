@@ -92,7 +92,7 @@ image_result() {
   local server=$1 id=$2 findings=$3
   [[ "$id" =~ ^sha256:[a-f0-9]{64}$ ]] || return 1
   jq -cn --argjson findings "$findings" '{mode:"vulnerable",findings:$findings}' |
-    inside "$server" sh -c 'cat > "$1"; chown kedgr:kedgr "$1"' sh "/var/lib/kedgr-faketrivy/image-${id#sha256:}.json"
+    inside "$server" sh -c 'cat > "$1" && chown kedgr:kedgr "$1"' sh "/var/lib/kedgr-faketrivy/image-${id#sha256:}.json"
 }
 running_image() {
   local server=$1 label=$2 ids image
@@ -144,6 +144,11 @@ checks_absent() {
   rows=$(trivy_cluster_checks) || return 1
   jq -e 'all(.[]; (.name | startswith("trivy:")) | not)' <<<"$rows" >/dev/null
 }
+worker_ready() {
+  local rows
+  rows=$(trivy_cli server list --json) || return 1
+  jq -e '[.[] | select(.name == "worker" and .node == "current")] | length == 1' <<<"$rows" >/dev/null
+}
 
 # Both machines use the same pinned archive and controlled clock via real SSH setup.
 setup_cluster off || die "initial two-server setup failed"
@@ -164,7 +169,7 @@ ssh -S "$private/$server_a.ssh" -O forward -R "$TG_LISTEN:$TG_LISTEN" -R "$HOOK_
 config=$(inside "$server_a" cat /etc/kedgr/agent.json) || die "cannot read agent settings"
 inside "$server_a" systemctl stop kedgr.service || die "cannot stop agent before receiver configuration"
 jq --arg tg "http://$TG_LISTEN" '.telegram_api_url=$tg' <<<"$config" |
-  inside "$server_a" sh -c 'cat > /etc/kedgr/agent.json; chown kedgr:kedgr /etc/kedgr/agent.json; chmod 0600 /etc/kedgr/agent.json' || die "cannot configure Telegram receiver"
+  inside "$server_a" sh -c 'cat > /etc/kedgr/agent.json && chown kedgr:kedgr /etc/kedgr/agent.json && chmod 0600 /etc/kedgr/agent.json' || die "cannot configure Telegram receiver"
 inside "$server_a" systemctl start kedgr.service || die "cannot start agent"
 wait_trivy_state 'agent API' trivy_cli checks --json || die "agent did not start"
 trivy_cli secret set TELEGRAM_BOT_TOKEN <"$RUN/tg-token" >/dev/null || die "cannot set Telegram secret"
@@ -179,12 +184,14 @@ image_remote=$(running_image "$server_b" "com.docker.swarm.service.name=$PROJECT
 image_side=$(running_image "$server_b" "com.docker.compose.project=$PROJECT-$ENVN-side") || die "cannot read remote Compose image"
 image_b=$(running_image "$server_a" "com.docker.swarm.service.name=$PROJECT-$ENVN-local-main") || die "cannot read local independent image"
 [ "$image_a" = "$image_remote" ] && [ "$image_a" = "$image_side" ] && [ "$image_b" != "$image_a" ] || die "unexpected shared or independent image identities"
-remote_running=$(complete_listing inside "$server_b" docker ps --no-trunc --format '{{.ID}}') || die "cannot record remote running containers"
+remote_running=$(complete_listing inside "$server_b" docker ps --no-trunc --format '{{.ID}}' | sort) || die "cannot record remote running containers"
 high='[{"advisory":"CVE-2090-11701","package":"musl","installed":"1.0","fixed":"1.1","severity":"CRITICAL"}]'
 local_finding='[{"advisory":"CVE-2090-11702","package":"openssl","installed":"1.0","fixed":"2.0","severity":"CRITICAL"}]'
 for server in "$server_a" "$server_b"; do
   image_result "$server" "$image_a" "$high" || die "cannot seed shared image findings"
 done
+collect_cluster || die "cannot publish deployed ownership before the first slot"
+check_workload side/svc unknown 'coverage incomplete'
 advance_trivy_slot || die "cannot advance both workers"
 initial_slot=$TRIVY_SLOT
 cluster_scanned || die "initial cluster scan failed"
@@ -208,7 +215,7 @@ old_report=$(trivy_report "$server_b" "$node_dir") || die "cannot capture worker
 expected_slot=$(jq -er .next <<<"$old_report") || die "worker report has no next slot"
 worker_calls=$(trivy_invocation_count "$server_b" all) || die "cannot count worker invocations"
 inside "$server_b" systemctl stop kedgr-node.service || die "cannot stop worker service"
-still_running=$(complete_listing inside "$server_b" docker ps --no-trunc --format '{{.ID}}') || die "cannot list remote workloads after node stop"
+still_running=$(complete_listing inside "$server_b" docker ps --no-trunc --format '{{.ID}}' | sort) || die "cannot list remote workloads after node stop"
 [ "$still_running" = "$remote_running" ] || die "stopping node altered running workloads"
 image_result "$server_a" "$image_a" '[]' || die "cannot clean the agent's shared image"
 image_result "$server_a" "$image_b" "$local_finding" || die "cannot introduce independent local finding"
@@ -235,6 +242,7 @@ for name in web/main side/svc; do assert_delivery "$name" ok 0; done
 pass "step 3: missed worker slot leaves incidents open while healthy local collection adds an alert; restart preserves findings"
 
 inside "$server_b" systemctl start kedgr-node.service || die "cannot restart worker"
+wait_trivy_state 'authenticated node readiness' worker_ready || die "restarted worker did not answer"
 collect_cluster || die "cannot exchange ownership after node restart"
 wait_trivy_state 'old returned report requires a fresh scan' trivy_cluster_is warning 'fresh scan required' worker || die "old report incorrectly restored complete coverage"
 [ "$(trivy_report "$server_b" "$node_dir")" = "$old_report" ] || die "node changed its old report before a new slot"
