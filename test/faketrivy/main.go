@@ -23,6 +23,9 @@ import (
 
 const fixtureEnv = "FAKETRIVY_DIR"
 
+// defaultDir is set only by the isolated e2e build's linker flags.
+var defaultDir string
+
 type invocation struct {
 	Args       []string `json:"args"`
 	ImageID    string   `json:"image_id"`
@@ -44,6 +47,9 @@ func main() {
 
 func run(args []string, stdout, stderr io.Writer) int {
 	dir := os.Getenv(fixtureEnv)
+	if dir == "" {
+		dir = defaultDir
+	}
 	if dir == "" {
 		fmt.Fprintln(stderr, "FAKETRIVY_DIR is required")
 		return 2

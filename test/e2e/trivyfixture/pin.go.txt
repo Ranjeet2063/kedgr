@@ -1,0 +1,24 @@
+package trivy
+
+import "errors"
+
+const Version = "0.77.0"
+
+type Asset struct {
+	Name          string
+	URL           string
+	ArchiveSHA256 string
+	BinarySHA256  string
+}
+
+func PinnedAsset(arch string) (Asset, error) {
+	if arch != "amd64" {
+		return Asset{}, errors.New("unsupported trivy architecture")
+	}
+	return Asset{
+		Name:          "trivy-fixture.tar.gz",
+		URL:           "@ASSET_URL@",
+		ArchiveSHA256: "@ARCHIVE_SHA@",
+		BinarySHA256:  "@BINARY_SHA@",
+	}, nil
+}

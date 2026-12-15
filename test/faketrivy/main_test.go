@@ -22,6 +22,39 @@ import (
 	"kedgr/internal/trivy"
 )
 
+func TestFakeTrivyDirectoryPrecedence(t *testing.T) {
+	previous := defaultDir
+	t.Cleanup(func() { defaultDir = previous })
+	envDir, compiledDir := t.TempDir(), t.TempDir()
+	writeResult(t, envDir, fixtureResult{Mode: "clean"}, 11)
+	writeResult(t, compiledDir, fixtureResult{Mode: "clean"}, 22)
+	args := []string{"image", "--download-db-only", "--cache-dir", compiledDir,
+		"--docker-host", "unix://" + filepath.ToSlash(filepath.Join(compiledDir, "docker.sock")), "--config", "fixture.yaml",
+		"--ignorefile", "fixture.ignore", "--parallel", "1", "--skip-version-check",
+		"--disable-telemetry", "--timeout", "10m"}
+	defaultDir = compiledDir
+	t.Setenv(fixtureEnv, envDir)
+	var stdout, stderr bytes.Buffer
+	if code := run(args, &stdout, &stderr); code != 0 {
+		t.Fatalf("environment directory: exit %d: %s", code, stderr.String())
+	}
+	if got := readInvocations(t, envDir); len(got) != 1 || got[0].Generation != 11 {
+		t.Fatalf("environment did not win: %+v", got)
+	}
+	t.Setenv(fixtureEnv, "")
+	if code := run(args, &stdout, &stderr); code != 0 {
+		t.Fatalf("compiled directory: exit %d: %s", code, stderr.String())
+	}
+	if got := readInvocations(t, compiledDir); len(got) != 1 || got[0].Generation != 22 {
+		t.Fatalf("compiled directory not used: %+v", got)
+	}
+	defaultDir = ""
+	stderr.Reset()
+	if code := run(args, &stdout, &stderr); code != 2 || stderr.String() != "FAKETRIVY_DIR is required\n" {
+		t.Fatalf("missing directory: exit %d: %q", code, stderr.String())
+	}
+}
+
 func TestFakeTrivyContract(t *testing.T) {
 	bin := buildFake(t)
 	dir := t.TempDir()
