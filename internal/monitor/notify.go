@@ -18,9 +18,10 @@ type Alert struct {
 	Project     string
 	Environment string
 	Server      string
-	Kind        string // "check" or "deploy"
-	Name        string // the check, or the app of a deploy
-	State       string // the check's state, or the end state of the deploy
+	Hosted      []string // the server's hosted environments as project/environment, sorted; text only, empty for another server
+	Kind        string   // "check" or "deploy"
+	Name        string   // the check, or the app of a deploy
+	State       string   // the check's state, or the end state of the deploy
 	Detail      string
 	Since       time.Time // when the state began; zero when it is not known
 	Text        string
@@ -29,7 +30,10 @@ type Alert struct {
 // Subject names the server or environment the alert concerns.
 func (a Alert) Subject() string {
 	if a.Server != "" {
-		return "server " + a.Server
+		if len(a.Hosted) == 0 {
+			return "server " + a.Server
+		}
+		return "server " + a.Server + " (" + strings.Join(a.Hosted, ", ") + ")"
 	}
 	if a.Project != "" {
 		return (scope.ID{Project: a.Project, Environment: a.Environment}).String()

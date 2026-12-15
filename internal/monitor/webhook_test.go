@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -178,7 +179,7 @@ func TestNotifiersDeliverToEveryChannel(t *testing.T) {
 	if err := (Notifiers{a, b}).Notify(context.Background(), sampleAlert()); err != nil {
 		t.Fatal(err)
 	}
-	if len(a.got) != 1 || len(b.got) != 1 || a.got[0] != sampleAlert() {
+	if len(a.got) != 1 || len(b.got) != 1 || !reflect.DeepEqual(a.got[0], sampleAlert()) {
 		t.Fatalf("delivered %v and %v", a.got, b.got)
 	}
 }
