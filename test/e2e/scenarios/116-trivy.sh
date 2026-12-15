@@ -92,7 +92,9 @@ pass "step 1: setup reports off with no scanner downloads, clock access, storage
 # 2. The fixture changes only compiled pins and time. Setup still downloads and verifies.
 install_trivy_fixture "$server_a" || die "cannot install fixture inputs"
 set_trivy_result "$server_a" clean || die "cannot set initial result"
+setup_before=$(inside "$server_a" date -u +%s) || die "cannot read setup clock before probe"
 trivy_setup enabled --enable-trivy || die "cannot enable default schedule"
+setup_after=$(inside "$server_a" date -u +%s) || die "cannot read setup clock after probe"
 installed=$(inside "$server_a" sha256sum /usr/local/lib/kedgr/trivy) || die "cannot hash installed scanner"
 [ "${installed%% *}" = "$TRIVY_BINARY_SHA" ] || die "wrong installed binary"
 config=$(inside "$server_a" cat /etc/kedgr/agent.json) || die "cannot read saved settings"
@@ -100,6 +102,19 @@ jq -e '.cluster.trivy.hour == 2' <<<"$config" >/dev/null || die "default hour is
 zone=$(inside "$server_a" date +%Z) || die "cannot read actual zone"
 [ "$zone" = UTC ] || die "this controlled-clock fixture requires UTC servers"
 jq -e --arg zone "$zone" '.steps | any(.step == "trivy" and (.detail | contains($zone)) and (.detail | contains("next")))' "$LOG/trivy-setup-enabled.json" >/dev/null || die "setup omitted zone or next run"
+schedule=$(jq -er '.steps[] | select(.step == "trivy") | .detail' "$LOG/trivy-setup-enabled.json") || die "cannot read setup schedule"
+python3 - "$setup_before" "$setup_after" "$schedule" <<'PY' || die "setup next run does not match the server clock"
+from datetime import datetime, timedelta, timezone
+import sys
+candidates = []
+for value in sys.argv[1:3]:
+    now = datetime.fromtimestamp(int(value), timezone.utc)
+    at = now.replace(hour=2, minute=0, second=0, microsecond=0)
+    if at <= now:
+        at += timedelta(days=1)
+    candidates.append(at.strftime("next %Y-%m-%d %H:%M %z %Z"))
+assert any(candidate in sys.argv[3] for candidate in candidates), sys.argv[3]
+PY
 wait_trivy_state 'pending coverage before first scan' trivy_cluster_is unknown pending || die "no pending coverage"
 downloads=$(trivy_clock_state | jq -er .downloads) || die "cannot count downloads"
 trivy_setup preserved || die "unflagged setup failed"
@@ -157,6 +172,7 @@ inside "$server_a" docker tag "$image_b" "$REG/e2e/web:v1" || die "cannot move l
 high='[{"advisory":"CVE-2090-10001","package":"musl","installed":"1.0","fixed":"1.1","severity":"HIGH"}]'
 changed='[{"advisory":"CVE-2090-10002","package":"musl","installed":"1.0","fixed":"1.2","severity":"HIGH"}]'
 critical='[{"advisory":"CVE-2090-10003","package":"openssl","installed":"1.0","fixed":"2.0","severity":"CRITICAL"}]'
+critical=$(jq -cn --argjson high "$changed" --argjson critical "$critical" '$high + $critical') || die "cannot combine high and critical findings"
 scan vulnerable "$high"
 check_all warning CVE-2090-10001
 assert_deliveries warning 1
