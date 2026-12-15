@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -145,6 +146,7 @@ func TestRealTrivySmoke(t *testing.T) {
 		t.Helper()
 		realTrivyRequest(t, client, http.MethodPost, "/images/"+url.PathEscape(image)+"/tag?repo="+url.QueryEscape(strings.Split(tag, ":")[0])+"&tag=source", http.StatusCreated)
 	}
+	realTrivyRequest(t, client, http.MethodGet, "/images/"+url.PathEscape(tag)+"/json", http.StatusNotFound)
 	tagImage(id)
 	t.Cleanup(func() { realTrivyRequest(t, client, http.MethodDelete, "/images/"+url.PathEscape(tag), http.StatusOK) })
 	tagImage(replacement)
@@ -159,9 +161,20 @@ func TestRealTrivySmoke(t *testing.T) {
 	requestMu.Unlock()
 	missing := "sha256:" + strings.Repeat("0", 64)
 	realTrivyRequest(t, client, http.MethodGet, "/images/"+missing+"/json", http.StatusNotFound)
-	got, err := r.Scan(ctx, missing)
+	var externalRequests atomic.Int64
+	networkTrap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		externalRequests.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	missingRunner := r
+	missingRunner.extraEnv = append(slices.Clone(r.extraEnv), "HTTP_PROXY="+networkTrap.URL, "HTTPS_PROXY="+networkTrap.URL, "NO_PROXY=")
+	got, err := missingRunner.Scan(ctx, missing)
+	networkTrap.Close()
 	if err == nil || got != nil {
 		t.Fatalf("absent immutable image accepted: %v %v", got, err)
+	}
+	if got := externalRequests.Load(); got != 0 {
+		t.Fatalf("missing image attempted %d external HTTP requests", got)
 	}
 	requestMu.Lock()
 	missingRequests := slices.Clone(requests)
@@ -173,8 +186,11 @@ func TestRealTrivySmoke(t *testing.T) {
 		if !strings.HasPrefix(request, "GET ") && !strings.HasPrefix(request, "HEAD ") || strings.Contains(request, "/images/create") || strings.Contains(request, "/distribution/") {
 			t.Fatalf("missing image attempted pull or remote resolution: %s", request)
 		}
+		if strings.Contains(request, "/images/") && !strings.Contains(request, missing) {
+			t.Fatalf("missing image resolved another image: %s", request)
+		}
 	}
-	t.Logf("absent ID refused: %v; Docker requests=%v", err, missingRequests)
+	t.Logf("absent ID refused: %v; external HTTP requests=%d; Docker requests=%v", err, externalRequests.Load(), missingRequests)
 
 	dbPath := filepath.Join(r.Dir, "cache", "db", "trivy.db")
 	previousDB := realTrivyHash(t, dbPath)
