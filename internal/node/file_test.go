@@ -69,9 +69,9 @@ func TestNodeFileTrivyAndServer(t *testing.T) {
 		t.Fatalf("ParseFile valid: %v", err)
 	}
 	for name, content := range map[string]string{
-		"empty trivy":   `{"listen":"10.0.0.5:7711","token_digest":"` + testDigest + `","trivy":{}}`,
-		"null hour":     `{"listen":"10.0.0.5:7711","token_digest":"` + testDigest + `","trivy":{"hour":null}}`,
-		"invalid hour":  `{"listen":"10.0.0.5:7711","token_digest":"` + testDigest + `","trivy":{"hour":24}}`,
+		"empty trivy":    `{"listen":"10.0.0.5:7711","token_digest":"` + testDigest + `","trivy":{}}`,
+		"null hour":      `{"listen":"10.0.0.5:7711","token_digest":"` + testDigest + `","trivy":{"hour":null}}`,
+		"invalid hour":   `{"listen":"10.0.0.5:7711","token_digest":"` + testDigest + `","trivy":{"hour":24}}`,
 		"invalid server": `{"listen":"10.0.0.5:7711","token_digest":"` + testDigest + `","server":"Bad Name"}`,
 	} {
 		t.Run(name, func(t *testing.T) {

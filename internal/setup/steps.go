@@ -75,9 +75,9 @@ type Options struct {
 	NewAgentRunner func() (Runner, error)
 	// CheckAgentProtocol enforces that the agent's server speaks at least this CLI's nodeproto.Protocol before
 	// mutating a joining box (used by --server <node>).
-	CheckAgentProtocol bool
-	Protected          bool
-	NoInstallDocker    bool
+	CheckAgentProtocol  bool
+	Protected           bool
+	NoInstallDocker     bool
 	ClusterAlertsGiven  bool
 	ClusterAlerts       *agent.ClusterAlerts
 	Trivy               TrivyChoice
