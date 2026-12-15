@@ -23,6 +23,7 @@ const (
 	testPrioProbeSentinel      = "__kedgr_test_prio_probe"
 	testPrioGrandchildSentinel = "__kedgr_test_prio_grandchild"
 	testFakeTrivySentinel      = "__kedgr_test_fake_trivy"
+	testHoldPipeSentinel       = "__kedgr_test_hold_pipe"
 )
 
 type testPrioSnapshot struct {
@@ -140,6 +141,23 @@ func TestMain(m *testing.M) {
 			os.Exit(0)
 		case testFakeTrivySentinel:
 			runFakeTrivyHelper(os.Args[2:])
+		case testHoldPipeSentinel:
+			if len(os.Args) != 4 {
+				os.Exit(2)
+			}
+			f, err := os.OpenFile(os.Args[2], os.O_WRONLY, 0)
+			if err != nil {
+				os.Exit(1)
+			}
+			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+			_ = f.Close()
+			hold, err := os.OpenFile(os.Args[3], os.O_RDONLY, 0)
+			if err != nil {
+				os.Exit(1)
+			}
+			_, _ = io.ReadAll(hold)
+			_ = hold.Close()
+			os.Exit(0)
 		}
 	}
 	os.Exit(m.Run())

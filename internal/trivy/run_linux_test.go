@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -310,6 +311,13 @@ func TestDatabaseAndImageUseSamePriorityPath(t *testing.T) {
 		enter2, enter2File := makeTestFIFO(t, helperDir, "enter2")
 		t.Cleanup(func() { _ = hold1File.Close() })
 
+		var (
+			r1Exited atomic.Bool
+			overlap  atomic.Bool
+		)
+		waitingAtGate := make(chan struct{})
+		r2EnteredProc := make(chan struct{}, 1)
+
 		r1 := Runner{
 			Socket: sock,
 			Dir:    scannerDir,
@@ -318,6 +326,11 @@ func TestDatabaseAndImageUseSamePriorityPath(t *testing.T) {
 				"KEDGR_TEST_ENTER_FIFO=" + enter1,
 				"KEDGR_TEST_HOLD_FIFO=" + hold1,
 			},
+			runProc: func(ctx context.Context, spec procSpec) procResult {
+				res := runOSProcess(ctx, spec)
+				r1Exited.Store(true)
+				return res
+			},
 		}
 		r2 := Runner{
 			Socket: sock,
@@ -325,6 +338,17 @@ func TestDatabaseAndImageUseSamePriorityPath(t *testing.T) {
 			extraEnv: []string{
 				"KEDGR_TEST_TRIVY_BIN=" + wrapper,
 				"KEDGR_TEST_ENTER_FIFO=" + enter2,
+			},
+			onGateWait: func() { close(waitingAtGate) },
+			runProc: func(ctx context.Context, spec procSpec) procResult {
+				if !r1Exited.Load() {
+					overlap.Store(true)
+				}
+				select {
+				case r2EnteredProc <- struct{}{}:
+				default:
+				}
+				return runOSProcess(ctx, spec)
 			},
 		}
 
@@ -349,7 +373,7 @@ func TestDatabaseAndImageUseSamePriorityPath(t *testing.T) {
 			t.Fatal("timed out waiting for first invocation")
 		}
 
-		// Start second invocation while first is still blocked.
+		// Start second invocation while first holds the gate and wait for the gate-wait event.
 		go func() {
 			_, err := r2.Scan(context.Background(), testImageID)
 			done2 <- err
@@ -361,13 +385,63 @@ func TestDatabaseAndImageUseSamePriorityPath(t *testing.T) {
 			entered2 <- rerr
 		}()
 
-		// Release first invocation only after verifying second has not entered yet;
-		// once first exits, second must enter and complete.
 		select {
+		case <-waitingAtGate:
+		case <-r2EnteredProc:
+			t.Fatal("second invocation entered process runner while first was still active")
 		case <-entered2:
 			t.Fatal("second invocation started concurrently while first was still active")
+		case err := <-done2:
+			t.Fatalf("second invocation finished while first was still active: %v", err)
+		case <-time.After(20 * time.Second):
+			t.Fatal("timed out waiting for second invocation to reach gate")
+		}
+
+		// Prove a blocked waiter cannot proceed while first holds the gate by
+		// cancelling a third waiter after it reaches the same gate.
+		waiting3 := make(chan struct{})
+		var r3Entered atomic.Bool
+		ctx3, cancel3 := context.WithCancel(context.Background())
+		defer cancel3()
+		done3 := make(chan error, 1)
+		r3 := Runner{
+			Socket:     sock,
+			Dir:        scannerDir,
+			onGateWait: func() { close(waiting3) },
+			runProc: func(ctx context.Context, spec procSpec) procResult {
+				r3Entered.Store(true)
+				return runOSProcess(ctx, spec)
+			},
+		}
+		go func() {
+			_, err := r3.Scan(ctx3, testImageID)
+			done3 <- err
+		}()
+		select {
+		case <-waiting3:
+		case err := <-done3:
+			t.Fatalf("third invocation finished before waiting at gate: %v", err)
+		case <-time.After(20 * time.Second):
+			t.Fatal("timed out waiting for third invocation to reach gate")
+		}
+		cancel3()
+		select {
+		case err := <-done3:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("cancelled waiter err=%v, want %v", err, context.Canceled)
+			}
+		case <-time.After(20 * time.Second):
+			t.Fatal("cancelled waiter did not return")
+		}
+		if r3Entered.Load() {
+			t.Fatal("third invocation entered process runner while first held the gate")
+		}
+		select {
+		case <-r2EnteredProc:
+			t.Fatal("second invocation entered process runner before first released the gate")
 		default:
 		}
+
 		_ = hold1File.Close()
 
 		select {
@@ -377,6 +451,11 @@ func TestDatabaseAndImageUseSamePriorityPath(t *testing.T) {
 			}
 		case <-time.After(20 * time.Second):
 			t.Fatal("timed out waiting for first invocation completion")
+		}
+		select {
+		case <-r2EnteredProc:
+		case <-time.After(20 * time.Second):
+			t.Fatal("timed out waiting for second invocation to enter process runner")
 		}
 		select {
 		case rerr := <-entered2:
@@ -393,6 +472,9 @@ func TestDatabaseAndImageUseSamePriorityPath(t *testing.T) {
 			}
 		case <-time.After(20 * time.Second):
 			t.Fatal("timed out waiting for second invocation completion")
+		}
+		if overlap.Load() {
+			t.Fatal("second invocation overlapped with first invocation")
 		}
 	})
 }
@@ -581,21 +663,39 @@ func TestScannerBoundsOutputAndRuntime(t *testing.T) {
 	})
 
 	t.Run("inherited_pipes_stdout_and_stderr", func(t *testing.T) {
-		for _, stream := range []string{"stdout", "stderr"} {
-			t.Run(stream, func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			discardRedir string
+			wantFD1Pipe  bool
+			wantFD2Pipe  bool
+		}{
+			{name: "stdout", discardRedir: "2>/dev/null", wantFD1Pipe: true, wantFD2Pipe: false},
+			{name: "stderr", discardRedir: ">/dev/null", wantFD1Pipe: false, wantFD2Pipe: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
 				dir := t.TempDir()
 				readyPath, readyFile := makeTestFIFO(t, dir, "ready")
 				holdPath, holdFile := makeTestFIFO(t, dir, "hold")
-				t.Cleanup(func() { _ = holdFile.Close() })
+				ackPath, ackFile := makeTestFIFO(t, dir, "ack")
+				t.Cleanup(func() {
+					_ = ackFile.Close()
+					_ = holdFile.Close()
+				})
 
-				// Grandchild stays in the same process group holding the chosen pipe open,
-				// while the direct child writes valid JSON and exits 0.
-				redir := ">&2"
-				if stream == "stdout" {
-					redir = ">&1"
+				selfExe, err := os.Executable()
+				if err != nil {
+					t.Fatal(err)
 				}
+				// Grandchild keeps only the stream under test open (discarding the
+				// other stream to /dev/null), reports its own PID via a separate fd
+				// without touching stdout/stderr, and blocks on holdPath. Direct child
+				// waits on ackPath so the test receives the PID and inspects both
+				// descriptors before exit.
 				scriptPath := filepath.Join(dir, "inherit.sh")
-				script := fmt.Sprintf("#!/bin/sh\n(cat %q > /dev/null %s) &\ngc=$!\nprintf '%%s\\n' \"$gc\" > %q\nprintf '{\"SchemaVersion\":2,\"ArtifactType\":\"container_image\",\"Metadata\":{\"ImageID\":\"%s\"}}'\nexit 0\n", holdPath, redir, readyPath, testImageID)
+				script := fmt.Sprintf(
+					"#!/bin/sh\nexec 3<%q\n%q %q %q %q %s 3<&- &\ncat <&3 > /dev/null\nprintf '{\"SchemaVersion\":2,\"ArtifactType\":\"container_image\",\"Metadata\":{\"ImageID\":\"%s\"}}'\nexit 0\n",
+					ackPath, selfExe, testHoldPipeSentinel, readyPath, holdPath, tc.discardRedir, testImageID,
+				)
 				if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
 					t.Fatal(err)
 				}
@@ -627,29 +727,50 @@ func TestScannerBoundsOutputAndRuntime(t *testing.T) {
 				case <-time.After(20 * time.Second):
 					t.Fatal("timed out waiting for grandchild pid")
 				}
-				var gcFD int
-				if gcPID > 0 {
-					if fd, err := unix.PidfdOpen(gcPID, 0); err == nil {
-						gcFD = fd
-						t.Cleanup(func() {
-							_ = unix.PidfdSendSignal(gcFD, unix.SIGKILL, nil, 0)
-							_ = unix.Close(gcFD)
-						})
+				if gcPID <= 0 {
+					t.Fatalf("invalid grandchild pid %d", gcPID)
+				}
+				gcFD, err := unix.PidfdOpen(gcPID, 0)
+				if err != nil {
+					t.Fatalf("pidfd grandchild %d: %v", gcPID, err)
+				}
+				t.Cleanup(func() {
+					_ = unix.PidfdSendSignal(gcFD, unix.SIGKILL, nil, 0)
+					_ = waitPidfdExit(gcFD)
+					_ = unix.Close(gcFD)
+				})
+
+				fd1, err := os.Readlink(fmt.Sprintf("/proc/%d/fd/1", gcPID))
+				if err != nil {
+					t.Fatalf("readlink grandchild fd 1: %v", err)
+				}
+				fd2, err := os.Readlink(fmt.Sprintf("/proc/%d/fd/2", gcPID))
+				if err != nil {
+					t.Fatalf("readlink grandchild fd 2: %v", err)
+				}
+				if tc.wantFD1Pipe {
+					if !strings.HasPrefix(fd1, "pipe:") || fd2 != "/dev/null" {
+						t.Fatalf("stdout case expected fd1=pipe: and fd2=/dev/null, got fd1=%q fd2=%q", fd1, fd2)
+					}
+				} else {
+					if fd1 != "/dev/null" || !strings.HasPrefix(fd2, "pipe:") {
+						t.Fatalf("stderr case expected fd1=/dev/null and fd2=pipe:, got fd1=%q fd2=%q", fd1, fd2)
 					}
 				}
+
+				// Allow the direct child to emit JSON and exit while the grandchild still holds the pipe.
+				_ = ackFile.Close()
 
 				select {
 				case err := <-done:
 					if err != nil {
-						t.Fatalf("Scan with inherited %s pipe failed: %v", stream, err)
+						t.Fatalf("Scan with inherited %s pipe failed: %v", tc.name, err)
 					}
 				case <-time.After(20 * time.Second):
-					t.Fatalf("Scan hung on inherited %s pipe", stream)
+					t.Fatalf("Scan hung on inherited %s pipe", tc.name)
 				}
-				if gcFD > 0 {
-					if err := waitPidfdExit(gcFD); err != nil {
-						t.Fatalf("grandchild holding %s did not exit: %v", stream, err)
-					}
+				if err := waitPidfdExit(gcFD); err != nil {
+					t.Fatalf("grandchild holding %s did not exit: %v", tc.name, err)
 				}
 			})
 		}
@@ -1046,6 +1167,59 @@ func TestScannerStorageFailurePreservesPreviousAssessment(t *testing.T) {
 		}
 		if recs := readRecords(t, recFile); len(recs) != 1 {
 			t.Fatalf("second scan started while unresolved tmp remained: %d invocations", len(recs))
+		}
+	})
+}
+
+func TestUpdateDistinguishesExecFailureFromDatabaseFailure(t *testing.T) {
+	helperDir := t.TempDir()
+	wrapper := writeFakeTrivyWrapper(t, helperDir)
+	sock := filepath.Join(helperDir, "docker.sock")
+
+	t.Run("missing_binary_is_invocation_failure", func(t *testing.T) {
+		r := Runner{
+			Socket: sock,
+			Dir:    filepath.Join(t.TempDir(), "scanner"),
+			extraEnv: []string{
+				"KEDGR_TEST_TRIVY_BIN=" + filepath.Join(helperDir, "does-not-exist"),
+			},
+		}
+		err := r.Update(context.Background())
+		if !errors.Is(err, ErrInvocation) || errors.Is(err, ErrDatabase) {
+			t.Fatalf("Update with missing binary: err=%v, want %v (not %v)", err, ErrInvocation, ErrDatabase)
+		}
+	})
+
+	t.Run("non_executable_binary_is_invocation_failure", func(t *testing.T) {
+		nonExec := filepath.Join(helperDir, "not-executable")
+		if err := os.WriteFile(nonExec, []byte("#!/bin/sh\nexit 0\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		r := Runner{
+			Socket: sock,
+			Dir:    filepath.Join(t.TempDir(), "scanner"),
+			extraEnv: []string{
+				"KEDGR_TEST_TRIVY_BIN=" + nonExec,
+			},
+		}
+		err := r.Update(context.Background())
+		if !errors.Is(err, ErrInvocation) || errors.Is(err, ErrDatabase) {
+			t.Fatalf("Update with non-executable binary: err=%v, want %v (not %v)", err, ErrInvocation, ErrDatabase)
+		}
+	})
+
+	t.Run("launched_nonzero_exit_is_database_failure", func(t *testing.T) {
+		r := Runner{
+			Socket: sock,
+			Dir:    filepath.Join(t.TempDir(), "scanner"),
+			extraEnv: []string{
+				"KEDGR_TEST_TRIVY_BIN=" + wrapper,
+				"KEDGR_TEST_EXIT_CODE=1",
+			},
+		}
+		err := r.Update(context.Background())
+		if !errors.Is(err, ErrDatabase) || errors.Is(err, ErrInvocation) {
+			t.Fatalf("Update with launched nonzero exit: err=%v, want %v (not %v)", err, ErrDatabase, ErrInvocation)
 		}
 	})
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -40,7 +41,16 @@ var (
 	ErrInvocation    = errors.New("scanner invocation failed")
 	ErrInvalidReport = errors.New("invalid report")
 	errLinuxOnly     = errors.New("trivy scanning requires linux")
+	errScannerExit   = scannerExitError{}
 )
+
+// scannerExitError marks a nonzero exit from a scanner process that actually
+// started (as opposed to child setup or exec failure). It unwraps to
+// ErrInvocation so Scan reports ErrInvocation while Update maps it to ErrDatabase.
+type scannerExitError struct{}
+
+func (scannerExitError) Error() string { return ErrInvocation.Error() }
+func (scannerExitError) Unwrap() error { return ErrInvocation }
 
 type Runner struct {
 	Socket string
@@ -53,6 +63,7 @@ type Runner struct {
 	maxStdout     int
 	maxStderr     int
 	waitDelay     time.Duration
+	onGateWait    func()
 	runProc       func(ctx context.Context, spec procSpec) procResult
 }
 
@@ -79,7 +90,10 @@ var (
 	runGates   = map[string]chan struct{}{}
 )
 
-func acquireRunGate(ctx context.Context, dir string) (func(), error) {
+func acquireRunGate(ctx context.Context, dir string, onWait func()) (func(), error) {
+	if ctx.Err() != nil {
+		return nil, classifyContextError(ctx)
+	}
 	key := filepath.Clean(dir)
 	runGatesMu.Lock()
 	gate, ok := runGates[key]
@@ -89,6 +103,14 @@ func acquireRunGate(ctx context.Context, dir string) (func(), error) {
 	}
 	runGatesMu.Unlock()
 
+	select {
+	case gate <- struct{}{}:
+		return func() { <-gate }, nil
+	default:
+	}
+	if onWait != nil {
+		onWait()
+	}
 	select {
 	case gate <- struct{}{}:
 		return func() { <-gate }, nil
@@ -144,7 +166,7 @@ func (r Runner) Update(ctx context.Context) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, ErrInvocation) {
+	if errors.Is(err, errScannerExit) {
 		return ErrDatabase
 	}
 	return err
@@ -244,7 +266,7 @@ func (r Runner) invoke(ctx context.Context, args []string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	release, err := acquireRunGate(ctx, root)
+	release, err := acquireRunGate(ctx, root, r.onGateWait)
 	if err != nil {
 		return nil, err
 	}
@@ -313,7 +335,14 @@ func (r Runner) invoke(ctx context.Context, args []string) ([]byte, error) {
 	if ctx.Err() != nil {
 		return nil, classifyContextError(ctx)
 	}
-	if res.pipeTimeout || res.childStatus == statusExecFailed || res.waitErr != nil {
+	if res.pipeTimeout || res.childStatus == statusExecFailed {
+		return nil, ErrInvocation
+	}
+	if res.waitErr != nil {
+		var exitErr *exec.ExitError
+		if res.childStatus == 0 && errors.As(res.waitErr, &exitErr) {
+			return nil, errScannerExit
+		}
 		return nil, ErrInvocation
 	}
 	return res.stdout, nil
