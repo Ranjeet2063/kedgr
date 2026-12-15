@@ -328,9 +328,12 @@ func (w *Worker) runSlot(ctx context.Context, slot time.Time) error {
 	}
 	w.setState(slot, runningReport)
 
-	before, err := w.Inventory.Current(ctx)
+	slotCtx, cancelSlot := context.WithTimeout(ctx, trivy.RunBudget)
+	defer cancelSlot()
+
+	before, err := w.Inventory.Current(slotCtx)
 	if err != nil {
-		return finishFailure(classifyInventoryError(ctx, err), err)
+		return finishFailure(classifyInventoryError(slotCtx, err), err)
 	}
 	if before.Server != w.Server || before.NodeID != w.NodeID {
 		return finishFailure(ReasonInventory, errInvalidInventory)
@@ -344,18 +347,21 @@ func (w *Worker) runSlot(ctx context.Context, slot time.Time) error {
 		return finishFailure(ReasonInvalidReport, errInvocation)
 	}
 
-	if err := w.Scanner.Update(ctx); err != nil {
-		return finishFailure(classifyScannerError(ctx, err, ReasonDatabase), err)
+	if err := w.Scanner.Update(slotCtx); err != nil {
+		return finishFailure(classifyScannerError(slotCtx, err, ReasonDatabase), err)
 	}
 
 	scanned := make([]trivy.Image, 0, len(targets))
 	for _, target := range targets {
-		if err := ctx.Err(); err != nil {
+		if err := slotCtx.Err(); err != nil {
 			return finishFailure(classifyContextError(err), err)
 		}
-		findings, err := w.Scanner.Scan(ctx, target.ImageID)
+		findings, err := w.Scanner.Scan(slotCtx, target.ImageID)
 		if err != nil {
-			return finishFailure(classifyScannerError(ctx, err, ReasonInvalidReport), err)
+			return finishFailure(classifyScannerError(slotCtx, err, ReasonInvalidReport), err)
+		}
+		if err := slotCtx.Err(); err != nil {
+			return finishFailure(classifyContextError(err), err)
 		}
 		if findings == nil {
 			return finishFailure(ReasonInvalidReport, errInvalidReport)
@@ -367,9 +373,9 @@ func (w *Worker) runSlot(ctx context.Context, slot time.Time) error {
 		})
 	}
 
-	after, err := w.Inventory.Current(ctx)
+	after, err := w.Inventory.Current(slotCtx)
 	if err != nil {
-		return finishFailure(classifyInventoryError(ctx, err), err)
+		return finishFailure(classifyInventoryError(slotCtx, err), err)
 	}
 	if after.Server != w.Server || after.NodeID != w.NodeID {
 		return finishFailure(ReasonInventory, errInvalidInventory)

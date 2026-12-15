@@ -18,11 +18,14 @@ import (
 )
 
 type syncDocker struct {
-	mu         sync.Mutex
-	list       []engine.InventoryContainer
-	listErr    error
-	containers map[string]engine.ContainerSnapshot
-	images     map[string]engine.Image
+	mu             sync.Mutex
+	list           []engine.InventoryContainer
+	listErr        error
+	listCalls      int
+	failListOnCall int
+	failListErr    error
+	containers     map[string]engine.ContainerSnapshot
+	images         map[string]engine.Image
 }
 
 func newSyncDocker() *syncDocker {
@@ -59,9 +62,28 @@ func (d *syncDocker) setListErr(err error) {
 	d.listErr = err
 }
 
+func (d *syncDocker) resetContainers() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.list = []engine.InventoryContainer{}
+	d.containers = map[string]engine.ContainerSnapshot{}
+}
+
+func (d *syncDocker) setFailListOnCall(call int, err error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.listCalls = 0
+	d.failListOnCall = call
+	d.failListErr = err
+}
+
 func (d *syncDocker) InventoryContainers(context.Context) ([]engine.InventoryContainer, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.listCalls++
+	if d.failListOnCall > 0 && d.listCalls == d.failListOnCall {
+		return nil, d.failListErr
+	}
 	if d.listErr != nil {
 		return nil, d.listErr
 	}
@@ -553,6 +575,7 @@ func TestWorkerNeverOverlapsOrCatchesUp(t *testing.T) {
 	dir := t.TempDir()
 	synctest.Test(t, func(t *testing.T) {
 		firstEntered := make(chan time.Time, 1)
+		firstCancelled := make(chan time.Time, 1)
 		nextScan := make(chan time.Time, 4)
 		releaseFirst := make(chan struct{})
 		defer func() {
@@ -572,12 +595,15 @@ func TestWorkerNeverOverlapsOrCatchesUp(t *testing.T) {
 				case firstEntered <- trivy.Now():
 				default:
 				}
+				// Wait for the per-slot run budget to cancel ctx, then delay
+				// child exit across multiple daily slots until releaseFirst closes.
+				<-ctx.Done()
 				select {
-				case <-releaseFirst:
-				case <-ctx.Done():
-					return nil, ctx.Err()
+				case firstCancelled <- trivy.Now():
+				default:
 				}
-				return []trivy.Finding{}, nil
+				<-releaseFirst
+				return nil, ctx.Err()
 			}
 			nextScan <- trivy.Now()
 			return []trivy.Finding{}, nil
@@ -588,12 +614,21 @@ func TestWorkerNeverOverlapsOrCatchesUp(t *testing.T) {
 		done := startWorker(ctx, w)
 		defer func() {
 			cancel()
+			select {
+			case <-releaseFirst:
+			default:
+				close(releaseFirst)
+			}
 			awaitDone(t, done, time.Hour, "worker exit")
 		}()
 
 		day1 := awaitSignal(t, firstEntered, 48*time.Hour, "day 1 scan start")
+		cancelledAt := awaitSignal(t, firstCancelled, 2*time.Hour, "day 1 run budget cancellation")
+		if !cancelledAt.Equal(day1.Add(trivy.RunBudget)) {
+			t.Fatalf("day 1 scan cancelled at %s, want %s", cancelledAt, day1.Add(trivy.RunBudget))
+		}
 
-		// Hold day 1's scan open for 50 hours, crossing day 2 and day 3's 02:00 slots.
+		// Delay child exit until 50 hours after day 1, crossing day 2 and day 3's 02:00 slots.
 		finishAt := day1.Add(50 * time.Hour)
 		if err := trivy.WaitUntil(context.Background(), finishAt); err != nil {
 			t.Fatal(err)
@@ -603,15 +638,15 @@ func TestWorkerNeverOverlapsOrCatchesUp(t *testing.T) {
 			t.Fatalf("counts while blocked across 2 slots = (%d, %d), want (1, 1)", updates, scans)
 		}
 
-		// Release day 1's scan at day 3 04:00.
+		// Release day 1's delayed scan at day 3 04:00.
 		close(releaseFirst)
 		synctest.Wait()
 
 		wantDay4 := day1.Add(3 * 24 * time.Hour)
 		snap := w.Snapshot()
-		if snap.Status != trivy.Succeeded || !snap.Slot.Equal(day1) || !snap.Finished.Equal(finishAt) || !snap.Next.Equal(wantDay4) {
-			t.Fatalf("after long scan Snapshot = (status=%q slot=%s fin=%s next=%s), want (succeeded %s %s %s)",
-				snap.Status, snap.Slot, snap.Finished, snap.Next, day1, finishAt, wantDay4)
+		if snap.Status != trivy.Failed || snap.Reason != ReasonTimeout || !snap.Slot.Equal(day1) || !snap.Finished.Equal(finishAt) || !snap.Next.Equal(wantDay4) {
+			t.Fatalf("after long scan Snapshot = (status=%q reason=%q slot=%s fin=%s next=%s), want (failed %q %s %s %s)",
+				snap.Status, snap.Reason, snap.Slot, snap.Finished, snap.Next, ReasonTimeout, day1, finishAt, wantDay4)
 		}
 
 		// Must not catch up day 2 or day 3 before day 4's slot.
@@ -632,6 +667,119 @@ func TestWorkerNeverOverlapsOrCatchesUp(t *testing.T) {
 		awaitDone(t, done, time.Hour, "worker exit")
 		if updates, scans := scanner.counts(); updates != 2 || scans != 2 {
 			t.Fatalf("final counts after join = (%d, %d), want (2, 2)", updates, scans)
+		}
+	})
+}
+
+func TestWorkerEnforcesRunBudgetTimeout(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		imageIDs := []string{
+			"sha256:1111111111111111111111111111111111111111111111111111111111111111",
+			"sha256:2222222222222222222222222222222222222222222222222222222222222222",
+			"sha256:3333333333333333333333333333333333333333333333333333333333333333",
+			"sha256:4444444444444444444444444444444444444444444444444444444444444444",
+			"sha256:5555555555555555555555555555555555555555555555555555555555555555",
+		}
+		docker := newSyncDocker()
+		owners := make([]trivy.Owner, 0, len(imageIDs))
+		for i, id := range imageIDs {
+			role := "web" + string(rune('1'+i))
+			svcID := "svc-" + role
+			svcName := "shop-prod-api-" + role
+			w := trivy.Workload{Project: "shop", Environment: "prod", App: "api", Role: role, Kind: "image"}
+			docker.addRunning("ctr-"+role, "app:"+role, id,
+				swarmLabels(svcID, svcName, "task-"+role, "shop", "prod", "api", role))
+			owners = append(owners, trivy.Owner{Workload: w, ServiceID: svcID, ServiceName: svcName})
+		}
+
+		priorFinding := trivy.Finding{
+			Advisory: "CVE-2026-0001", Package: "openssl", Installed: "3.0.0", Fixed: "3.0.1", Severity: "CRITICAL",
+		}
+		inv := Inventory{
+			Docker: docker,
+			Ownership: func(context.Context) (trivy.Ownership, error) {
+				return trivy.Ownership{Server: "agent", NodeID: "node-agent", Owners: slices.Clone(owners)}, nil
+			},
+		}
+
+		// Day 1: establish a prior successful scan with findings.
+		day1, err := trivy.Next(2, time.UTC, trivy.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := trivy.WaitUntil(context.Background(), day1); err != nil {
+			t.Fatal(err)
+		}
+		day1Scanner := newFakeScanner()
+		day1Scanner.setFindings(imageIDs[0], []trivy.Finding{priorFinding})
+		w1 := &Worker{
+			Config:    trivy.Config{Hour: 2},
+			Server:    "agent",
+			NodeID:    "node-agent",
+			Location:  time.UTC,
+			Inventory: inv,
+			Scanner:   day1Scanner,
+			Dir:       dir,
+		}
+		if err := w1.runSlot(context.Background(), day1); err != nil {
+			t.Fatalf("day 1 runSlot() error = %v", err)
+		}
+		prior := w1.Snapshot()
+		if prior.Status != trivy.Succeeded || len(prior.Images) != len(imageIDs) || prior.LastSuccess.IsZero() {
+			t.Fatalf("day 1 Snapshot = %+v, want succeeded with %d images", prior, len(imageIDs))
+		}
+
+		// Day 2: five images taking 13 minutes each stay under the 15-minute
+		// per-image budget but exceed the 60-minute overall RunBudget.
+		day2 := day1.Add(24 * time.Hour)
+		if err := trivy.WaitUntil(context.Background(), day2); err != nil {
+			t.Fatal(err)
+		}
+		slowScanner := newFakeScanner()
+		slowScanner.setHooks(nil, func(ctx context.Context, _ string) ([]trivy.Finding, error) {
+			if err := trivy.WaitUntil(ctx, trivy.Now().Add(13*time.Minute)); err != nil {
+				return nil, err
+			}
+			return []trivy.Finding{}, nil
+		})
+		w2 := &Worker{
+			Config:    trivy.Config{Hour: 2},
+			Server:    "agent",
+			NodeID:    "node-agent",
+			Location:  time.UTC,
+			Inventory: inv,
+			Scanner:   slowScanner,
+			Dir:       dir,
+		}
+		err = w2.runSlot(context.Background(), day2)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("day 2 runSlot() error = %v, want context.DeadlineExceeded", err)
+		}
+		wantFinished := day2.Add(trivy.RunBudget)
+		if gotNow := trivy.Now(); !gotNow.Equal(wantFinished) {
+			t.Fatalf("day 2 ended at %s, want %s (elapsed %s)", gotNow, wantFinished, gotNow.Sub(day2))
+		}
+
+		snap := w2.Snapshot()
+		if snap.Status != trivy.Failed || snap.Reason != ReasonTimeout {
+			t.Fatalf("Snapshot = (status=%q reason=%q), want (failed %q)", snap.Status, snap.Reason, ReasonTimeout)
+		}
+		if !snap.Finished.Equal(wantFinished) {
+			t.Fatalf("Finished = %s, want %s", snap.Finished, wantFinished)
+		}
+		if !snap.LastSuccess.Equal(prior.LastSuccess) || len(snap.Images) != len(prior.Images) || !slices.Equal(snap.Images[0].Findings, []trivy.Finding{priorFinding}) {
+			t.Fatalf("Snapshot did not preserve prior success: last=%s images=%+v", snap.LastSuccess, snap.Images)
+		}
+		if err := trivy.ValidateReport(snap, trivy.Now()); err != nil {
+			t.Fatalf("ValidateReport() = %v", err)
+		}
+		rec, err := loadRecord(dir, trivy.Now())
+		if err != nil {
+			t.Fatalf("loadRecord() = %v", err)
+		}
+		if rec.Report.Status != trivy.Failed || rec.Report.Reason != ReasonTimeout || !rec.Report.LastSuccess.Equal(prior.LastSuccess) {
+			t.Fatalf("persisted record = %+v, want failed/%q with preserved LastSuccess", rec.Report, ReasonTimeout)
 		}
 	})
 }
@@ -1299,5 +1447,310 @@ func TestWorkerShutdownJoinsChildAndReleasesLock(t *testing.T) {
 		if snap.Status != trivy.Failed || snap.Reason != ReasonInterruptedRun {
 			t.Fatalf("post-shutdown Snapshot = (status=%q reason=%q), want (failed %q)", snap.Status, snap.Reason, ReasonInterruptedRun)
 		}
+	})
+}
+
+func TestWorkerReconcilesMultiImageAndChangingOwnership(t *testing.T) {
+	wProdWeb := trivy.Workload{Project: "shop", Environment: "prod", App: "api", Role: "web", Kind: "image"}
+	wStgWeb := trivy.Workload{Project: "shop", Environment: "staging", App: "api", Role: "web", Kind: "image"}
+	wDB := trivy.Workload{Project: "billing", Environment: "prod", App: "ledger", Role: "db", Kind: "image"}
+
+	findingA := trivy.Finding{
+		Advisory: "CVE-2026-1001", Package: "openssl", Installed: "3.0.0", Fixed: "3.0.1", Severity: "CRITICAL",
+	}
+	findingB := trivy.Finding{
+		Advisory: "CVE-2026-2002", Package: "zlib", Installed: "1.3.0", Fixed: "1.3.1", Severity: "HIGH",
+	}
+
+	t.Run("two_images_with_shared_owners", func(t *testing.T) {
+		dir := t.TempDir()
+		synctest.Test(t, func(t *testing.T) {
+			docker := newSyncDocker()
+			// Two replicas of wProdWeb and one replica of wStgWeb share imgA; wDB runs imgB.
+			docker.addRunning("ctr-prod-1", "app:v1", imgA,
+				swarmLabels("svc-prod-web", "shop-prod-api-web", "task-p1", "shop", "prod", "api", "web"))
+			docker.addRunning("ctr-prod-2", "app:v1", imgA,
+				swarmLabels("svc-prod-web", "shop-prod-api-web", "task-p2", "shop", "prod", "api", "web"))
+			docker.addRunning("ctr-stg-1", "app:staging", imgA,
+				swarmLabels("svc-stg-web", "shop-staging-api-web", "task-s1", "shop", "staging", "api", "web"))
+			docker.addRunning("ctr-db-1", "postgres:17", imgB,
+				swarmLabels("svc-db", "billing-prod-ledger-db", "task-d1", "billing", "prod", "ledger", "db"))
+
+			scanner := newFakeScanner()
+			scanner.setFindings(imgA, []trivy.Finding{findingA})
+			scanner.setFindings(imgB, []trivy.Finding{findingB})
+
+			w := &Worker{
+				Config:   trivy.Config{Hour: 2},
+				Server:   "agent",
+				NodeID:   "node-agent",
+				Location: time.UTC,
+				Inventory: Inventory{
+					Docker: docker,
+					Ownership: func(context.Context) (trivy.Ownership, error) {
+						return trivy.Ownership{
+							Server: "agent",
+							NodeID: "node-agent",
+							Owners: []trivy.Owner{
+								{Workload: wDB, ServiceID: "svc-db", ServiceName: "billing-prod-ledger-db"},
+								{Workload: wStgWeb, ServiceID: "svc-stg-web", ServiceName: "shop-staging-api-web"},
+								{Workload: wProdWeb, ServiceID: "svc-prod-web", ServiceName: "shop-prod-api-web"},
+							},
+						}, nil
+					},
+				},
+				Scanner: scanner,
+				Dir:     dir,
+			}
+
+			day1, err := trivy.Next(2, time.UTC, trivy.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := trivy.WaitUntil(context.Background(), day1); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.runSlot(context.Background(), day1); err != nil {
+				t.Fatalf("runSlot() error = %v", err)
+			}
+
+			updates, scans := scanner.counts()
+			_, ids := scanner.recordedScans()
+			if updates != 1 || scans != 2 || !slices.Equal(ids, []string{imgA, imgB}) {
+				t.Fatalf("scanner calls = (updates=%d scans=%d ids=%v), want (1, 2, [%s %s])", updates, scans, ids, imgA, imgB)
+			}
+
+			checkReport := func(label string, r trivy.Report) {
+				t.Helper()
+				if r.Status != trivy.Succeeded || len(r.Images) != 2 {
+					t.Fatalf("%s = (status=%q images=%d), want (succeeded, 2)", label, r.Status, len(r.Images))
+				}
+				if r.Images[0].ID != imgA || !slices.Equal(r.Images[0].Owners, []trivy.Workload{wProdWeb, wStgWeb}) || !slices.Equal(r.Images[0].Findings, []trivy.Finding{findingA}) {
+					t.Fatalf("%s Images[0] = %+v, want imgA with [%+v %+v] and findingA", label, r.Images[0], wProdWeb, wStgWeb)
+				}
+				if r.Images[1].ID != imgB || !slices.Equal(r.Images[1].Owners, []trivy.Workload{wDB}) || !slices.Equal(r.Images[1].Findings, []trivy.Finding{findingB}) {
+					t.Fatalf("%s Images[1] = %+v, want imgB with [%+v] and findingB", label, r.Images[1], wDB)
+				}
+				if err := trivy.ValidateReport(r, trivy.Now()); err != nil {
+					t.Fatalf("%s ValidateReport() = %v", label, err)
+				}
+			}
+
+			checkReport("Snapshot", w.Snapshot())
+			rec, err := loadRecord(dir, trivy.Now())
+			if err != nil {
+				t.Fatalf("loadRecord() error = %v", err)
+			}
+			checkReport("persisted record", rec.Report)
+		})
+	})
+
+	t.Run("ownership_changes_during_blocked_scan", func(t *testing.T) {
+		dir := t.TempDir()
+		synctest.Test(t, func(t *testing.T) {
+			docker := newSyncDocker()
+			docker.addRunning("ctr-prod-1", "app:v1", imgA,
+				swarmLabels("svc-prod-web", "shop-prod-api-web", "task-p1", "shop", "prod", "api", "web"))
+			docker.addRunning("ctr-db-1", "postgres:17", imgB,
+				swarmLabels("svc-db", "billing-prod-ledger-db", "task-d1", "billing", "prod", "ledger", "db"))
+
+			var ownerMu sync.Mutex
+			currentOwners := []trivy.Owner{
+				{Workload: wProdWeb, ServiceID: "svc-prod-web", ServiceName: "shop-prod-api-web"},
+				{Workload: wDB, ServiceID: "svc-db", ServiceName: "billing-prod-ledger-db"},
+			}
+
+			enteredImgA := make(chan struct{}, 1)
+			releaseImgA := make(chan struct{})
+			defer func() {
+				select {
+				case <-releaseImgA:
+				default:
+					close(releaseImgA)
+				}
+			}()
+
+			scanner := newFakeScanner()
+			scanner.setHooks(nil, func(ctx context.Context, id string) ([]trivy.Finding, error) {
+				if id == imgA {
+					select {
+					case enteredImgA <- struct{}{}:
+					default:
+					}
+					select {
+					case <-releaseImgA:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+					return []trivy.Finding{findingA}, nil
+				}
+				return []trivy.Finding{findingB}, nil
+			})
+
+			w := &Worker{
+				Config:   trivy.Config{Hour: 2},
+				Server:   "agent",
+				NodeID:   "node-agent",
+				Location: time.UTC,
+				Inventory: Inventory{
+					Docker: docker,
+					Ownership: func(context.Context) (trivy.Ownership, error) {
+						ownerMu.Lock()
+						owners := slices.Clone(currentOwners)
+						ownerMu.Unlock()
+						return trivy.Ownership{Server: "agent", NodeID: "node-agent", Owners: owners}, nil
+					},
+				},
+				Scanner: scanner,
+				Dir:     dir,
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			done := startWorker(ctx, w)
+			defer func() {
+				cancel()
+				select {
+				case <-releaseImgA:
+				default:
+					close(releaseImgA)
+				}
+				awaitDone(t, done, time.Hour, "worker exit")
+			}()
+
+			awaitSignal(t, enteredImgA, 48*time.Hour, "imgA scan entry")
+
+			// While imgA is being scanned, wProdWeb stops running imgA and a new owner
+			// wStgWeb starts running imgA; wDB stays unchanged on imgB.
+			docker.resetContainers()
+			docker.addRunning("ctr-stg-1", "app:staging", imgA,
+				swarmLabels("svc-stg-web", "shop-staging-api-web", "task-s1", "shop", "staging", "api", "web"))
+			docker.addRunning("ctr-db-1", "postgres:17", imgB,
+				swarmLabels("svc-db", "billing-prod-ledger-db", "task-d1", "billing", "prod", "ledger", "db"))
+			ownerMu.Lock()
+			currentOwners = []trivy.Owner{
+				{Workload: wStgWeb, ServiceID: "svc-stg-web", ServiceName: "shop-staging-api-web"},
+				{Workload: wDB, ServiceID: "svc-db", ServiceName: "billing-prod-ledger-db"},
+			}
+			ownerMu.Unlock()
+
+			close(releaseImgA)
+			synctest.Wait()
+
+			checkReconciled := func(label string, r trivy.Report) {
+				t.Helper()
+				if r.Status != trivy.Succeeded {
+					t.Fatalf("%s Status = %q (reason %q), want succeeded", label, r.Status, r.Reason)
+				}
+				if len(r.Images) != 1 || r.Images[0].ID != imgB || !slices.Equal(r.Images[0].Owners, []trivy.Workload{wDB}) || !slices.Equal(r.Images[0].Findings, []trivy.Finding{findingB}) {
+					t.Fatalf("%s Images = %+v, want only unchanged imgB for wDB (new owner wStgWeb must get no findings)", label, r.Images)
+				}
+				for _, im := range r.Images {
+					if slices.Contains(im.Owners, wStgWeb) {
+						t.Fatalf("%s unexpectedly transferred findings to new owner %+v", label, wStgWeb)
+					}
+				}
+			}
+
+			checkReconciled("Snapshot", w.Snapshot())
+			rec, err := loadRecord(dir, trivy.Now())
+			if err != nil {
+				t.Fatalf("loadRecord() error = %v", err)
+			}
+			checkReconciled("persisted record", rec.Report)
+		})
+	})
+
+	t.Run("second_inventory_read_fails_preserves_prior_findings", func(t *testing.T) {
+		dir := t.TempDir()
+		synctest.Test(t, func(t *testing.T) {
+			docker := newSyncDocker()
+			docker.addRunning("ctr-prod-1", "app:v1", imgA,
+				swarmLabels("svc-prod-web", "shop-prod-api-web", "task-p1", "shop", "prod", "api", "web"))
+			docker.addRunning("ctr-db-1", "postgres:17", imgB,
+				swarmLabels("svc-db", "billing-prod-ledger-db", "task-d1", "billing", "prod", "ledger", "db"))
+
+			inv := Inventory{
+				Docker: docker,
+				Ownership: func(context.Context) (trivy.Ownership, error) {
+					return trivy.Ownership{
+						Server: "agent",
+						NodeID: "node-agent",
+						Owners: []trivy.Owner{
+							{Workload: wProdWeb, ServiceID: "svc-prod-web", ServiceName: "shop-prod-api-web"},
+							{Workload: wDB, ServiceID: "svc-db", ServiceName: "billing-prod-ledger-db"},
+						},
+					}, nil
+				},
+			}
+
+			// Day 1: establish prior findings for imgA and imgB.
+			day1, err := trivy.Next(2, time.UTC, trivy.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := trivy.WaitUntil(context.Background(), day1); err != nil {
+				t.Fatal(err)
+			}
+			day1Scanner := newFakeScanner()
+			day1Scanner.setFindings(imgA, []trivy.Finding{findingA})
+			day1Scanner.setFindings(imgB, []trivy.Finding{findingB})
+			w1 := &Worker{
+				Config:    trivy.Config{Hour: 2},
+				Server:    "agent",
+				NodeID:    "node-agent",
+				Location:  time.UTC,
+				Inventory: inv,
+				Scanner:   day1Scanner,
+				Dir:       dir,
+			}
+			if err := w1.runSlot(context.Background(), day1); err != nil {
+				t.Fatalf("day 1 runSlot() error = %v", err)
+			}
+			prior := w1.Snapshot()
+
+			// Day 2: pre-scan inventory and clean scans succeed, then the post-scan
+			// (second) inventory read fails. Prior findings must be preserved.
+			day2 := day1.Add(24 * time.Hour)
+			if err := trivy.WaitUntil(context.Background(), day2); err != nil {
+				t.Fatal(err)
+			}
+			docker.setFailListOnCall(2, errors.New("docker daemon unavailable during post-scan check"))
+			day2Scanner := newFakeScanner()
+			w2 := &Worker{
+				Config:    trivy.Config{Hour: 2},
+				Server:    "agent",
+				NodeID:    "node-agent",
+				Location:  time.UTC,
+				Inventory: inv,
+				Scanner:   day2Scanner,
+				Dir:       dir,
+			}
+			if err := w2.runSlot(context.Background(), day2); err == nil {
+				t.Fatal("day 2 runSlot() succeeded when second inventory read failed, want error")
+			}
+
+			checkPreserved := func(label string, r trivy.Report) {
+				t.Helper()
+				if r.Status != trivy.Failed || r.Reason != ReasonInventory {
+					t.Fatalf("%s = (status=%q reason=%q), want (failed %q)", label, r.Status, r.Reason, ReasonInventory)
+				}
+				if !r.LastSuccess.Equal(prior.LastSuccess) || len(r.Images) != 2 {
+					t.Fatalf("%s did not preserve prior success: last=%s images=%d", label, r.LastSuccess, len(r.Images))
+				}
+				if !slices.Equal(r.Images[0].Findings, []trivy.Finding{findingA}) || !slices.Equal(r.Images[1].Findings, []trivy.Finding{findingB}) {
+					t.Fatalf("%s Findings = (%+v, %+v), want preserved prior findings", label, r.Images[0].Findings, r.Images[1].Findings)
+				}
+				if err := trivy.ValidateReport(r, trivy.Now()); err != nil {
+					t.Fatalf("%s ValidateReport() = %v", label, err)
+				}
+			}
+
+			checkPreserved("Snapshot", w2.Snapshot())
+			rec, err := loadRecord(dir, trivy.Now())
+			if err != nil {
+				t.Fatalf("loadRecord() error = %v", err)
+			}
+			checkPreserved("persisted record", rec.Report)
+		})
 	})
 }
