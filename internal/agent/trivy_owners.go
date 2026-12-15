@@ -139,14 +139,14 @@ func (h *Host) trivyOwnership(ctx context.Context) ownershipRead {
 					read.Gaps = append(read.Gaps, trivy.Gap{Workload: w, Reason: "service inspection failed"})
 					continue
 				}
-				if live.ID != b.ServiceID {
+				var spec *struct{ Name string }
+				if live.ID == "" || len(live.Spec) == 0 || json.Unmarshal(live.Spec, &spec) != nil || spec == nil || spec.Name == "" || spec.Name != b.Name {
+					read.Complete = false
+					read.Gaps = append(read.Gaps, trivy.Gap{Workload: w, Reason: "service inspection failed"})
 					continue
 				}
-				if len(live.Spec) > 0 {
-					var spec struct{ Name string }
-					if json.Unmarshal(live.Spec, &spec) != nil || (spec.Name != "" && spec.Name != b.Name) {
-						continue
-					}
+				if live.ID != b.ServiceID {
+					continue
 				}
 				swarmOwners = append(swarmOwners, trivy.Owner{
 					Workload:    w,

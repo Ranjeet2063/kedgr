@@ -467,3 +467,75 @@ func TestComposeOwnershipUsesAppliedPlacementWithoutRemoteHost(t *testing.T) {
 		}
 	})
 }
+
+func TestTrivyOwnershipServiceInspectIdentity(t *testing.T) {
+	id := scope.ID{Project: "shop", Environment: "prod"}
+	wantWorkload := trivy.Workload{Project: "shop", Environment: "prod", App: "api", Role: "web", Kind: "image"}
+	manifestJSON := `{
+		"project": "shop",
+		"network": "overlay",
+		"apps": {
+			"api": {"kind": "image", "image": "example/api:v1"}
+		}
+	}`
+	binding := []state.Binding{
+		{App: "api", Role: "web", Unit: 1, Name: "shop-prod-api-web", ServiceID: "svc-1"},
+	}
+
+	incompleteCases := []struct {
+		name string
+		snap engine.ServiceSnapshot
+	}{
+		{name: "missing_spec", snap: engine.ServiceSnapshot{ID: "svc-1"}},
+		{name: "null_spec", snap: engine.ServiceSnapshot{ID: "svc-1", Spec: json.RawMessage("null")}},
+		{name: "empty_spec_object", snap: engine.ServiceSnapshot{ID: "svc-1", Spec: json.RawMessage("{}")}},
+		{name: "empty_spec_name", snap: engine.ServiceSnapshot{ID: "svc-1", Spec: json.RawMessage(`{"Name":""}`)}},
+		{name: "empty_live_id", snap: engine.ServiceSnapshot{ID: "", Spec: json.RawMessage(`{"Name":"shop-prod-api-web"}`)}},
+		{name: "mismatched_spec_name", snap: engine.ServiceSnapshot{ID: "svc-1", Spec: json.RawMessage(`{"Name":"other-service"}`)}},
+	}
+
+	for _, tc := range incompleteCases {
+		t.Run("incomplete_"+tc.name, func(t *testing.T) {
+			cl := &trivyOwnersCluster{
+				nodes:    []engine.Node{{ID: "n1", Hostname: "box", Role: "manager", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "box"}}},
+				services: map[string]engine.ServiceSnapshot{"shop-prod-api-web": tc.snap},
+			}
+			h, _ := openTrivyOwnersHost(t, id, cl, &trivyLocalHost{nodeID: "n1"}, nil, nil)
+			recordStoredReleases(t, h.runtimes[id].deployment.Store, "r1", manifestJSON, binding)
+
+			read := h.trivyOwnership(context.Background())
+			if read.Complete {
+				t.Fatalf("Complete = true for %s, want false", tc.name)
+			}
+			if len(read.Servers["n1"].Ownership.Owners) != 0 {
+				t.Fatalf("owners = %+v for %s, want empty", read.Servers["n1"].Ownership.Owners, tc.name)
+			}
+			wantGap := trivy.Gap{Workload: wantWorkload, Reason: "service inspection failed"}
+			if !slices.Contains(read.Gaps, wantGap) {
+				t.Fatalf("Gaps = %+v for %s, want %+v", read.Gaps, tc.name, wantGap)
+			}
+		})
+	}
+
+	t.Run("confirmed_replacement", func(t *testing.T) {
+		cl := &trivyOwnersCluster{
+			nodes: []engine.Node{{ID: "n1", Hostname: "box", Role: "manager", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "box"}}},
+			services: map[string]engine.ServiceSnapshot{
+				"shop-prod-api-web": serviceSnap("svc-replaced", "shop-prod-api-web"),
+			},
+		}
+		h, _ := openTrivyOwnersHost(t, id, cl, &trivyLocalHost{nodeID: "n1"}, nil, nil)
+		recordStoredReleases(t, h.runtimes[id].deployment.Store, "r1", manifestJSON, binding)
+
+		read := h.trivyOwnership(context.Background())
+		if !read.Complete {
+			t.Fatalf("Complete = false for confirmed replacement, want true (gaps=%+v)", read.Gaps)
+		}
+		if len(read.Gaps) != 0 {
+			t.Fatalf("Gaps = %+v for confirmed replacement, want empty", read.Gaps)
+		}
+		if len(read.Servers["n1"].Ownership.Owners) != 0 {
+			t.Fatalf("owners = %+v for confirmed replacement, want empty", read.Servers["n1"].Ownership.Owners)
+		}
+	})
+}

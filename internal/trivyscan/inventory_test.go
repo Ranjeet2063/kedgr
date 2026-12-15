@@ -153,7 +153,7 @@ func TestInventoryScopesSharedRunningImages(t *testing.T) {
 	docker.addRunning("ctr-cmp-app", "registry.example/app:v1", imgA,
 		composeLabels("custom-billing-stack", "app", "False"))
 	docker.addRunning("ctr-cmp-db", "postgres:17-alpine", imgB,
-		composeLabels("custom-billing-stack", "db", "false"))
+		composeLabels("custom-billing-stack", "db", ""))
 
 	wProdWeb := trivy.Workload{Project: "shop", Environment: "prod", App: "api", Role: "web", Kind: "image"}
 	wStgWeb := trivy.Workload{Project: "shop", Environment: "staging", App: "api", Role: "web", Kind: "image"}
@@ -273,6 +273,18 @@ func TestInventoryExcludesHelpersOneOffsAndForeignBindings(t *testing.T) {
 	// Compose container with malformed oneoff label (must not assume eligibility).
 	docker.addRunning("ctr-cmp-bad-oneoff", "postgres:17", imgB,
 		composeLabels("shop-prod-db", "pg", "maybe"))
+	// Compose container with explicitly empty oneoff label set directly (must be refused as malformed).
+	docker.addRunning("ctr-cmp-empty-oneoff", "postgres:17", imgB, map[string]string{
+		"com.docker.compose.project": "shop-prod-db",
+		"com.docker.compose.service": "pg",
+		"com.docker.compose.oneoff":  "",
+	})
+	// Compose container with lowercase "false" oneoff label (not the explicit "False" Compose writes).
+	docker.addRunning("ctr-cmp-lower-oneoff", "postgres:17", imgB, map[string]string{
+		"com.docker.compose.project": "shop-prod-db",
+		"com.docker.compose.service": "pg",
+		"com.docker.compose.oneoff":  "false",
+	})
 	// Compose container on an uncommitted Compose directory.
 	docker.addRunning("ctr-cmp-uncommitted", "redis:7", imgB,
 		composeLabels("shop-prod-cache", "redis", "False"))

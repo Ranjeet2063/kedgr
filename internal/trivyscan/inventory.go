@@ -260,7 +260,7 @@ func matchContainer(labels map[string]string, swarmByID, composeByProject map[st
 		if !dockername.Valid(svc) || (owner.Workload.Role != "" && owner.Workload.Role != svc) {
 			return trivy.Workload{}, false
 		}
-		if oneOff, has := labels["com.docker.compose.oneoff"]; has && oneOff != "" && oneOff != "False" && oneOff != "false" {
+		if oneOff, has := labels["com.docker.compose.oneoff"]; has && oneOff != "False" {
 			return trivy.Workload{}, false
 		}
 		if !consistentKedgrLabels(labels, owner.Workload, false) {
