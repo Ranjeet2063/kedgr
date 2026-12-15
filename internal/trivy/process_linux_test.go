@@ -22,6 +22,7 @@ import (
 const (
 	testPrioProbeSentinel      = "__kedgr_test_prio_probe"
 	testPrioGrandchildSentinel = "__kedgr_test_prio_grandchild"
+	testFakeTrivySentinel      = "__kedgr_test_fake_trivy"
 )
 
 type testPrioSnapshot struct {
@@ -112,6 +113,14 @@ func TestMain(m *testing.M) {
 				fmt.Fprintf(os.Stderr, "grandchild decode: %v\n", err)
 				os.Exit(1)
 			}
+			var holdFile *os.File
+			if holdPath := os.Getenv("KEDGR_TEST_HOLD_FIFO"); holdPath != "" {
+				var oerr error
+				holdFile, oerr = os.OpenFile(holdPath, os.O_RDONLY, 0)
+				if oerr != nil {
+					os.Exit(1)
+				}
+			}
 			if readyPath := os.Getenv("KEDGR_TEST_READY_FIFO"); readyPath != "" {
 				f, err := os.OpenFile(readyPath, os.O_WRONLY, 0)
 				if err != nil {
@@ -120,19 +129,17 @@ func TestMain(m *testing.M) {
 				_, _ = f.Write([]byte("1\n"))
 				_ = f.Close()
 			}
-			if holdPath := os.Getenv("KEDGR_TEST_HOLD_FIFO"); holdPath != "" {
-				f, err := os.OpenFile(holdPath, os.O_RDONLY, 0)
-				if err != nil {
-					os.Exit(1)
-				}
-				_, _ = io.ReadAll(f)
-				_ = f.Close()
+			if holdFile != nil {
+				_, _ = io.ReadAll(holdFile)
+				_ = holdFile.Close()
 			}
 			_ = json.NewEncoder(os.Stdout).Encode(map[string]testPrioSnapshot{
 				"child":      childSnap,
 				"grandchild": gcSnap,
 			})
 			os.Exit(0)
+		case testFakeTrivySentinel:
+			runFakeTrivyHelper(os.Args[2:])
 		}
 	}
 	os.Exit(m.Run())

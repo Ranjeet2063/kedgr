@@ -2,6 +2,10 @@
 
 package trivy
 
+import "context"
+
+const scannerSupported = false
+
 // Child refuses scanner child execution off Linux.
 func Child(args []string) (handled bool, code int) {
 	if len(args) == 0 || args[0] != childSentinel {
@@ -12,4 +16,8 @@ func Child(args []string) (handled bool, code int) {
 
 func setScannerPriority() error {
 	return errLinuxOnly
+}
+
+func runOSProcess(context.Context, procSpec) procResult {
+	return procResult{waitErr: errLinuxOnly}
 }

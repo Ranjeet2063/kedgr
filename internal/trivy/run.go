@@ -1,16 +1,24 @@
 package trivy
 
 import (
+	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
+
+	"kedgr/internal/fsretry"
 )
 
 const (
 	RunTimeout    = 60 * time.Minute
 	UpdateTimeout = 10 * time.Minute
 	ScanTimeout   = 15 * time.Minute
+
+	defaultWaitDelay = 5 * time.Second
+	scannerPath      = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 	childSentinel = "__kedgr_trivy_child"
 
@@ -33,6 +41,446 @@ var (
 	ErrInvalidReport = errors.New("invalid report")
 	errLinuxOnly     = errors.New("trivy scanning requires linux")
 )
+
+type Runner struct {
+	Socket string
+	Dir    string
+
+	// Test-only seams; zero values select production defaults.
+	extraEnv      []string
+	updateTimeout time.Duration
+	scanTimeout   time.Duration
+	maxStdout     int
+	maxStderr     int
+	waitDelay     time.Duration
+	runProc       func(ctx context.Context, spec procSpec) procResult
+}
+
+type procSpec struct {
+	args      []string
+	dir       string
+	env       []string
+	maxStdout int
+	maxStderr int
+	waitDelay time.Duration
+}
+
+type procResult struct {
+	stdout      []byte
+	exitCode    int
+	childStatus byte
+	overflow    bool
+	pipeTimeout bool
+	waitErr     error
+}
+
+var (
+	runGatesMu sync.Mutex
+	runGates   = map[string]chan struct{}{}
+)
+
+func acquireRunGate(ctx context.Context, dir string) (func(), error) {
+	key := filepath.Clean(dir)
+	runGatesMu.Lock()
+	gate, ok := runGates[key]
+	if !ok {
+		gate = make(chan struct{}, 1)
+		runGates[key] = gate
+	}
+	runGatesMu.Unlock()
+
+	select {
+	case gate <- struct{}{}:
+		return func() { <-gate }, nil
+	case <-ctx.Done():
+		return nil, classifyContextError(ctx)
+	}
+}
+
+func classifyContextError(ctx context.Context) error {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return context.Canceled
+	}
+	return ErrTimeout
+}
+
+// Update refreshes Trivy's vulnerability database under the runner's private
+// cache using the low-priority child path.
+func (r Runner) Update(ctx context.Context) error {
+	if !scannerSupported && r.runProc == nil {
+		return errLinuxOnly
+	}
+	if ctx.Err() != nil {
+		return classifyContextError(ctx)
+	}
+	dockerHost, err := r.dockerHost()
+	if err != nil {
+		return err
+	}
+	root, err := r.cleanRoot()
+	if err != nil {
+		return err
+	}
+	budget := r.updateTimeout
+	if budget <= 0 {
+		budget = UpdateTimeout
+	}
+	invCtx, cancel, flagDur := deriveTimeout(ctx, budget)
+	defer cancel()
+
+	args := []string{
+		"image",
+		"--download-db-only",
+		"--cache-dir", filepath.Join(root, "cache"),
+		"--docker-host", dockerHost,
+		"--config", filepath.Join(root, "trivy.yaml"),
+		"--ignorefile", filepath.Join(root, ".trivyignore"),
+		"--parallel", "1",
+		"--skip-version-check",
+		"--disable-telemetry",
+		"--timeout", flagDur.String(),
+	}
+	_, err = r.invoke(invCtx, args)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrInvocation) {
+		return ErrDatabase
+	}
+	return err
+}
+
+// Scan scans one immutable local Docker image ID through the low-priority child
+// path and parses its bounded JSON report.
+func (r Runner) Scan(ctx context.Context, id string) ([]Finding, error) {
+	if !scannerSupported && r.runProc == nil {
+		return nil, errLinuxOnly
+	}
+	if !imageDigest.MatchString(id) {
+		return nil, ErrInvalidReport
+	}
+	if ctx.Err() != nil {
+		return nil, classifyContextError(ctx)
+	}
+	dockerHost, err := r.dockerHost()
+	if err != nil {
+		return nil, err
+	}
+	root, err := r.cleanRoot()
+	if err != nil {
+		return nil, err
+	}
+	budget := r.scanTimeout
+	if budget <= 0 {
+		budget = ScanTimeout
+	}
+	invCtx, cancel, flagDur := deriveTimeout(ctx, budget)
+	defer cancel()
+
+	args := []string{
+		"image",
+		"--image-src", "docker",
+		"--scanners", "vuln",
+		"--format", "json",
+		"--exit-code", "0",
+		"--skip-db-update",
+		"--list-all-pkgs=false",
+		"--cache-dir", filepath.Join(root, "cache"),
+		"--docker-host", dockerHost,
+		"--config", filepath.Join(root, "trivy.yaml"),
+		"--ignorefile", filepath.Join(root, ".trivyignore"),
+		"--parallel", "1",
+		"--skip-version-check",
+		"--disable-telemetry",
+		"--timeout", flagDur.String(),
+		id,
+	}
+	out, err := r.invoke(invCtx, args)
+	if err != nil {
+		return nil, err
+	}
+	findings, err := ParseImage(out, id)
+	if err != nil {
+		return nil, ErrInvalidReport
+	}
+	return findings, nil
+}
+
+// CleanTemp empties the runner's private temporary directory root at worker
+// start without touching the persistent cache.
+func (r Runner) CleanTemp() error {
+	root, err := r.cleanRoot()
+	if err != nil {
+		return err
+	}
+	tmpRoot := filepath.Join(root, "tmp")
+	info, err := os.Lstat(tmpRoot)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return ErrStorage
+	}
+	entries, err := os.ReadDir(tmpRoot)
+	if err != nil {
+		return ErrStorage
+	}
+	for _, entry := range entries {
+		if err := fsretry.RemoveAll(filepath.Join(tmpRoot, entry.Name())); err != nil {
+			return ErrStorage
+		}
+	}
+	return nil
+}
+
+func (r Runner) invoke(ctx context.Context, args []string) ([]byte, error) {
+	if !scannerSupported && r.runProc == nil {
+		return nil, errLinuxOnly
+	}
+	if !validateChildArgs(args) {
+		return nil, ErrInvocation
+	}
+	root, err := r.cleanRoot()
+	if err != nil {
+		return nil, err
+	}
+	release, err := acquireRunGate(ctx, root)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	if ctx.Err() != nil {
+		return nil, classifyContextError(ctx)
+	}
+
+	paths, invTmp, err := prepareInvocationStorage(root)
+	if err != nil {
+		return nil, ErrStorage
+	}
+
+	env := []string{
+		"PATH=" + scannerPath,
+		"HOME=" + paths.home,
+		"TMPDIR=" + invTmp,
+		"DOCKER_CONFIG=" + paths.dockerConfig,
+		"XDG_CONFIG_HOME=" + paths.xdg,
+	}
+	if len(r.extraEnv) > 0 {
+		env = append(env, r.extraEnv...)
+	}
+
+	maxStdout := r.maxStdout
+	if maxStdout <= 0 {
+		maxStdout = MaxStdoutBytes
+	}
+	maxStderr := r.maxStderr
+	if maxStderr <= 0 {
+		maxStderr = MaxStderrBytes
+	}
+	waitDelay := r.waitDelay
+	if waitDelay <= 0 {
+		waitDelay = defaultWaitDelay
+	}
+
+	spec := procSpec{
+		args:      args,
+		dir:       invTmp,
+		env:       env,
+		maxStdout: maxStdout,
+		maxStderr: maxStderr,
+		waitDelay: waitDelay,
+	}
+	run := r.runProc
+	if run == nil {
+		run = runOSProcess
+	}
+	res := run(ctx, spec)
+
+	cleanupErr := fsretry.RemoveAll(invTmp)
+	if cleanupErr != nil {
+		return nil, ErrStorage
+	}
+	if res.childStatus == statusPriorityFailed {
+		return nil, ErrPriority
+	}
+	if res.childStatus == statusInvalidArgs {
+		return nil, ErrInvocation
+	}
+	if res.overflow {
+		return nil, ErrOutputLimit
+	}
+	if ctx.Err() != nil {
+		return nil, classifyContextError(ctx)
+	}
+	if res.pipeTimeout || res.childStatus == statusExecFailed || res.waitErr != nil {
+		return nil, ErrInvocation
+	}
+	return res.stdout, nil
+}
+
+type privatePaths struct {
+	cache        string
+	tmp          string
+	home         string
+	dockerConfig string
+	xdg          string
+}
+
+func prepareInvocationStorage(root string) (privatePaths, string, error) {
+	if err := ensurePrivateDir(root, true); err != nil {
+		return privatePaths{}, "", err
+	}
+	paths := privatePaths{
+		cache:        filepath.Join(root, "cache"),
+		tmp:          filepath.Join(root, "tmp"),
+		home:         filepath.Join(root, "home"),
+		dockerConfig: filepath.Join(root, "docker-config"),
+		xdg:          filepath.Join(root, "xdg"),
+	}
+	for _, d := range []string{paths.cache, paths.tmp, paths.home, paths.dockerConfig, paths.xdg} {
+		if err := ensurePrivateDir(d, false); err != nil {
+			return privatePaths{}, "", err
+		}
+	}
+	// Do not start another invocation while an earlier temporary directory remains unresolved.
+	entries, err := os.ReadDir(paths.tmp)
+	if err != nil || len(entries) > 0 {
+		return privatePaths{}, "", ErrStorage
+	}
+	for _, name := range []string{"trivy.yaml", ".trivyignore"} {
+		if err := writeEmptyPrivateFile(filepath.Join(root, name)); err != nil {
+			return privatePaths{}, "", err
+		}
+	}
+	if err := probeWritableDir(paths.cache); err != nil {
+		return privatePaths{}, "", err
+	}
+	invTmp, err := os.MkdirTemp(paths.tmp, "scan-")
+	if err != nil {
+		return privatePaths{}, "", err
+	}
+	if err := os.Chmod(invTmp, 0o700); err != nil {
+		_ = fsretry.RemoveAll(invTmp) //nolint:errcheck // chmod failure already returns ErrStorage
+		return privatePaths{}, "", err
+	}
+	if err := probeWritableDir(invTmp); err != nil {
+		_ = fsretry.RemoveAll(invTmp) //nolint:errcheck // probe failure already returns ErrStorage
+		return privatePaths{}, "", err
+	}
+	return paths, invTmp, nil
+}
+
+func ensurePrivateDir(path string, createParents bool) error {
+	info, err := os.Lstat(path)
+	if err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return ErrStorage
+		}
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return ErrStorage
+	}
+	if createParents {
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			return ErrStorage
+		}
+	} else {
+		if err := os.Mkdir(path, 0o700); err != nil {
+			return ErrStorage
+		}
+	}
+	if err := os.Chmod(path, 0o700); err != nil {
+		return ErrStorage
+	}
+	return nil
+}
+
+func writeEmptyPrivateFile(path string) error {
+	if info, err := os.Lstat(path); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return ErrStorage
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return ErrStorage
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return ErrStorage
+	}
+	if err := f.Close(); err != nil {
+		return ErrStorage
+	}
+	return nil
+}
+
+func probeWritableDir(dir string) error {
+	f, err := os.CreateTemp(dir, ".kedgr-probe-")
+	if err != nil {
+		return ErrStorage
+	}
+	name := f.Name()
+	if _, err := f.Write([]byte("1")); err != nil {
+		_ = f.Close()            //nolint:errcheck // write failure already returns ErrStorage
+		_ = fsretry.Remove(name) //nolint:errcheck // write failure already returns ErrStorage
+		return ErrStorage
+	}
+	if err := f.Close(); err != nil {
+		_ = fsretry.Remove(name) //nolint:errcheck // close failure already returns ErrStorage
+		return ErrStorage
+	}
+	if err := fsretry.Remove(name); err != nil {
+		return ErrStorage
+	}
+	return nil
+}
+
+func (r Runner) cleanRoot() (string, error) {
+	if r.Dir == "" {
+		return "", ErrStorage
+	}
+	root := filepath.Clean(r.Dir)
+	if !validAbsPath(root) {
+		return "", ErrStorage
+	}
+	return root, nil
+}
+
+func (r Runner) dockerHost() (string, error) {
+	if r.Socket == "" {
+		return "", ErrInvocation
+	}
+	uri := r.Socket
+	if !strings.HasPrefix(uri, "unix://") {
+		uri = "unix://" + uri
+	}
+	if !validUnixSocketURI(uri) {
+		return "", ErrInvocation
+	}
+	return uri, nil
+}
+
+func deriveTimeout(ctx context.Context, budget time.Duration) (context.Context, context.CancelFunc, time.Duration) {
+	effective := budget
+	if deadline, ok := ctx.Deadline(); ok {
+		if remaining := time.Until(deadline); remaining < effective {
+			effective = remaining
+		}
+	}
+	if effective <= 0 {
+		effective = time.Nanosecond
+	}
+	flagDur := effective.Truncate(time.Second)
+	if flagDur < time.Second {
+		flagDur = time.Second
+	}
+	if flagDur > RunTimeout {
+		flagDur = RunTimeout
+	}
+	invCtx, cancel := context.WithTimeout(ctx, effective)
+	return invCtx, cancel, flagDur
+}
 
 func validAbsPath(p string) bool {
 	return p != "" && filepath.IsAbs(p) && filepath.Clean(p) == p && validText(p, 4096, false)
