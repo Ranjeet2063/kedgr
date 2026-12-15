@@ -17,6 +17,7 @@ import (
 
 	"kedgr/internal/agent"
 	"kedgr/internal/scope"
+	"kedgr/internal/trivy"
 )
 
 // agentWants are the owner and mode the agent insists on, as the probe's stat prints them.
@@ -502,6 +503,11 @@ func (s *Session) clusterConfig() agent.ClusterConfig {
 	if s.Opts.ClusterAlertsGiven {
 		cfg.Alerts = s.Opts.ClusterAlerts
 	}
+	if s.trivyResolved {
+		cfg.Trivy = cloneTrivyConfig(s.trivyConfig)
+	} else if resolved, err := ResolveTrivy(cfg.Trivy, s.Opts.Trivy); err == nil {
+		cfg.Trivy = resolved
+	}
 	return cfg
 }
 
@@ -527,6 +533,17 @@ func (s *Session) ClusterAlertSecretNames() []string {
 
 // desiredFile keeps every other hosted environment and updates this one.
 func (s *Session) desiredFile(f *Facts) (agent.File, error) {
+	if !s.trivyResolved {
+		var prev *trivy.Config
+		if s.existing != nil {
+			prev = s.existing.Cluster.Trivy
+		}
+		resolved, err := ResolveTrivy(prev, s.Opts.Trivy)
+		if err != nil {
+			return agent.File{}, err
+		}
+		s.trivyConfig, s.trivyResolved = resolved, true
+	}
 	var file agent.File
 	if s.existing != nil {
 		file = *s.existing

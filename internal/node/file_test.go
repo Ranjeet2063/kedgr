@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"kedgr/internal/nodeproto"
+	"kedgr/internal/trivy"
 )
 
 var testDigest = nodeproto.TokenDigest([]byte("node token"))
@@ -53,5 +54,37 @@ func TestNodeFileIsStrict(t *testing.T) {
 	}
 	if _, err := LoadFile(filepath.Join(t.TempDir(), "absent.json")); err == nil {
 		t.Error("an absent file loaded")
+	}
+}
+
+func TestNodeFileTrivyAndServer(t *testing.T) {
+	f, err := LoadFile(writeNodeFile(t, `{"listen":"10.0.0.5:7711","token_digest":"`+testDigest+`","server":"api1","trivy":{"hour":0}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Server != "api1" || f.Trivy == nil || f.Trivy.Hour != 0 {
+		t.Fatalf("loaded %+v", f)
+	}
+	if _, err := ParseFile([]byte(`{"listen":"10.0.0.5:7711","token_digest":"` + testDigest + `","server":"api1","trivy":{"hour":23}}`)); err != nil {
+		t.Fatalf("ParseFile valid: %v", err)
+	}
+	for name, content := range map[string]string{
+		"empty trivy":   `{"listen":"10.0.0.5:7711","token_digest":"` + testDigest + `","trivy":{}}`,
+		"null hour":     `{"listen":"10.0.0.5:7711","token_digest":"` + testDigest + `","trivy":{"hour":null}}`,
+		"invalid hour":  `{"listen":"10.0.0.5:7711","token_digest":"` + testDigest + `","trivy":{"hour":24}}`,
+		"invalid server": `{"listen":"10.0.0.5:7711","token_digest":"` + testDigest + `","server":"Bad Name"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got, err := LoadFile(writeNodeFile(t, content)); err == nil {
+				t.Errorf("LoadFile accepted %s: %+v", name, got)
+			}
+			if got, err := ParseFile([]byte(content)); err == nil {
+				t.Errorf("ParseFile accepted %s: %+v", name, got)
+			}
+		})
+	}
+	bad := File{Listen: "10.0.0.5:7711", DockerSocket: DefaultDockerSocket, TokenDigest: testDigest, Trivy: &trivy.Config{Hour: 24}}
+	if err := bad.Validate(); err == nil {
+		t.Fatal("Validate accepted trivy hour 24")
 	}
 }

@@ -19,6 +19,7 @@ import (
 	"kedgr/internal/credstore"
 	"kedgr/internal/engine"
 	"kedgr/internal/keywrap"
+	"kedgr/internal/trivy"
 )
 
 // Statuses of a step.
@@ -77,8 +78,11 @@ type Options struct {
 	CheckAgentProtocol bool
 	Protected          bool
 	NoInstallDocker    bool
-	ClusterAlertsGiven bool
-	ClusterAlerts      *agent.ClusterAlerts
+	ClusterAlertsGiven  bool
+	ClusterAlerts       *agent.ClusterAlerts
+	Trivy               TrivyChoice
+	TrivyFromAgent      *trivy.Config
+	TrivyFromAgentGiven bool
 
 	Binary  string // --binary: the Linux build of Kedgr to install instead of this CLI or the release
 	KeyFile string // --key-file: the saved encryption key to install
@@ -214,6 +218,9 @@ type Session struct {
 	leaveWorkerActive    bool        // true when the leaving server is still active in this Swarm
 	// buildMismatch holds both Docker builds when this run's preflight saw that this server and the agent's server differ.
 	buildMismatch *struct{ own, agent DockerBuild }
+
+	trivyResolved bool
+	trivyConfig   *trivy.Config
 }
 
 // StepResult is what a step reported.
@@ -396,6 +403,9 @@ func checkStep(ctx context.Context, s *Session) (string, string, error) {
 		return "", "", fmt.Errorf("unsupported CPU architecture %s: Kedgr supports x86_64 and aarch64", orUnknown(clean(f.Arch)))
 	}
 	if err := s.resolveListen(ctx, f); err != nil {
+		return "", "", err
+	}
+	if _, err := s.resolveTrivy(ctx); err != nil {
 		return "", "", err
 	}
 	cfg, err := s.desiredFile(f)
