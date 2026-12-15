@@ -23,7 +23,7 @@ var ErrTrivyUnsupported = errors.New("server runs an older kedgr node without Tr
 
 // trivyClockSkew is the single fixed clock-skew allowance between the agent and
 // a remote node when checking response timestamps against the scanner clock.
-const trivyClockSkew = 30 * time.Second
+const trivyClockSkew = trivy.ClockSkew
 
 var (
 	errInvalidTrivyOwnership = errors.New("invalid trivy ownership")

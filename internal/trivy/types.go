@@ -119,6 +119,10 @@ const (
 	MaxSampleFindings    = 3
 )
 
+// ClockSkew is the single fixed clock-skew allowance between the agent and a
+// remote node when validating scanner report and inventory timestamps.
+const ClockSkew = 30 * time.Second
+
 var (
 	errHour        = errors.New("trivy hour must be a decimal hour from 0 to 23")
 	errConfig      = errors.New("invalid trivy configuration")

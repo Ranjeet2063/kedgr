@@ -49,6 +49,10 @@ type trivyCollector struct {
 	onCollect    func()
 }
 
+func trivyValidationNow(now time.Time) time.Time {
+	return now.Add(trivy.ClockSkew)
+}
+
 func trivyDataDir(clusterStateDir string) string {
 	cleaned := filepath.Clean(clusterStateDir)
 	parent := filepath.Dir(cleaned)
@@ -108,7 +112,7 @@ func (h *Host) initTrivy(ctx context.Context) {
 		cancelLoad()
 		switch {
 		case err == nil:
-			cp, decErr := trivy.DecodeCheckpoint(data, now)
+			cp, decErr := trivy.DecodeCheckpoint(data, trivyValidationNow(now))
 			if decErr == nil {
 				col.current = cloneCheckpoint(cp)
 				col.hasCurrent = true
@@ -523,12 +527,13 @@ func (c *trivyCollector) collect(ctx context.Context) {
 	}
 
 	now := trivy.Now().UTC()
+	validNow := trivyValidationNow(now)
 	next, err := trivy.Merge(prevForMerge, trivy.Evidence{
 		Servers:           observations,
 		Owners:            owners,
 		Gaps:              read.Gaps,
 		OwnershipComplete: read.Complete,
-	}, now)
+	}, validNow)
 	if err != nil {
 		c.logWarn(ctx, "trivy merge failed")
 		return
@@ -538,7 +543,7 @@ func (c *trivyCollector) collect(ctx context.Context) {
 		c.logWarn(ctx, "trivy checkpoint invalid")
 		return
 	}
-	if _, err := trivy.DecodeCheckpoint(encoded, now); err != nil {
+	if _, err := trivy.DecodeCheckpoint(encoded, validNow); err != nil {
 		c.logWarn(ctx, "trivy checkpoint invalid")
 		return
 	}

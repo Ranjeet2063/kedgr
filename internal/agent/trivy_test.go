@@ -1716,3 +1716,293 @@ func TestBlockedScannerDoesNotDelayDeployOrChecks(t *testing.T) {
 		}
 	})
 }
+
+func TestCollectorAcceptsNodeClockAheadWithinSkew(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		env := scope.ID{Project: "shop", Environment: "prod"}
+		_, f := hostedFile(t, env)
+		hour := trivy.Hour((trivy.Now().UTC().Hour() + 1) % 24)
+		f.Server = "box"
+		f.Cluster.Trivy = &trivy.Config{Hour: hour}
+
+		const (
+			localID  = "node1aaaaaaaaaaaaaaaaaaaa"
+			remoteID = "node2bbbbbbbbbbbbbbbbbbbb"
+		)
+		local := newTrivySyncHost(localID)
+		local.setRunning("ctr-local", trivyImgA, swarmLabels(env, "api", "web", "svc-web", "shop-prod-api-web", "task-1"))
+
+		// Serve a remote protocol-3 node whose clock is 5 seconds ahead of the agent's clock.
+		remoteToken := []byte("skew-node-token")
+		remoteLn := newPipeListener()
+		wWorker := nodeproto.TrivyWorkload{Project: "shop", Environment: "prod", App: "api", Role: "worker", Kind: "image"}
+		remoteSrv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case nodeproto.HelloPath:
+				_ = json.NewEncoder(w).Encode(nodeproto.Hello{Protocol: nodeproto.Protocol, NodeID: remoteID})
+			case nodeproto.TrivyPath:
+				nodeNow := trivy.Now().UTC().Add(5 * time.Second)
+				resp := nodeproto.TrivyResponse{
+					Report: nodeproto.TrivyReport{
+						Version:     1,
+						Server:      "worker1",
+						NodeID:      remoteID,
+						Slot:        nodeNow,
+						Finished:    nodeNow,
+						Next:        nodeNow.Add(24 * time.Hour),
+						LastSuccess: nodeNow,
+						Status:      string(trivy.Succeeded),
+						Images: []nodeproto.TrivyImage{
+							{
+								ID:       trivyImgB,
+								Owners:   []nodeproto.TrivyWorkload{wWorker},
+								Findings: []nodeproto.TrivyFinding{},
+							},
+						},
+					},
+					Inventory: nodeproto.TrivyInventory{
+						Server:     "worker1",
+						NodeID:     remoteID,
+						ObservedAt: nodeNow,
+						Pairs: []nodeproto.TrivyPair{
+							{Workload: wWorker, ImageID: trivyImgB},
+						},
+					},
+				}
+				_ = json.NewEncoder(w).Encode(resp)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})}
+		remoteSrvDone := make(chan struct{})
+		go func() {
+			defer close(remoteSrvDone)
+			_ = remoteSrv.Serve(remoteLn)
+		}()
+		defer func() {
+			_ = remoteSrv.Close()
+			_ = remoteLn.Close()
+			<-remoteSrvDone
+		}()
+
+		cl := &trivyTestCluster{
+			nodes: []engine.Node{
+				{ID: localID, Hostname: "box", Role: "manager", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "box"}},
+				{ID: remoteID, Hostname: "worker1", Role: "worker", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "worker1"}},
+			},
+			services: map[string]engine.ServiceSnapshot{
+				"shop-prod-api-web":    serviceSnap("svc-web", "shop-prod-api-web"),
+				"shop-prod-api-worker": serviceSnap("svc-worker", "shop-prod-api-worker"),
+			},
+		}
+		hs1, err := engine.HostsOf("box", map[string]engine.Host{"box": local})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hs1.RegisterForTest(engine.Remote{NodeID: remoteID, Address: netip.MustParseAddrPort("127.0.0.1:7711"), Token: remoteToken}, remoteLn.dial)
+		sh1 := Shared{Engine: engine.Assemble(cl, hs1)}
+
+		h1, err := Open(sh1, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		manifestJSON := `{"project":"shop","network":"overlay","apps":{"api":{"kind":"image","image":"example/api:v1"}}}`
+		recordStoredReleases(t, h1.runtimes[env].deployment.Store, "r1", manifestJSON, []state.Binding{
+			{App: "api", Role: "web", Unit: 1, Name: "shop-prod-api-web", ServiceID: "svc-web"},
+			{App: "api", Role: "worker", Unit: 1, Name: "shop-prod-api-worker", ServiceID: "svc-worker"},
+		})
+
+		h1.trivyScanner = newTrivyFakeScanner()
+		h1.trivyLocation = time.UTC
+		h1.initTrivy(context.Background())
+
+		wCtx, cancelW := context.WithCancel(context.Background())
+		wDone := make(chan struct{})
+		go func() {
+			defer close(wDone)
+			h1.trivyCol.local.Run(wCtx)
+		}()
+
+		nextSlot, err := trivy.Next(hour, time.UTC, trivy.Now())
+		if err != nil {
+			cancelW()
+			<-wDone
+			h1.Close()
+			t.Fatal(err)
+		}
+		if err := trivy.WaitUntil(context.Background(), nextSlot); err != nil {
+			cancelW()
+			<-wDone
+			h1.Close()
+			t.Fatal(err)
+		}
+		synctest.Wait()
+
+		h1.trivyCol.collect(context.Background())
+		snap := h1.trivyCol.snapshot()
+		covRemote, ok := findCoverage(snap, remoteID)
+		if !ok || covRemote.Status != trivy.Succeeded {
+			cancelW()
+			<-wDone
+			h1.Close()
+			t.Fatalf("remote +5s clock skew coverage = %+v (ok=%t), want succeeded", covRemote, ok)
+		}
+		wDom := trivy.Workload{Project: "shop", Environment: "prod", App: "api", Role: "worker", Kind: "image"}
+		if a, ok := findAssessment(snap, wDom); !ok || !a.Complete || a.Severity() != "ok" {
+			cancelW()
+			<-wDone
+			h1.Close()
+			t.Fatalf("remote +5s clock skew assessment = %+v (ok=%t), want complete ok", a, ok)
+		}
+		cancelW()
+		<-wDone
+		h1.Close()
+
+		// Reopening immediately (still 5s behind the remote node's committed timestamp) must decode the checkpoint cleanly.
+		hs2, err := engine.HostsOf("box", map[string]engine.Host{"box": local})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hs2.RegisterForTest(engine.Remote{NodeID: remoteID, Address: netip.MustParseAddrPort("127.0.0.1:7711"), Token: remoteToken}, remoteLn.dial)
+		h2, err := Open(Shared{Engine: engine.Assemble(cl, hs2)}, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h2.Close()
+		h2.trivyScanner = newTrivyFakeScanner()
+		h2.trivyLocation = time.UTC
+		h2.initTrivy(context.Background())
+		snap2 := h2.trivyCol.snapshot()
+		if cov, ok := findCoverage(snap2, remoteID); !ok || cov.Status != trivy.Succeeded {
+			t.Fatalf("reopened +5s clock skew coverage = %+v (ok=%t), want succeeded", cov, ok)
+		}
+		if h2.trivyCol.storageFail {
+			t.Fatal("reopened +5s clock skew checkpoint triggered storageFail")
+		}
+	})
+}
+
+func TestCollectorMalformedCheckpointGivesStorageWarningAndNeverClean(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		env := scope.ID{Project: "shop", Environment: "prod"}
+		sh, f := hostedFile(t, env)
+		hour := trivy.Hour((trivy.Now().UTC().Hour() + 1) % 24)
+		f.Server = "box"
+		f.Cluster.Trivy = &trivy.Config{Hour: hour}
+
+		const localID = "node1aaaaaaaaaaaaaaaaaaaa"
+		local := newTrivySyncHost(localID)
+		local.setRunning("ctr-local", trivyImgA, swarmLabels(env, "api", "web", "svc-web", "shop-prod-api-web", "task-1"))
+
+		cl := &trivyTestCluster{
+			nodes:    []engine.Node{{ID: localID, Hostname: "box", Role: "manager", State: "ready", Availability: "active", Labels: map[string]string{"kedgr.server": "box"}}},
+			services: map[string]engine.ServiceSnapshot{"shop-prod-api-web": serviceSnap("svc-web", "shop-prod-api-web")},
+		}
+		hs, err := engine.HostsOf("box", map[string]engine.Host{"box": local})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sh.Engine = engine.Assemble(cl, hs)
+
+		scanner := newTrivyFakeScanner()
+		scanner.setFindings(trivyImgA, []trivy.Finding{}) // clean
+
+		// Phase 1: run a clean scan so host state.json on disk has a clean report, then close.
+		h1, err := Open(sh, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		manifestJSON := `{"project":"shop","network":"overlay","apps":{"api":{"kind":"image","image":"example/api:v1"}}}`
+		recordStoredReleases(t, h1.runtimes[env].deployment.Store, "r1", manifestJSON, []state.Binding{
+			{App: "api", Role: "web", Unit: 1, Name: "shop-prod-api-web", ServiceID: "svc-web"},
+		})
+		// Seed a failing check record in the environment store.
+		failingCheck := state.CheckState{Name: "vulnerabilities:api/web", State: "critical", Detail: "1 critical"}
+		if err := h1.runtimes[env].deployment.Store.PutCheck(context.Background(), failingCheck); err != nil {
+			h1.Close()
+			t.Fatal(err)
+		}
+		h1.trivyScanner = scanner
+		h1.trivyLocation = time.UTC
+		h1.initTrivy(context.Background())
+
+		wCtx1, cancelW1 := context.WithCancel(context.Background())
+		wDone1 := make(chan struct{})
+		go func() {
+			defer close(wDone1)
+			h1.trivyCol.local.Run(wCtx1)
+		}()
+		slot1, err := trivy.Next(hour, time.UTC, trivy.Now())
+		if err != nil {
+			cancelW1()
+			<-wDone1
+			h1.Close()
+			t.Fatal(err)
+		}
+		if err := trivy.WaitUntil(context.Background(), slot1); err != nil {
+			cancelW1()
+			<-wDone1
+			h1.Close()
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		cancelW1()
+		<-wDone1
+
+		// Write malformed bytes into trivy_checkpoint before restarting.
+		const sentinelPayload = `{corrupt-sentinel-payload`
+		if err := h1.cluster.store.PutTrivyCheckpoint(context.Background(), []byte(sentinelPayload)); err != nil {
+			h1.Close()
+			t.Fatal(err)
+		}
+		h1.Close()
+
+		if err := trivy.WaitUntil(context.Background(), trivy.Now().Add(5*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+
+		// Phase 2: restart with malformed stored checkpoint.
+		var logBuf bytes.Buffer
+		sh2 := Shared{Engine: engine.Assemble(cl, hs), Log: testMessageLogger(func(s string) { logBuf.WriteString(s + "\n") })}
+		h2, err := Open(sh2, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h2.Close()
+		h2.trivyScanner = scanner
+		h2.trivyLocation = time.UTC
+		h2.initTrivy(context.Background())
+
+		// Fixed storage warning must be surfaced without echoing the malformed payload.
+		if strings.Contains(logBuf.String(), sentinelPayload) {
+			t.Fatalf("log leaked malformed checkpoint payload: %q", logBuf.String())
+		}
+		snapInit := h2.trivyCol.snapshot()
+		if cov, ok := findCoverage(snapInit, localID); !ok || cov.Status != trivy.Failed || cov.Reason != trivyscan.ReasonUnavailableStorage {
+			t.Fatalf("startup snapshot coverage after corrupt checkpoint = %+v (ok=%t), want failed/unavailable storage", cov, ok)
+		}
+
+		// Persisted failing check record must remain untouched.
+		checks, err := h2.runtimes[env].deployment.Store.Checks(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		foundFailing := false
+		for _, chk := range checks {
+			if chk.Name == failingCheck.Name && chk.State == "critical" {
+				foundFailing = true
+			}
+		}
+		if !foundFailing {
+			t.Fatalf("existing failing check record lost: %+v", checks)
+		}
+
+		// Immediate collect with the old clean host state.json must NEVER yield a clean result.
+		h2.trivyCol.collect(context.Background())
+		wWeb := trivy.Workload{Project: "shop", Environment: "prod", App: "api", Role: "web", Kind: "image"}
+		if a, ok := findAssessment(h2.trivyCol.snapshot(), wWeb); !ok || a.Complete || a.Severity() == "ok" {
+			t.Fatalf("assessment after corrupt checkpoint with old clean file = %+v (ok=%t), must NOT be clean/ok", a, ok)
+		}
+	})
+}
