@@ -29,4 +29,16 @@ for scenario in 79-setup-state-rollback 94-release-skew; do
     exit 1
   fi
 done
+missing=0
+for scenario in 116-trivy 117-trivy-cluster; do
+  : > "$CALLS"
+  bash "$DIR/ci-prepare.sh" "$scenario" >/dev/null
+  if ! grep -q '^build .*berthy-fakeserver:debian12' "$CALLS"; then
+    echo "Fakeserver build missing for a shard with only $scenario" >&2
+    missing=1
+  else
+    echo "$scenario alone prepares the fakeserver image"
+  fi
+done
+[ "$missing" -eq 0 ] || exit 1
 echo 'Fakeserver build selection passed.'

@@ -3,6 +3,8 @@
 package trivy
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -55,7 +57,18 @@ func TestRealTrivySmoke(t *testing.T) {
 	}
 
 	client := realTrivyClient(t, socket)
-	id, replacement := realTrivyImages(t, client)
+	owner := fmt.Sprintf("kedgr-trivy-smoke-%d", time.Now().UnixNano())
+	before := realTrivyImageIDs(t, client)
+	t.Cleanup(func() {
+		after := realTrivyImageIDs(t, client)
+		if !slices.Equal(before, after) {
+			t.Errorf("image inventory changed: before=%v after=%v", before, after)
+		}
+		t.Logf("pre-existing image IDs preserved: before=%d after=%d equal=%t", len(before), len(after), slices.Equal(before, after))
+	})
+	id, replacement := realTrivyImages(t, client, owner)
+	realTrivyRequireOwner(t, client, id, owner)
+	realTrivyRequireOwner(t, client, replacement, owner)
 	var requestMu sync.Mutex
 	var requests []string
 	proxyPath := filepath.Join(t.TempDir(), "docker.sock")
@@ -179,16 +192,8 @@ func TestRealTrivySmoke(t *testing.T) {
 	requestMu.Lock()
 	missingRequests := slices.Clone(requests)
 	requestMu.Unlock()
-	if len(missingRequests) == 0 {
-		t.Fatal("missing image never reached Docker")
-	}
-	for _, request := range missingRequests {
-		if !strings.HasPrefix(request, "GET ") && !strings.HasPrefix(request, "HEAD ") || strings.Contains(request, "/images/create") || strings.Contains(request, "/distribution/") {
-			t.Fatalf("missing image attempted pull or remote resolution: %s", request)
-		}
-		if strings.Contains(request, "/images/") && !strings.Contains(request, missing) {
-			t.Fatalf("missing image resolved another image: %s", request)
-		}
+	if err := realTrivyMissingImageEvidence(missingRequests, missing); err != nil {
+		t.Fatal(err)
 	}
 	t.Logf("absent ID refused: %v; external HTTP requests=%d; Docker requests=%v", err, externalRequests.Load(), missingRequests)
 
@@ -259,9 +264,53 @@ func realTrivyClient(t *testing.T, socket string) *http.Client {
 	return &http.Client{Transport: transport}
 }
 
-func realTrivyImages(t *testing.T, client *http.Client) (string, string) {
+func realTrivyMissingImageEvidence(requests []string, missing string) error {
+	if len(requests) == 0 {
+		return errors.New("missing image never reached Docker")
+	}
+	inspected := false
+	for _, request := range requests {
+		if !strings.HasPrefix(request, "GET ") && !strings.HasPrefix(request, "HEAD ") || strings.Contains(request, "/images/create") || strings.Contains(request, "/distribution/") {
+			return fmt.Errorf("missing image attempted pull or remote resolution: %s", request)
+		}
+		if strings.Contains(request, "/images/") && !strings.Contains(request, missing) {
+			return fmt.Errorf("missing image resolved another image: %s", request)
+		}
+		if strings.HasPrefix(request, "GET ") && strings.HasSuffix(request, "/images/"+missing+"/json") {
+			inspected = true
+		}
+	}
+	if !inspected {
+		return errors.New("missing image ID was never inspected by Docker")
+	}
+	return nil
+}
+
+func TestRealTrivyMissingImageEvidence(t *testing.T) {
+	missing := "sha256:" + strings.Repeat("0", 64)
+	for _, tc := range []struct {
+		name     string
+		requests []string
+		valid    bool
+	}{
+		{"ping_only", []string{"HEAD /_ping"}, false},
+		{"exact_image", []string{"HEAD /_ping", "GET /v1.55/images/" + missing + "/json"}, true},
+		{"different_image", []string{"GET /images/sha256:" + strings.Repeat("1", 64) + "/json"}, false},
+		{"pull", []string{"POST /images/create?fromImage=" + missing}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := realTrivyMissingImageEvidence(tc.requests, missing); (err == nil) != tc.valid {
+				t.Fatalf("Docker evidence accepted=%t, want %t: %v", err == nil, tc.valid, err)
+			}
+		})
+	}
+}
+
+func realTrivyImageIDs(t *testing.T, client *http.Client) []string {
 	t.Helper()
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://docker/images/json", nil)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://docker/images/json?all=1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -289,8 +338,66 @@ func realTrivyImages(t *testing.T, client *http.Client) (string, string) {
 			ids = append(ids, image.ID)
 		}
 	}
-	if len(ids) < 2 {
-		t.Skip("Docker daemon needs two distinct local images; smoke never pulls")
+	slices.Sort(ids)
+	return slices.Compact(ids)
+}
+
+func realTrivyImages(t *testing.T, client *http.Client, owner string) (string, string) {
+	t.Helper()
+	// Inspect the local base before building; FROM uses its full ID and cannot pull.
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://docker/images/ubuntu:24.04/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var base struct{ ID string }
+	decodeErr := json.NewDecoder(resp.Body).Decode(&base)
+	closeErr := resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || decodeErr != nil || closeErr != nil || !imageDigest.MatchString(base.ID) {
+		t.Fatalf("smoke needs a local ubuntu:24.04 base: HTTP=%d decode=%v close=%v", resp.StatusCode, decodeErr, closeErr)
+	}
+	var ids []string
+	for variant := range 2 {
+		tag := fmt.Sprintf("%s:fixture-%d", owner, variant)
+		realTrivyRequest(t, client, http.MethodGet, "/images/"+tag+"/json", http.StatusNotFound)
+		dockerfile := fmt.Sprintf("FROM %s\nLABEL kedgr.trivy.smoke=%q kedgr.trivy.variant=%q\n", base.ID, owner, strconv.Itoa(variant))
+		var archive bytes.Buffer
+		writer := tar.NewWriter(&archive)
+		if err := writer.WriteHeader(&tar.Header{Name: "Dockerfile", Mode: 0o600, Size: int64(len(dockerfile))}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(writer, dockerfile); err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.Close(); err != nil {
+			t.Fatal(err)
+		}
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://docker/build?pull=false&rm=true&forcerm=true&t="+url.QueryEscape(tag), &archive)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/x-tar")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		closeErr := resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || readErr != nil || closeErr != nil {
+			t.Fatalf("build owned image: HTTP=%d read=%v close=%v output=%s", resp.StatusCode, readErr, closeErr, body)
+		}
+		id := realTrivyRequireOwner(t, client, tag, owner)
+		t.Cleanup(func() {
+			realTrivyRequireOwner(t, client, id, owner)
+			realTrivyRequest(t, client, http.MethodDelete, "/images/"+id, http.StatusOK)
+		})
+		ids = append(ids, id)
+	}
+	if ids[0] == ids[1] {
+		t.Fatal("owned fixture images are identical")
 	}
 	return ids[0], ids[1]
 }
@@ -311,6 +418,35 @@ func realTrivyRequest(t *testing.T, client *http.Client, method, path string, st
 	if response.StatusCode != status {
 		t.Fatalf("Docker %s %s: HTTP %d", method, path, response.StatusCode)
 	}
+}
+
+func realTrivyRequireOwner(t *testing.T, client *http.Client, id, owner string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://docker/images/"+id+"/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var image struct {
+		ID     string
+		Config struct{ Labels map[string]string }
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("inspect owned image: HTTP %d", resp.StatusCode)
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&image); err != nil {
+		t.Fatal(err)
+	}
+	if image.Config.Labels["kedgr.trivy.smoke"] != owner {
+		t.Fatalf("image %s is not owned by smoke %s", id, owner)
+	}
+	return image.ID
 }
 
 func realTrivyHash(t *testing.T, path string) string {

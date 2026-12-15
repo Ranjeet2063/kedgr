@@ -4,6 +4,7 @@ set -uo pipefail
 scenario_started=$SECONDS
 . "$(dirname "$0")/../lib.sh"
 . "$RUN/digests.env"
+export E2E_ROOT
 export FS_HOME="$RUN/trivy-cluster-home"
 export HOME="$FS_HOME"
 bash "$REPO/test/e2e/trivyfixture/self-checks.sh" || { fail "Trivy fixture self-checks" "self-check failed"; finish; }

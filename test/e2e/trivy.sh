@@ -156,14 +156,20 @@ trivy_invocation_count() {
   jq -er --arg kind "$2" --arg generation "${3:-}" '[.[] | select(($generation == "" or (.generation | tostring) == $generation) and (if $kind == "scan" then .image_id != "" elif $kind == "update" then .image_id == "" else true end))] | length' <<<"$records"
 }
 trivy_delivery_count() {
-  local messages requests posts
-  requests=$(hook_requests) || return 1
-  posts=$(jq -ce --arg project "$PROJECT" --arg env "$ENVN" --arg name "$2" --arg state "$3" '[.[] | select(.method == "POST") | .body | fromjson | select(.kind == "check" and .project == $project and .environment == $env and .name == $name and .state == $state and (.text | contains($name)))]' <<<"$requests") || return 1
+  local messages requests posts prefix
   if [ "$1" = webhook ]; then
+    requests=$(hook_requests) || return 1
+    posts=$(jq -ce --arg project "$PROJECT" --arg env "$ENVN" --arg name "$2" --arg state "$3" '[.[] | select(.method == "POST") | .body | fromjson | select(.kind == "check" and .project == $project and .environment == $env and .name == $name and .state == $state and (.text | contains($name)))]' <<<"$requests") || return 1
     jq -er 'length' <<<"$posts"
   else
     messages=$(tg_messages) || return 1
-    jq -er --argjson posts "$posts" '[.[] | select(.text as $text | any($posts[]; .text == $text))] | length' <<<"$messages"
+    case $3 in
+      ok) prefix="✅ $PROJECT/$ENVN $2 recovered" ;;
+      critical) prefix="🔴 $PROJECT/$ENVN $2: " ;;
+      warning) prefix="🟠 $PROJECT/$ENVN $2: " ;;
+      *) return 1 ;;
+    esac
+    jq -er --arg prefix "$prefix" --arg state "$3" '[.[] | select(if $state == "ok" then .text == $prefix else .text | startswith($prefix) end)] | length' <<<"$messages"
   fi
 }
 trivy_block_entered() {

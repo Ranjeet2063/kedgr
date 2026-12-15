@@ -9,6 +9,7 @@ TWO_SERVERS_NAME=trivy-self-checks
 . "$(dirname "$0")/../two-servers.sh"
 export HOME="$FS_HOME"
 . "$REPO/test/e2e/trivy.sh" || die "missing Trivy fixture harness"
+. "$REPO/test/e2e/trivyfixture/delivery-self-check.sh"
 
 trivy_begin || die "cannot build isolated fixture"
 trivy_setup off || die "initial setup failed"
