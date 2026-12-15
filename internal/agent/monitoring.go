@@ -201,6 +201,11 @@ func (w *Monitoring) checks(ctx context.Context) []monitor.Check {
 		return nil
 	}
 	out = append(out, tokenChecks...)
+	vulnerabilities, vulnerabilityErr := w.vulnerabilityChecks(ctx)
+	if vulnerabilityErr != nil {
+		return nil
+	}
+	out = append(out, vulnerabilities...)
 	if mp != nil {
 		checks, err := w.manifestChecks(ctx, *mp)
 		if err != nil {

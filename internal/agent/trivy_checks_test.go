@@ -1,0 +1,250 @@
+package agent
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"kedgr/internal/deploy"
+	"kedgr/internal/monitor"
+	"kedgr/internal/state"
+	"kedgr/internal/trivy"
+)
+
+func vulnerabilityFixture(f trivy.Finding) trivy.Checkpoint {
+	a := trivy.Assessment{Workload: trivy.Workload{Project: "demo", Environment: "lab", App: "api", Role: "web", Kind: "image"}, Complete: true}
+	if f.Advisory != "" {
+		a.Findings = []trivy.Affected{{ImageID: trivyImgA, Finding: f, Servers: []string{"agent"}}}
+	}
+	return trivy.Checkpoint{Version: 1, Assessments: []trivy.Assessment{a}, Coverage: []trivy.Coverage{{Server: "agent", Status: trivy.Succeeded, LastSuccess: trivy.Now(), Next: trivy.Now().Add(24 * time.Hour)}}}
+}
+
+func vulnerabilityMonitor(t *testing.T, s *state.Store, cp *trivy.Checkpoint, deliveries chan clusterDelivery) (*Monitoring, func(trivy.Checkpoint)) {
+	t.Helper()
+	cfg := monitoringConfig("http://telegram.example.test")
+	cfg.dial = clusterTestDial(deliveries)
+	w := NewMonitoring(cfg, nil, &deploy.Controller{Store: s, Environment: "lab"}, nil)
+	col := &trivyCollector{current: cloneCheckpoint(*cp), hasCurrent: true}
+	w.trivySnapshot = col.snapshot
+	w.mon.Checks = func(ctx context.Context) []monitor.Check {
+		checks, err := w.vulnerabilityChecks(ctx)
+		if err != nil {
+			return nil
+		}
+		return checks
+	}
+	return w, func(next trivy.Checkpoint) { col.mu.Lock(); defer col.mu.Unlock(); col.current = cloneCheckpoint(next) }
+}
+
+func startVulnerabilityMonitor(t *testing.T, w *Monitoring) func() {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); w.mon.Run(ctx) }()
+	stop := func() { cancel(); <-done }
+	t.Cleanup(stop)
+	synctest.Wait()
+	return stop
+}
+
+func vulnerabilityStep(publish func(trivy.Checkpoint), cp trivy.Checkpoint) {
+	publish(cp)
+	<-time.After(time.Minute)
+	synctest.Wait()
+}
+
+func vulnerabilityRow(t *testing.T, s *state.Store) state.CheckState {
+	t.Helper()
+	return cutoverCheck(t, &Cluster{store: s}, "vulnerabilities:api/web")
+}
+
+func vulnerabilityDeliveries(t *testing.T, ch chan clusterDelivery, count int, contains string) {
+	t.Helper()
+	got := cutoverMessages(ch)
+	if len(got) != count {
+		t.Fatalf("deliveries = %+v, want %d", got, count)
+	}
+	channels := map[string]int{}
+	for _, d := range got {
+		channels[d.channel]++
+		if !strings.Contains(d.text, contains) {
+			t.Fatalf("delivery = %+v, want %q", d, contains)
+		}
+	}
+	if count > 0 && (channels["telegram"] != count/2 || channels["webhook"] != count/2) {
+		t.Fatalf("channels = %v", channels)
+	}
+}
+
+func TestVulnerabilityCheckTransitionsAndReminders(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := bothChannelsStore(t, "http://hook.example.test/hook", "", `,"reminder":"3m"`)
+		cp := vulnerabilityFixture(trivy.Finding{})
+		ch := make(chan clusterDelivery, 32)
+		w, publish := vulnerabilityMonitor(t, s, &cp, ch)
+		startVulnerabilityMonitor(t, w)
+		vulnerabilityDeliveries(t, ch, 0, "")
+		cp = vulnerabilityFixture(trivyHighFinding)
+		vulnerabilityStep(publish, cp)
+		vulnerabilityDeliveries(t, ch, 2, "CVE-2026-0002")
+		first := vulnerabilityRow(t, s)
+		vulnerabilityStep(publish, cp)
+		vulnerabilityDeliveries(t, ch, 0, "")
+		cp.Assessments[0].Findings[0].Finding.Advisory = "CVE-2026-0003"
+		vulnerabilityStep(publish, cp)
+		changed := vulnerabilityRow(t, s)
+		if changed.Since != first.Since || changed.Notified != first.Notified || !strings.Contains(changed.Detail, "CVE-2026-0003") {
+			t.Fatalf("same severity changed checkpoint: before %+v after %+v", first, changed)
+		}
+		vulnerabilityDeliveries(t, ch, 0, "")
+		vulnerabilityStep(publish, cp)
+		vulnerabilityDeliveries(t, ch, 2, "CVE-2026-0003")
+		cp = vulnerabilityFixture(trivyCritFinding)
+		vulnerabilityStep(publish, cp)
+		vulnerabilityDeliveries(t, ch, 2, "CVE-2026-0001")
+		cp.Assessments[0].Complete = false
+		cp.Coverage[0].Status = trivy.Failed
+		vulnerabilityStep(publish, cp)
+		if row := vulnerabilityRow(t, s); row.State != monitor.Critical || !strings.Contains(row.Detail, "coverage incomplete") {
+			t.Fatalf("failed scan: %+v", row)
+		}
+		vulnerabilityDeliveries(t, ch, 0, "")
+		cp = vulnerabilityFixture(trivy.Finding{})
+		vulnerabilityStep(publish, cp)
+		vulnerabilityDeliveries(t, ch, 2, "recovered")
+		vulnerabilityStep(publish, cp)
+		vulnerabilityDeliveries(t, ch, 0, "")
+	})
+}
+
+func TestVulnerabilityFailureSurvivesMonitorRestart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var dir, key string
+		s := openIngressStoreWithOpener(t, func(d, k, e string) (*state.Store, error) { dir, key = d, k; return state.Open(d, k, e) })
+		configureBothChannels(t, s, "http://hook.example.test/hook", "", `,"reminder":"0s"`)
+		cp := vulnerabilityFixture(trivyCritFinding)
+		ch := make(chan clusterDelivery, 16)
+		w, publish := vulnerabilityMonitor(t, s, &cp, ch)
+		stop := startVulnerabilityMonitor(t, w)
+		first := vulnerabilityRow(t, s)
+		vulnerabilityDeliveries(t, ch, 2, "CVE-2026-0001")
+		stop()
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		reopened, err := state.Open(dir, key, "lab")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reopened.Close()
+		cp = trivy.Checkpoint{Version: 1}
+		w, publish = vulnerabilityMonitor(t, reopened, &cp, ch)
+		stop2 := startVulnerabilityMonitor(t, w)
+		defer stop2()
+		row := vulnerabilityRow(t, reopened)
+		if row.State != monitor.Critical || row.NotifiedState != monitor.Critical || row.Since != first.Since {
+			t.Fatalf("restart lost incident: %+v", row)
+		}
+		vulnerabilityDeliveries(t, ch, 0, "")
+		cp = vulnerabilityFixture(trivy.Finding{})
+		cp.Assessments[0].Complete = false
+		cp.Assessments[0].Retained = &trivy.RetainedIncident{Severity: monitor.Critical, ImageIDs: []string{trivyImgA}}
+		vulnerabilityStep(publish, cp)
+		if row := vulnerabilityRow(t, reopened); row.State != monitor.Critical {
+			t.Fatalf("incomplete recovered: %+v", row)
+		}
+		vulnerabilityDeliveries(t, ch, 0, "")
+	})
+}
+
+func TestReplacementPendingDoesNotMisattributeOrRecover(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := bothChannelsStore(t, "http://hook.example.test/hook", "", `,"reminder":"0s"`)
+		cp := vulnerabilityFixture(trivyCritFinding)
+		ch := make(chan clusterDelivery, 16)
+		w, publish := vulnerabilityMonitor(t, s, &cp, ch)
+		startVulnerabilityMonitor(t, w)
+		vulnerabilityDeliveries(t, ch, 2, "CVE-2026-0001")
+		oldChecks, err := w.vulnerabilityChecks(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		cp = vulnerabilityFixture(trivy.Finding{})
+		a := &cp.Assessments[0]
+		a.Complete = false
+		a.PendingIDs = []string{trivyImgB}
+		a.Retained = &trivy.RetainedIncident{Severity: monitor.Critical, ImageIDs: []string{trivyImgA}}
+		vulnerabilityStep(publish, cp)
+		row := vulnerabilityRow(t, s)
+		if row.State != monitor.Critical || !strings.Contains(row.Detail, "previous image aaaaaaaaaaaa") || !strings.Contains(row.Detail, "replacement bbbbbbbbbbbb awaiting scan") || strings.Contains(row.Detail, "CVE-2026-0001") || strings.Contains(row.Detail, "1 critical") {
+			t.Fatalf("replacement misattributed or recovered: %+v", row)
+		}
+		if r := oldChecks[0].Run(context.Background()); r.State != monitor.Critical || r.Detail != row.Detail {
+			t.Fatalf("closure used old snapshot: %+v", r)
+		}
+		vulnerabilityDeliveries(t, ch, 0, "")
+		cp = vulnerabilityFixture(trivy.Finding{})
+		vulnerabilityStep(publish, cp)
+		vulnerabilityDeliveries(t, ch, 2, "recovered")
+		cp.Coverage[0].Status = trivy.Failed
+		publish(cp)
+		if r := oldChecks[0].Run(context.Background()); r.State == monitor.OK {
+			t.Fatalf("closure returned stale clean: %+v", r)
+		}
+	})
+}
+
+func TestVulnerabilityNotificationsCannotCrossEnvironments(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cp := vulnerabilityFixture(trivyCritFinding)
+		other := vulnerabilityFixture(trivyHighFinding).Assessments[0]
+		other.Workload.Environment = "prod"
+		cp.Assessments = append(cp.Assessments, other)
+		for _, env := range []string{"lab", "prod"} {
+			s := bothChannelsStore(t, "http://"+env+".example.test/hook", "", `,"reminder":"0s"`)
+			ch := make(chan clusterDelivery, 16)
+			w, _ := vulnerabilityMonitor(t, s, &cp, ch)
+			w.cfg.Environment = env
+			w.mon.Env = env
+			startVulnerabilityMonitor(t, w)
+			want, refuse := "CVE-2026-0001", "CVE-2026-0002"
+			if env == "prod" {
+				want, refuse = refuse, want
+			}
+			got := cutoverMessages(ch)
+			if len(got) != 2 {
+				t.Fatalf("%s deliveries: %+v", env, got)
+			}
+			for _, d := range got {
+				if !strings.Contains(d.text, "demo/"+env) || !strings.Contains(d.text, want) || strings.Contains(d.text, refuse) {
+					t.Fatalf("crossed environment: %+v", d)
+				}
+			}
+		}
+	})
+}
+
+func TestDisableRetiresChecksWithoutRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := bothChannelsStore(t, "http://hook.example.test/hook", "", `,"reminder":"0s"`)
+		cp := vulnerabilityFixture(trivyCritFinding)
+		ch := make(chan clusterDelivery, 16)
+		w, _ := vulnerabilityMonitor(t, s, &cp, ch)
+		stop := startVulnerabilityMonitor(t, w)
+		vulnerabilityDeliveries(t, ch, 2, "CVE-2026-0001")
+		stop()
+		w, _ = vulnerabilityMonitor(t, s, &cp, ch)
+		w.trivySnapshot = nil
+		startVulnerabilityMonitor(t, w)
+		rows, err := s.Checks(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) != 0 {
+			t.Fatalf("disabled checks remain: %+v", rows)
+		}
+		vulnerabilityDeliveries(t, ch, 0, "")
+	})
+}
