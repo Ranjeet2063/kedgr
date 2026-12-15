@@ -28,7 +28,7 @@ def main():
     args = parser.parse_args()
     root = Path(args.root)
     changed = threading.Condition()
-    state = {"now": instant("2090-01-01T01:00:00Z"), "waiters": {}, "entered": 0, "downloads": 0}
+    state = {"now": instant("2090-01-01T01:00:00Z"), "waiters": {}, "entered": 0, "downloads": 0, "reads": {}}
     release = threading.Event()
     release.set()
 
@@ -50,6 +50,9 @@ def main():
             url = urlsplit(self.path)
             query = parse_qs(url.query)
             with changed:
+                if "host" in query:
+                    host = query["host"][0]
+                    state["reads"][host] = state["reads"].get(host, 0) + 1
                 if url.path == "/now":
                     self.reply(stamp(state["now"]))
                 elif url.path == "/state":
@@ -64,8 +67,8 @@ def main():
                     self.reply(stamp(at))
                 elif url.path == "/wait":
                     at = instant(query["at"][0])
-                    key = (query["host"][0], query["pid"][0], query["at"][0])
-                    state["waiters"][key] = {"host": key[0], "pid": key[1], "at": stamp(at)}
+                    key = object()
+                    state["waiters"][key] = {"host": query["host"][0], "pid": query["pid"][0], "at": stamp(at)}
                     changed.notify_all()
                     try:
                         changed.wait_for(lambda: state["now"] >= at)

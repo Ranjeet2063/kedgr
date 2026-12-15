@@ -2,6 +2,9 @@
 set -uo pipefail
 . "$(dirname "$0")/../lib.sh"
 . "$RUN/digests.env"
+LOG="$LOG/trivy-selfchecks"
+mkdir -p "$LOG" || exit 1
+TRIVY_LABEL=trivy-selfchecks
 TWO_SERVERS_NAME=trivy-self-checks
 . "$(dirname "$0")/../two-servers.sh"
 export HOME="$FS_HOME"
