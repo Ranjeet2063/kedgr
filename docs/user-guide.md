@@ -2841,6 +2841,8 @@ Every collection compares reports with fresh running image IDs. If a deploy repl
 
 Only the agent sends alerts, through the existing environment Telegram and webhook settings. Transitions and configured reminders work as for other checks. Same-severity changes update details and appear in reminders without creating another transition alert. Recovery requires a complete successful assessment of the current images; a clean result from only one server cannot recover an incident during incomplete cluster coverage. Disabling retires checks without a recovery.
 
+During an image/Compose migration, assessments with the same workload check name share one check. It keeps the highest established severity and separates each kind's findings and retained incident in its details. Recovery requires both kinds to be complete and clean, or the old kind to be retired.
+
 Scanner health is separate from findings. `kedgr checks --cluster -e prod` includes `trivy:<server>` for the agent and each registered node, with last success and next run. It starts unknown and pending, shows scan activity, warns for failed, overdue or unavailable coverage, and is OK when coverage is complete. A healthy scanner can still find critical vulnerabilities. Scanner-health alerts use server channels configured by `--cluster-alerts`; workload findings use environment channels. Cluster details contain coverage information rather than workload findings.
 
 #### How fast an alert arrives

@@ -24,10 +24,10 @@ func (w *Monitoring) vulnerabilityChecks(ctx context.Context) ([]monitor.Check, 
 		return nil, err
 	}
 	cp := w.trivySnapshot()
-	workloads := map[string]trivy.Workload{}
+	workloads := map[string]bool{}
 	for _, a := range cp.Assessments {
 		if a.Workload.Project == w.cfg.Project && a.Workload.Environment == w.cfg.Environment {
-			workloads["vulnerabilities:"+a.Workload.Name()] = a.Workload
+			workloads["vulnerabilities:"+a.Workload.Name()] = true
 		}
 	}
 	previous := map[string]state.CheckState{}
@@ -37,29 +37,33 @@ func (w *Monitoring) vulnerabilityChecks(ctx context.Context) ([]monitor.Check, 
 		}
 		previous[row.Name] = row
 		if _, exists := workloads[row.Name]; !exists && !trivyCoverageComplete(cp) {
-			workloads[row.Name] = trivy.Workload{}
+			workloads[row.Name] = true
 		}
 	}
-	for name, workload := range workloads {
+	for name := range workloads {
 		prior := previous[name]
 		out = append(out, monitor.NewFunc(name, time.Minute, 1, func(context.Context) monitor.Result {
 			latest := w.trivySnapshot()
+			assessments := []trivy.Assessment{}
+			covered := trivyCoverageComplete(latest)
+			complete := covered
 			for _, a := range latest.Assessments {
-				if a.Workload != workload {
+				if a.Workload.Project != w.cfg.Project || a.Workload.Environment != w.cfg.Environment || "vulnerabilities:"+a.Workload.Name() != name {
 					continue
 				}
-				if !trivyCoverageComplete(latest) {
+				if !covered {
 					a.Complete = false
 				}
-				result := vulnerabilityResult(a)
-				if result.State != monitor.Unknown {
-					if !a.Complete && prior.State == monitor.Critical && result.State == monitor.Warning {
-						result.State = monitor.Critical
-						result.Detail = trivyCheckDetail("previous assessment incident still open; " + result.Detail)
-					}
-					return result
+				complete = complete && a.Complete
+				assessments = append(assessments, a)
+			}
+			result := vulnerabilityResults(assessments)
+			if result.State != monitor.Unknown {
+				if !complete && prior.State == monitor.Critical && result.State == monitor.Warning {
+					result.State = monitor.Critical
+					result.Detail = trivyCheckDetail("previous assessment incident still open; " + result.Detail)
 				}
-				break
+				return result
 			}
 			if prior.State == monitor.Warning || prior.State == monitor.Critical {
 				detail := prior.Detail
@@ -74,6 +78,32 @@ func (w *Monitoring) vulnerabilityChecks(ctx context.Context) ([]monitor.Check, 
 	}
 	slices.SortFunc(out, func(a, b monitor.Check) int { return strings.Compare(a.Name(), b.Name()) })
 	return out, nil
+}
+
+func vulnerabilityResults(assessments []trivy.Assessment) monitor.Result {
+	if len(assessments) == 0 {
+		return monitor.Result{State: monitor.Unknown}
+	}
+	if len(assessments) == 1 {
+		return vulnerabilityResult(assessments[0])
+	}
+	slices.SortFunc(assessments, func(a, b trivy.Assessment) int { return strings.Compare(a.Workload.Kind, b.Workload.Kind) })
+	result := monitor.Result{State: monitor.OK}
+	parts := make([]string, 0, len(assessments))
+	// Give each kind room so an earlier section cannot truncate the later finding.
+	limit := (trivy.MaxDetailBytes - 2*(len(assessments)-1)) / len(assessments)
+	for _, a := range assessments {
+		current := vulnerabilityResult(a)
+		switch {
+		case current.State == monitor.Critical,
+			current.State == monitor.Warning && result.State != monitor.Critical,
+			current.State == monitor.Unknown && result.State == monitor.OK:
+			result.State = current.State
+		}
+		parts = append(parts, trivyBoundDetail(a.Workload.Kind+": "+current.Detail, limit))
+	}
+	result.Detail = strings.Join(parts, "; ")
+	return result
 }
 
 func trivyCoverageComplete(cp trivy.Checkpoint) bool {
