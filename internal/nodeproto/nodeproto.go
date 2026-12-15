@@ -17,8 +17,8 @@ import (
 	"kedgr/internal/scope"
 )
 
-// Protocol is the node protocol this build speaks. 3a sets 1; 4d sets 2. TestProtocolFingerprint pins every value.
-const Protocol = 2
+// Protocol is the node protocol this build speaks. 3a sets 1; 4d sets 2; Trivy exchange sets 3. TestProtocolFingerprint pins every value.
+const Protocol = 3
 
 // Paths of the node's own endpoints. Everything else a node serves is a Docker API request from Routes.
 const (
