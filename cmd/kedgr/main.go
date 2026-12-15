@@ -5,12 +5,16 @@ import (
 	"kedgr/internal/agentclient"
 	"kedgr/internal/cli"
 	"kedgr/internal/credstore"
+	"kedgr/internal/trivy"
 	"os"
 	// The binary carries the time zone database, so a manifest's timezone does not depend on what the server has installed.
 	_ "time/tzdata"
 )
 
 func main() {
+	if handled, code := trivy.Child(os.Args[1:]); handled {
+		os.Exit(code)
+	}
 	store, err := credstore.FromEnvironment(os.Getenv)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, `KEDGR_TOKEN_STORE must be "none" or unset`)
