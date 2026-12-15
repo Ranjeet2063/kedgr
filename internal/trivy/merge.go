@@ -1,0 +1,939 @@
+package trivy
+
+import (
+	"bytes"
+	"cmp"
+	"encoding/json"
+	"errors"
+	"slices"
+	"time"
+	"unicode/utf8"
+
+	"kedgr/internal/dockername"
+	"kedgr/internal/manifest"
+	"kedgr/internal/strictjson"
+)
+
+// RunBudget is the bounded daily scan runtime used to determine when an
+// expected report becomes overdue.
+const RunBudget = time.Hour
+
+// MaxInventoryAge bounds how old a collection's fresh inventory may be.
+const MaxInventoryAge = 2 * time.Minute
+
+const (
+	severityCritical = "critical"
+	severityWarning  = "warning"
+	severityOK       = "ok"
+	severityUnknown  = "unknown"
+	maxReasonBytes   = 128
+)
+
+type RetainedIncident struct {
+	Severity string   `json:"severity"`
+	ImageIDs []string `json:"image_ids"`
+}
+
+type Assessment struct {
+	Workload   Workload          `json:"workload"`
+	Findings   []Affected        `json:"findings"`
+	PendingIDs []string          `json:"pending_ids"`
+	Retained   *RetainedIncident `json:"retained,omitempty"`
+	Complete   bool              `json:"complete"`
+	AssessedAt time.Time         `json:"assessed_at"`
+}
+
+type Coverage struct {
+	Server       string    `json:"server"`
+	NodeID       string    `json:"node_id"`
+	Status       Status    `json:"status"`
+	Reason       string    `json:"reason,omitempty"`
+	LastSuccess  time.Time `json:"last_success"`
+	Next         time.Time `json:"next"`
+	RequireAfter time.Time `json:"require_after"`
+}
+
+type Contribution struct {
+	Server string `json:"server"`
+	NodeID string `json:"node_id"`
+	Report Report `json:"report"`
+}
+
+type Checkpoint struct {
+	Version       int            `json:"version"`
+	Contributions []Contribution `json:"contributions"`
+	Assessments   []Assessment   `json:"assessments"`
+	Coverage      []Coverage     `json:"coverage"`
+}
+
+type Observation struct {
+	Server    string
+	NodeID    string
+	Report    *Report
+	Inventory *InventorySnapshot
+	Reason    string
+}
+
+type Gap struct {
+	Workload Workload
+	NodeID   string
+	Reason   string
+}
+
+type Evidence struct {
+	Servers           []Observation
+	Owners            []Owner
+	Gaps              []Gap
+	OwnershipComplete bool
+}
+
+var (
+	errCheckpoint = errors.New("invalid trivy checkpoint")
+	errEvidence   = errors.New("invalid trivy evidence")
+)
+
+func checkSeverityRank(sev string) int {
+	switch sev {
+	case severityCritical:
+		return 2
+	case severityWarning:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func findingsSeverity(findings []Affected) string {
+	sev := ""
+	for _, af := range findings {
+		if !Actionable(af.Finding.Severity, af.Finding.Fixed) {
+			continue
+		}
+		if af.Finding.Severity == "CRITICAL" {
+			return severityCritical
+		}
+		sev = severityWarning
+	}
+	return sev
+}
+
+// Severity returns the check state implied by current findings, any retained
+// unresolved incident, and assessment completeness.
+func (a Assessment) Severity() string {
+	sev := findingsSeverity(a.Findings)
+	if a.Retained != nil && checkSeverityRank(a.Retained.Severity) > checkSeverityRank(sev) {
+		sev = a.Retained.Severity
+	}
+	if sev != "" {
+		return sev
+	}
+	if a.Complete && len(a.PendingIDs) == 0 {
+		return severityOK
+	}
+	return severityUnknown
+}
+
+type serverState struct {
+	server         string
+	nodeID         string
+	prevServerName string
+	hasContrib     bool
+	contrib        Contribution
+	coverage       Coverage
+	invValid       bool
+	healthy        bool
+	currentPairs   map[Workload]map[string]bool
+	assessedPairs  map[RunningPair][]Finding
+}
+
+// Merge reconciles server reports, fresh current inventories, ownership, and
+// coverage gaps into a new immutable checkpoint without mutating previous.
+func Merge(previous Checkpoint, evidence Evidence, now time.Time) (Checkpoint, error) {
+	if now.IsZero() {
+		return Checkpoint{}, errEvidence
+	}
+	if !isEmptyCheckpoint(previous) {
+		if err := validateCheckpoint(previous, now); err != nil {
+			return Checkpoint{}, err
+		}
+	}
+	if err := validateEvidenceInputs(evidence); err != nil {
+		return Checkpoint{}, err
+	}
+
+	prevContribs := make(map[string]Contribution, len(previous.Contributions))
+	for _, c := range previous.Contributions {
+		prevContribs[c.NodeID] = c
+	}
+	prevCovs := make(map[string]Coverage, len(previous.Coverage))
+	for _, c := range previous.Coverage {
+		prevCovs[c.NodeID] = c
+	}
+	prevAssess := make(map[Workload]Assessment, len(previous.Assessments))
+	for _, a := range previous.Assessments {
+		prevAssess[a.Workload] = a
+	}
+
+	servers := make([]serverState, 0, len(evidence.Servers))
+	allServersHealthy := true
+	for _, obs := range evidence.Servers {
+		prevC, hasPrevC := prevContribs[obs.NodeID]
+		prevV, hasPrevV := prevCovs[obs.NodeID]
+		st := evaluateServer(obs, prevC, hasPrevC, prevV, hasPrevV, evidence.Owners, now)
+		if !st.healthy {
+			allServersHealthy = false
+		}
+		servers = append(servers, st)
+	}
+
+	candidates := collectWorkloads(prevAssess, evidence.Owners, evidence.Gaps, servers)
+
+	out := Checkpoint{
+		Version:       1,
+		Contributions: make([]Contribution, 0, len(servers)),
+		Assessments:   make([]Assessment, 0, len(candidates)),
+		Coverage:      make([]Coverage, 0, len(servers)),
+	}
+	for _, srv := range servers {
+		if srv.hasContrib {
+			out.Contributions = append(out.Contributions, cloneContribution(srv.contrib))
+		}
+		out.Coverage = append(out.Coverage, srv.coverage)
+	}
+
+	for _, w := range candidates {
+		a, keep := assessWorkload(w, prevAssess, servers, evidence, allServersHealthy)
+		if keep {
+			out.Assessments = append(out.Assessments, a)
+		}
+	}
+
+	sortCheckpoint(&out)
+	if !withinBytes(out, MaxCheckpointBytes) {
+		return Checkpoint{}, errCheckpoint
+	}
+	return out, nil
+}
+
+func isEmptyCheckpoint(cp Checkpoint) bool {
+	return cp.Version == 0 && len(cp.Contributions) == 0 && len(cp.Assessments) == 0 && len(cp.Coverage) == 0
+}
+
+func validateEvidenceInputs(ev Evidence) error {
+	seenNodes := make(map[string]bool, len(ev.Servers))
+	for _, obs := range ev.Servers {
+		if !validServer(obs.Server, obs.NodeID) || seenNodes[obs.NodeID] {
+			return errEvidence
+		}
+		seenNodes[obs.NodeID] = true
+	}
+	for _, o := range ev.Owners {
+		if !validWorkload(o.Workload, true) {
+			return errEvidence
+		}
+	}
+	for _, g := range ev.Gaps {
+		if !validWorkload(g.Workload, true) {
+			return errEvidence
+		}
+	}
+	return nil
+}
+
+func evaluateServer(obs Observation, prevC Contribution, hasPrevC bool, prevV Coverage, hasPrevV bool, owners []Owner, now time.Time) serverState {
+	st := serverState{
+		server:         obs.Server,
+		nodeID:         obs.NodeID,
+		prevServerName: obs.Server,
+		hasContrib:     hasPrevC,
+		contrib:        cloneContribution(prevC),
+		currentPairs:   map[Workload]map[string]bool{},
+		assessedPairs:  map[RunningPair][]Finding{},
+	}
+	if hasPrevV {
+		st.prevServerName = prevV.Server
+	} else if hasPrevC {
+		st.prevServerName = prevC.Server
+	}
+
+	reqAfter := time.Time{}
+	lastSuccess := time.Time{}
+	nextSlot := time.Time{}
+	if hasPrevV {
+		reqAfter = prevV.RequireAfter
+		lastSuccess = prevV.LastSuccess
+		nextSlot = prevV.Next
+	}
+	if hasPrevC && prevC.Report.LastSuccess.After(lastSuccess) {
+		lastSuccess = prevC.Report.LastSuccess
+	}
+	if hasPrevC && nextSlot.IsZero() {
+		nextSlot = prevC.Report.Next
+	}
+
+	if obs.Reason == "" && obs.Inventory != nil &&
+		obs.Inventory.NodeID == obs.NodeID && obs.Inventory.Server == obs.Server &&
+		ValidateInventory(*obs.Inventory, now) == nil &&
+		now.Sub(obs.Inventory.ObservedAt) <= MaxInventoryAge {
+		st.invValid = true
+		for _, pair := range obs.Inventory.Pairs {
+			if !admittedByOwners(pair.Workload, owners) {
+				continue
+			}
+			imgs := st.currentPairs[pair.Workload]
+			if imgs == nil {
+				imgs = map[string]bool{}
+				st.currentPairs[pair.Workload] = imgs
+			}
+			imgs[pair.ImageID] = true
+		}
+	}
+
+	disconnect := func(reason string, next time.Time) {
+		if hasPrevC && prevC.Report.Slot.After(reqAfter) {
+			reqAfter = prevC.Report.Slot
+		}
+		if next.IsZero() {
+			next = nextSlot
+		}
+		st.coverage = Coverage{
+			Server:       obs.Server,
+			NodeID:       obs.NodeID,
+			Status:       Failed,
+			Reason:       safeReason(reason, "disconnected"),
+			LastSuccess:  lastSuccess,
+			Next:         next,
+			RequireAfter: reqAfter,
+		}
+		st.healthy = false
+	}
+
+	switch {
+	case obs.Reason != "":
+		disconnect(obs.Reason, nextSlot)
+	case obs.Report == nil:
+		disconnect("missing report", nextSlot)
+	case obs.Report.NodeID != obs.NodeID || obs.Report.Server != obs.Server || ValidateReport(*obs.Report, now) != nil:
+		disconnect("invalid report", nextSlot)
+	case !st.invValid:
+		disconnect("stale inventory", obs.Report.Next)
+	default:
+		applyValidReport(&st, *obs.Report, hasPrevC, prevC, reqAfter, lastSuccess, now)
+	}
+
+	if st.hasContrib {
+		for _, im := range st.contrib.Report.Images {
+			for _, w := range im.Owners {
+				st.assessedPairs[RunningPair{Workload: w, ImageID: im.ID}] = im.Findings
+			}
+		}
+	}
+	return st
+}
+
+func applyValidReport(st *serverState, r Report, hasPrevC bool, prevC Contribution, reqAfter, lastSuccess, now time.Time) {
+	switch r.Status {
+	case Pending:
+		if now.After(r.Next.Add(RunBudget)) {
+			st.coverage = Coverage{
+				Server:       st.server,
+				NodeID:       st.nodeID,
+				Status:       Failed,
+				Reason:       "overdue",
+				LastSuccess:  lastSuccess,
+				Next:         r.Next,
+				RequireAfter: reqAfter,
+			}
+		} else {
+			st.coverage = Coverage{
+				Server:       st.server,
+				NodeID:       st.nodeID,
+				Status:       Pending,
+				LastSuccess:  lastSuccess,
+				Next:         r.Next,
+				RequireAfter: reqAfter,
+			}
+		}
+		st.healthy = false
+
+	case Failed:
+		if !hasPrevC && !r.LastSuccess.IsZero() && len(r.Images) > 0 {
+			st.contrib = Contribution{Server: st.server, NodeID: st.nodeID, Report: cloneReport(r)}
+			st.hasContrib = true
+		}
+		if r.LastSuccess.After(lastSuccess) {
+			lastSuccess = r.LastSuccess
+		}
+		st.coverage = Coverage{
+			Server:       st.server,
+			NodeID:       st.nodeID,
+			Status:       Failed,
+			Reason:       r.Reason,
+			LastSuccess:  lastSuccess,
+			Next:         r.Next,
+			RequireAfter: reqAfter,
+		}
+		st.healthy = false
+
+	case Running:
+		if !hasPrevC && !r.LastSuccess.IsZero() && len(r.Images) > 0 {
+			st.contrib = Contribution{Server: st.server, NodeID: st.nodeID, Report: cloneReport(r)}
+			st.hasContrib = true
+		}
+		if r.LastSuccess.After(lastSuccess) {
+			lastSuccess = r.LastSuccess
+		}
+		overdue := now.After(r.Slot.Add(RunBudget)) || (hasPrevC && now.After(prevC.Report.Next.Add(RunBudget)))
+		if overdue {
+			st.coverage = Coverage{
+				Server:       st.server,
+				NodeID:       st.nodeID,
+				Status:       Failed,
+				Reason:       "overdue",
+				LastSuccess:  lastSuccess,
+				Next:         r.Next,
+				RequireAfter: reqAfter,
+			}
+			st.healthy = false
+			return
+		}
+		st.coverage = Coverage{
+			Server:       st.server,
+			NodeID:       st.nodeID,
+			Status:       Running,
+			LastSuccess:  lastSuccess,
+			Next:         r.Next,
+			RequireAfter: reqAfter,
+		}
+		st.healthy = hasPrevC && (reqAfter.IsZero() || prevC.Report.Slot.After(reqAfter))
+
+	case Succeeded:
+		if !reqAfter.IsZero() && !r.Slot.After(reqAfter) {
+			if r.LastSuccess.After(lastSuccess) {
+				lastSuccess = r.LastSuccess
+			}
+			st.coverage = Coverage{
+				Server:       st.server,
+				NodeID:       st.nodeID,
+				Status:       Failed,
+				Reason:       "fresh scan required",
+				LastSuccess:  lastSuccess,
+				Next:         r.Next,
+				RequireAfter: reqAfter,
+			}
+			st.healthy = false
+			return
+		}
+		if hasPrevC && r.Slot.Before(prevC.Report.Slot) {
+			st.coverage = Coverage{
+				Server:       st.server,
+				NodeID:       st.nodeID,
+				Status:       Failed,
+				Reason:       "stale report",
+				LastSuccess:  prevC.Report.LastSuccess,
+				Next:         prevC.Report.Next,
+				RequireAfter: reqAfter,
+			}
+			st.healthy = false
+			return
+		}
+		st.contrib = Contribution{Server: st.server, NodeID: st.nodeID, Report: cloneReport(r)}
+		st.hasContrib = true
+		if now.After(r.Next.Add(RunBudget)) {
+			st.coverage = Coverage{
+				Server:       st.server,
+				NodeID:       st.nodeID,
+				Status:       Failed,
+				Reason:       "overdue",
+				LastSuccess:  r.LastSuccess,
+				Next:         r.Next,
+				RequireAfter: reqAfter,
+			}
+			st.healthy = false
+			return
+		}
+		st.coverage = Coverage{
+			Server:       st.server,
+			NodeID:       st.nodeID,
+			Status:       Succeeded,
+			LastSuccess:  r.LastSuccess,
+			Next:         r.Next,
+			RequireAfter: time.Time{},
+		}
+		st.healthy = true
+	}
+}
+
+func collectWorkloads(prevAssess map[Workload]Assessment, owners []Owner, gaps []Gap, servers []serverState) []Workload {
+	set := make(map[Workload]bool, len(prevAssess)+len(owners))
+	for w := range prevAssess {
+		set[w] = true
+	}
+	for _, o := range owners {
+		if validWorkload(o.Workload, false) {
+			set[o.Workload] = true
+		}
+	}
+	for _, srv := range servers {
+		for w := range srv.currentPairs {
+			set[w] = true
+		}
+	}
+	for _, g := range gaps {
+		if validWorkload(g.Workload, false) {
+			set[g.Workload] = true
+		}
+	}
+	list := make([]Workload, 0, len(set))
+	for w := range set {
+		list = append(list, w)
+	}
+	slices.SortFunc(list, compareWorkload)
+	return list
+}
+
+func assessWorkload(w Workload, prevAssess map[Workload]Assessment, servers []serverState, ev Evidence, allServersHealthy bool) (Assessment, bool) {
+	owned := admittedByOwners(w, ev.Owners)
+	hasGap := workloadHasGap(w, ev.Gaps)
+	prev, hasPrev := prevAssess[w]
+
+	byKey := map[[4]string]Affected{}
+	pendingSet := map[string]bool{}
+	assessedOnline := map[string]bool{}
+	runningCount := 0
+	combineOverflow := false
+	anyInvUnavailable := false
+	assessedAt := time.Time{}
+
+	addFinding := func(imgID string, f Finding, server string) {
+		if !Actionable(f.Severity, f.Fixed) {
+			return
+		}
+		key := [4]string{imgID, f.Advisory, f.Package, f.Installed}
+		if cur, ok := byKey[key]; ok {
+			combined, err := combineFinding(cur.Finding, f)
+			if err != nil {
+				combineOverflow = true
+				if severityOrder(f.Severity) < severityOrder(cur.Finding.Severity) {
+					cur.Finding.Severity = f.Severity
+				}
+			} else {
+				cur.Finding = combined
+			}
+			cur.Servers = append(cur.Servers, server)
+			byKey[key] = cur
+			return
+		}
+		byKey[key] = Affected{
+			ImageID: imgID,
+			Finding: f,
+			Servers: []string{server},
+		}
+	}
+
+	for _, srv := range servers {
+		if srv.invValid {
+			for imgID := range srv.currentPairs[w] {
+				runningCount++
+				repFindings, assessed := srv.assessedPairs[RunningPair{Workload: w, ImageID: imgID}]
+				if !assessed {
+					pendingSet[imgID] = true
+					continue
+				}
+				assessedOnline[imgID] = true
+				if srv.contrib.Report.LastSuccess.After(assessedAt) {
+					assessedAt = srv.contrib.Report.LastSuccess
+				}
+				for _, f := range repFindings {
+					addFinding(imgID, f, srv.server)
+				}
+			}
+			continue
+		}
+
+		anyInvUnavailable = true
+		if hasPrev {
+			for _, af := range prev.Findings {
+				if slices.Contains(af.Servers, srv.prevServerName) || slices.Contains(af.Servers, srv.server) {
+					addFinding(af.ImageID, af.Finding, srv.server)
+				}
+			}
+		} else if srv.hasContrib {
+			for pair, repFindings := range srv.assessedPairs {
+				if pair.Workload != w {
+					continue
+				}
+				for _, f := range repFindings {
+					addFinding(pair.ImageID, f, srv.server)
+				}
+			}
+		}
+	}
+
+	if anyInvUnavailable && hasPrev {
+		for _, pid := range prev.PendingIDs {
+			if !assessedOnline[pid] {
+				pendingSet[pid] = true
+			}
+		}
+	}
+
+	if !owned && runningCount == 0 && !hasGap && allServersHealthy && ev.OwnershipComplete && !anyInvUnavailable {
+		return Assessment{}, false
+	}
+
+	findings := make([]Affected, 0, len(byKey))
+	for _, af := range byKey {
+		slices.Sort(af.Servers)
+		af.Servers = slices.Compact(af.Servers)
+		findings = append(findings, af)
+	}
+	slices.SortFunc(findings, compareAffected)
+
+	pendingIDs := make([]string, 0, len(pendingSet))
+	for id := range pendingSet {
+		pendingIDs = append(pendingIDs, id)
+	}
+	slices.Sort(pendingIDs)
+
+	complete := allServersHealthy && ev.OwnershipComplete && !hasGap && len(pendingIDs) == 0 && !combineOverflow && runningCount > 0
+
+	if assessedAt.IsZero() && hasPrev {
+		assessedAt = prev.AssessedAt
+	}
+
+	var retained *RetainedIncident
+	if !complete && hasPrev {
+		prevSev := prev.Severity()
+		curSev := findingsSeverity(findings)
+		if checkSeverityRank(prevSev) > checkSeverityRank(curSev) {
+			retained = &RetainedIncident{
+				Severity: prevSev,
+				ImageIDs: retainedImageIDs(prev, findings),
+			}
+		}
+	}
+
+	return Assessment{
+		Workload:   w,
+		Findings:   findings,
+		PendingIDs: pendingIDs,
+		Retained:   retained,
+		Complete:   complete,
+		AssessedAt: assessedAt,
+	}, true
+}
+
+func retainedImageIDs(prev Assessment, current []Affected) []string {
+	all := map[string]bool{}
+	for _, af := range prev.Findings {
+		all[af.ImageID] = true
+	}
+	if prev.Retained != nil {
+		for _, id := range prev.Retained.ImageIDs {
+			all[id] = true
+		}
+	}
+	present := map[string]bool{}
+	for _, af := range current {
+		present[af.ImageID] = true
+	}
+	removed := make([]string, 0, len(all))
+	for id := range all {
+		if !present[id] {
+			removed = append(removed, id)
+		}
+	}
+	if len(removed) > 0 {
+		slices.Sort(removed)
+		return removed
+	}
+	ids := make([]string, 0, len(all))
+	for id := range all {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+func matchesWorkloadScope(pattern, target Workload) bool {
+	if pattern == target {
+		return true
+	}
+	return pattern.Kind == "compose" && pattern.Role == "" &&
+		target.Kind == "compose" &&
+		pattern.Project == target.Project &&
+		pattern.Environment == target.Environment &&
+		pattern.App == target.App &&
+		dockername.Valid(target.Role)
+}
+
+func admittedByOwners(w Workload, owners []Owner) bool {
+	for _, o := range owners {
+		if matchesWorkloadScope(o.Workload, w) {
+			return true
+		}
+	}
+	return false
+}
+
+func workloadHasGap(w Workload, gaps []Gap) bool {
+	for _, g := range gaps {
+		if matchesWorkloadScope(g.Workload, w) {
+			return true
+		}
+	}
+	return false
+}
+
+func safeReason(reason, fallback string) string {
+	if validText(reason, maxReasonBytes, false) {
+		return reason
+	}
+	return fallback
+}
+
+func compareAffected(a, b Affected) int {
+	return cmp.Or(compareFinding(a.Finding, b.Finding), cmp.Compare(a.ImageID, b.ImageID))
+}
+
+func sortCheckpoint(cp *Checkpoint) {
+	slices.SortFunc(cp.Contributions, func(a, b Contribution) int {
+		return cmp.Or(cmp.Compare(a.NodeID, b.NodeID), cmp.Compare(a.Server, b.Server))
+	})
+	slices.SortFunc(cp.Coverage, func(a, b Coverage) int {
+		return cmp.Or(cmp.Compare(a.NodeID, b.NodeID), cmp.Compare(a.Server, b.Server))
+	})
+	slices.SortFunc(cp.Assessments, func(a, b Assessment) int {
+		return compareWorkload(a.Workload, b.Workload)
+	})
+}
+
+func cloneReport(r Report) Report {
+	out := r
+	if r.Images != nil {
+		out.Images = make([]Image, len(r.Images))
+		for i, im := range r.Images {
+			im.Owners = slices.Clone(im.Owners)
+			im.Findings = slices.Clone(im.Findings)
+			out.Images[i] = im
+		}
+	}
+	return out
+}
+
+func cloneContribution(c Contribution) Contribution {
+	c.Report = cloneReport(c.Report)
+	return c
+}
+
+func cloneAssessment(a Assessment) Assessment {
+	out := a
+	if a.Findings != nil {
+		out.Findings = make([]Affected, len(a.Findings))
+		for i, af := range a.Findings {
+			af.Servers = slices.Clone(af.Servers)
+			out.Findings[i] = af
+		}
+	}
+	out.PendingIDs = slices.Clone(a.PendingIDs)
+	if a.Retained != nil {
+		out.Retained = &RetainedIncident{
+			Severity: a.Retained.Severity,
+			ImageIDs: slices.Clone(a.Retained.ImageIDs),
+		}
+	}
+	return out
+}
+
+// MarshalJSON sorts copies so equivalent checkpoints serialize deterministically
+// without mutating snapshots held by concurrent readers.
+func (c Checkpoint) MarshalJSON() ([]byte, error) {
+	type wire Checkpoint
+	out := wire{
+		Version:       c.Version,
+		Contributions: make([]Contribution, len(c.Contributions)),
+		Assessments:   make([]Assessment, len(c.Assessments)),
+		Coverage:      slices.Clone(c.Coverage),
+	}
+	if out.Coverage == nil {
+		out.Coverage = []Coverage{}
+	}
+	for i, contrib := range c.Contributions {
+		out.Contributions[i] = cloneContribution(contrib)
+	}
+	for i, assess := range c.Assessments {
+		cp := cloneAssessment(assess)
+		if cp.Findings == nil {
+			cp.Findings = []Affected{}
+		}
+		for j := range cp.Findings {
+			if cp.Findings[j].Servers == nil {
+				cp.Findings[j].Servers = []string{}
+			}
+			slices.Sort(cp.Findings[j].Servers)
+		}
+		slices.SortFunc(cp.Findings, compareAffected)
+		if cp.PendingIDs == nil {
+			cp.PendingIDs = []string{}
+		}
+		slices.Sort(cp.PendingIDs)
+		if cp.Retained != nil && cp.Retained.ImageIDs != nil {
+			slices.Sort(cp.Retained.ImageIDs)
+		}
+		out.Assessments[i] = cp
+	}
+	cp := Checkpoint(out)
+	sortCheckpoint(&cp)
+	return json.Marshal(wire(cp))
+}
+
+func (c *Checkpoint) UnmarshalJSON(data []byte) error {
+	type wire Checkpoint
+	if len(data) > MaxCheckpointBytes || !utf8.Valid(data) {
+		return errCheckpoint
+	}
+	var members map[string]json.RawMessage
+	if json.Unmarshal(data, &members) != nil {
+		return errCheckpoint
+	}
+	for _, key := range []string{"version", "contributions", "assessments", "coverage"} {
+		value, ok := members[key]
+		if !ok || bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			return errCheckpoint
+		}
+	}
+	if err := checkCheckpointTimestamps(members["assessments"], members["coverage"]); err != nil {
+		return err
+	}
+	var next wire
+	if strictjson.Unmarshal(data, &next) != nil {
+		return errCheckpoint
+	}
+	*c = Checkpoint(next)
+	return nil
+}
+
+func checkCheckpointTimestamps(assessmentsRaw, coverageRaw json.RawMessage) error {
+	var assessments []map[string]json.RawMessage
+	if json.Unmarshal(assessmentsRaw, &assessments) != nil || assessments == nil {
+		return errCheckpoint
+	}
+	for _, a := range assessments {
+		if !validTimestamp(a["assessed_at"]) {
+			return errCheckpoint
+		}
+	}
+	var coverage []map[string]json.RawMessage
+	if json.Unmarshal(coverageRaw, &coverage) != nil || coverage == nil {
+		return errCheckpoint
+	}
+	for _, cov := range coverage {
+		for _, key := range []string{"last_success", "next", "require_after"} {
+			if !validTimestamp(cov[key]) {
+				return errCheckpoint
+			}
+		}
+	}
+	return nil
+}
+
+// DecodeCheckpoint strictly decodes and validates a persisted cluster checkpoint
+// against the scanner clock.
+func DecodeCheckpoint(data []byte, now time.Time) (Checkpoint, error) {
+	if len(data) > MaxCheckpointBytes || now.IsZero() {
+		return Checkpoint{}, errCheckpoint
+	}
+	var cp Checkpoint
+	if err := json.Unmarshal(data, &cp); err != nil {
+		return Checkpoint{}, errCheckpoint
+	}
+	if err := validateCheckpoint(cp, now); err != nil {
+		return Checkpoint{}, err
+	}
+	return cp, nil
+}
+
+func validateCheckpoint(cp Checkpoint, now time.Time) error {
+	if now.IsZero() || cp.Version != 1 || cp.Contributions == nil || cp.Assessments == nil || cp.Coverage == nil || !withinBytes(cp, MaxCheckpointBytes) {
+		return errCheckpoint
+	}
+	seenContrib := make(map[string]bool, len(cp.Contributions))
+	for _, c := range cp.Contributions {
+		if !validServer(c.Server, c.NodeID) || seenContrib[c.NodeID] || c.Report.Server != c.Server || c.Report.NodeID != c.NodeID || ValidateReport(c.Report, now) != nil {
+			return errCheckpoint
+		}
+		seenContrib[c.NodeID] = true
+	}
+	seenCov := make(map[string]bool, len(cp.Coverage))
+	for _, cov := range cp.Coverage {
+		if !validServer(cov.Server, cov.NodeID) || seenCov[cov.NodeID] || !validCoverageStatus(cov.Status) || !validText(cov.Reason, maxReasonBytes, true) || cov.LastSuccess.After(now) || cov.RequireAfter.After(now) {
+			return errCheckpoint
+		}
+		seenCov[cov.NodeID] = true
+	}
+	seenWorkloads := make(map[Workload]bool, len(cp.Assessments))
+	for _, a := range cp.Assessments {
+		if !validWorkload(a.Workload, false) || seenWorkloads[a.Workload] || a.Findings == nil || a.PendingIDs == nil || a.AssessedAt.After(now) {
+			return errCheckpoint
+		}
+		seenWorkloads[a.Workload] = true
+		if err := validateAssessmentBody(a); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validCoverageStatus(s Status) bool {
+	switch s {
+	case Pending, Running, Succeeded, Failed:
+		return true
+	default:
+		return false
+	}
+}
+
+func validateAssessmentBody(a Assessment) error {
+	if a.Complete && (len(a.PendingIDs) > 0 || a.Retained != nil) {
+		return errCheckpoint
+	}
+	seenFindings := make(map[[4]string]bool, len(a.Findings))
+	for _, af := range a.Findings {
+		if !imageDigest.MatchString(af.ImageID) || !validFinding(af.Finding) || !Actionable(af.Finding.Severity, af.Finding.Fixed) || len(af.Servers) == 0 {
+			return errCheckpoint
+		}
+		key := [4]string{af.ImageID, af.Finding.Advisory, af.Finding.Package, af.Finding.Installed}
+		if seenFindings[key] {
+			return errCheckpoint
+		}
+		seenFindings[key] = true
+		seenServers := make(map[string]bool, len(af.Servers))
+		for _, s := range af.Servers {
+			if !manifest.ValidServerName(s) || seenServers[s] {
+				return errCheckpoint
+			}
+			seenServers[s] = true
+		}
+	}
+	seenPending := make(map[string]bool, len(a.PendingIDs))
+	for _, id := range a.PendingIDs {
+		if !imageDigest.MatchString(id) || seenPending[id] {
+			return errCheckpoint
+		}
+		seenPending[id] = true
+	}
+	if a.Retained != nil {
+		if (a.Retained.Severity != severityCritical && a.Retained.Severity != severityWarning) || len(a.Retained.ImageIDs) == 0 {
+			return errCheckpoint
+		}
+		seenRetained := make(map[string]bool, len(a.Retained.ImageIDs))
+		for _, id := range a.Retained.ImageIDs {
+			if !imageDigest.MatchString(id) || seenRetained[id] {
+				return errCheckpoint
+			}
+			seenRetained[id] = true
+		}
+	}
+	return nil
+}

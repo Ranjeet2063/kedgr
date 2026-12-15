@@ -1,0 +1,1355 @@
+package trivy
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"reflect"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+)
+
+func mergeWorkload(env, app, role string) Workload {
+	return Workload{Project: "shop", Environment: env, App: app, Role: role, Kind: "image"}
+}
+
+func composeWorkload(env, app, role string) Workload {
+	return Workload{Project: "shop", Environment: env, App: app, Role: role, Kind: "compose"}
+}
+
+func imageOwner(w Workload, serviceID, serviceName string) Owner {
+	return Owner{Workload: w, ServiceID: serviceID, ServiceName: serviceName}
+}
+
+func composeOwner(env, app, role, project string) Owner {
+	return Owner{
+		Workload:       Workload{Project: "shop", Environment: env, App: app, Role: role, Kind: "compose"},
+		ComposeProject: project,
+	}
+}
+
+func makeReport(server, nodeID string, slot, finished, next time.Time, status Status, reason string, images []Image) *Report {
+	last := finished
+	if status != Succeeded {
+		last = time.Time{}
+	}
+	return &Report{
+		Version:     1,
+		Server:      server,
+		NodeID:      nodeID,
+		Slot:        slot,
+		Finished:    finished,
+		Next:        next,
+		LastSuccess: last,
+		Status:      status,
+		Reason:      reason,
+		Images:      images,
+	}
+}
+
+func makeInventory(server, nodeID string, observedAt time.Time, pairs ...RunningPair) *InventorySnapshot {
+	if pairs == nil {
+		pairs = []RunningPair{}
+	}
+	return &InventorySnapshot{
+		Server:     server,
+		NodeID:     nodeID,
+		ObservedAt: observedAt,
+		Pairs:      pairs,
+	}
+}
+
+func findAssessment(t *testing.T, cp Checkpoint, w Workload) Assessment {
+	t.Helper()
+	for _, a := range cp.Assessments {
+		if a.Workload == w {
+			return a
+		}
+	}
+	t.Fatalf("missing assessment for %+v in %+v", w, cp.Assessments)
+	return Assessment{}
+}
+
+func hasAssessment(cp Checkpoint, w Workload) bool {
+	for _, a := range cp.Assessments {
+		if a.Workload == w {
+			return true
+		}
+	}
+	return false
+}
+
+func findCoverage(t *testing.T, cp Checkpoint, nodeID string) Coverage {
+	t.Helper()
+	for _, c := range cp.Coverage {
+		if c.NodeID == nodeID {
+			return c
+		}
+	}
+	t.Fatalf("missing coverage for %s in %+v", nodeID, cp.Coverage)
+	return Coverage{}
+}
+
+func critFinding(advisory string) Finding {
+	return Finding{Advisory: advisory, Package: "openssl", Installed: "3.0.1", Fixed: "", Severity: "CRITICAL"}
+}
+
+func highFinding(advisory, fixed string) Finding {
+	return Finding{Advisory: advisory, Package: "libcurl", Installed: "8.1.0", Fixed: fixed, Severity: "HIGH"}
+}
+
+func TestMergeSharedImagesAcrossScopes(t *testing.T) {
+	t1 := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	now := t1.Add(10 * time.Minute)
+	next := t1.Add(24 * time.Hour)
+
+	prodWeb := mergeWorkload("prod", "web", "app")
+	stageWeb := mergeWorkload("staging", "web", "app")
+	prodAPI := mergeWorkload("prod", "api", "worker")
+	sharedImg := imageID(1)
+	crit := critFinding("CVE-2026-1001")
+	medium := Finding{Advisory: "CVE-2026-1002", Package: "zlib", Installed: "1.2", Fixed: "1.3", Severity: "MEDIUM"}
+	unfixedHigh := Finding{Advisory: "CVE-2026-1003", Package: "zlib", Installed: "1.2", Fixed: "", Severity: "HIGH"}
+
+	ev := Evidence{
+		Servers: []Observation{
+			{
+				Server:    "beta",
+				NodeID:    "node-b",
+				Report:    makeReport("beta", "node-b", t1, t1.Add(3*time.Minute), next, Succeeded, "", []Image{{ID: sharedImg, Owners: []Workload{prodWeb, prodAPI}, Findings: []Finding{crit, medium, unfixedHigh}}}),
+				Inventory: makeInventory("beta", "node-b", now, RunningPair{Workload: prodWeb, ImageID: sharedImg}, RunningPair{Workload: prodAPI, ImageID: sharedImg}),
+			},
+			{
+				Server:    "alpha",
+				NodeID:    "node-a",
+				Report:    makeReport("alpha", "node-a", t1, t1.Add(2*time.Minute), next, Succeeded, "", []Image{{ID: sharedImg, Owners: []Workload{prodWeb, stageWeb}, Findings: []Finding{crit}}}),
+				Inventory: makeInventory("alpha", "node-a", now, RunningPair{Workload: prodWeb, ImageID: sharedImg}, RunningPair{Workload: stageWeb, ImageID: sharedImg}),
+			},
+		},
+		Owners: []Owner{
+			imageOwner(prodWeb, "svc-prod-web", "shop-prod-web-app"),
+			imageOwner(stageWeb, "svc-stage-web", "shop-staging-web-app"),
+			imageOwner(prodAPI, "svc-prod-api", "shop-prod-api-worker"),
+		},
+		OwnershipComplete: true,
+	}
+
+	got, err := Merge(Checkpoint{}, ev, now)
+	if err != nil {
+		t.Fatalf("Merge: %v", err)
+	}
+	if len(got.Assessments) != 3 {
+		t.Fatalf("got %d assessments, want 3: %+v", len(got.Assessments), got.Assessments)
+	}
+
+	wantProdWeb := []Affected{{ImageID: sharedImg, Finding: crit, Servers: []string{"alpha", "beta"}}}
+	aProdWeb := findAssessment(t, got, prodWeb)
+	if !aProdWeb.Complete || aProdWeb.Severity() != "critical" || !reflect.DeepEqual(aProdWeb.Findings, wantProdWeb) {
+		t.Fatalf("prodWeb = %+v (sev=%q), want findings %+v", aProdWeb, aProdWeb.Severity(), wantProdWeb)
+	}
+
+	wantStageWeb := []Affected{{ImageID: sharedImg, Finding: crit, Servers: []string{"alpha"}}}
+	aStageWeb := findAssessment(t, got, stageWeb)
+	if !aStageWeb.Complete || aStageWeb.Severity() != "critical" || !reflect.DeepEqual(aStageWeb.Findings, wantStageWeb) {
+		t.Fatalf("stageWeb = %+v (sev=%q), want findings %+v", aStageWeb, aStageWeb.Severity(), wantStageWeb)
+	}
+
+	wantProdAPI := []Affected{{ImageID: sharedImg, Finding: crit, Servers: []string{"beta"}}}
+	aProdAPI := findAssessment(t, got, prodAPI)
+	if !aProdAPI.Complete || aProdAPI.Severity() != "critical" || !reflect.DeepEqual(aProdAPI.Findings, wantProdAPI) {
+		t.Fatalf("prodAPI = %+v (sev=%q), want findings %+v", aProdAPI, aProdAPI.Severity(), wantProdAPI)
+	}
+
+	// A new owner running the already-scanned shared image remains pending until reconciled.
+	newOwnerW := mergeWorkload("prod", "jobs", "worker")
+	ev.Owners = append(ev.Owners, imageOwner(newOwnerW, "svc-prod-jobs", "shop-prod-jobs-worker"))
+	ev.Servers[1].Inventory = makeInventory("alpha", "node-a", now,
+		RunningPair{Workload: prodWeb, ImageID: sharedImg},
+		RunningPair{Workload: stageWeb, ImageID: sharedImg},
+		RunningPair{Workload: newOwnerW, ImageID: sharedImg},
+	)
+	got2, err := Merge(got, ev, now)
+	if err != nil {
+		t.Fatalf("Merge new owner: %v", err)
+	}
+	aNew := findAssessment(t, got2, newOwnerW)
+	if aNew.Complete || aNew.Severity() != "unknown" || !reflect.DeepEqual(aNew.PendingIDs, []string{sharedImg}) {
+		t.Fatalf("new owner of already-scanned image = %+v (sev=%q), want incomplete unknown pending", aNew, aNew.Severity())
+	}
+}
+
+func TestMergeCriticalWinsAndFindingsChangeAtSameSeverity(t *testing.T) {
+	t1 := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	t2 := t1.Add(24 * time.Hour)
+	now1 := t1.Add(10 * time.Minute)
+	now2 := t2.Add(10 * time.Minute)
+
+	w := mergeWorkload("prod", "web", "app")
+	img := imageID(1)
+	owners := []Owner{imageOwner(w, "svc-web", "shop-prod-web-app")}
+
+	// Conflicting severity for the same finding key across two servers, plus a separate HIGH.
+	sameKeyHigh := Finding{Advisory: "CVE-2026-2001", Package: "lib", Installed: "1.0", Fixed: "1.2", Severity: "HIGH"}
+	sameKeyCrit := Finding{Advisory: "CVE-2026-2001", Package: "lib", Installed: "1.0", Fixed: "1.3", Severity: "CRITICAL"}
+	otherHigh := highFinding("CVE-2026-2002", "8.2.0")
+
+	cp, err := Merge(Checkpoint{}, Evidence{
+		Servers: []Observation{
+			{
+				Server:    "alpha",
+				NodeID:    "node-a",
+				Report:    makeReport("alpha", "node-a", t1, t1.Add(2*time.Minute), t2, Succeeded, "", []Image{{ID: img, Owners: []Workload{w}, Findings: []Finding{sameKeyHigh, otherHigh}}}),
+				Inventory: makeInventory("alpha", "node-a", now1, RunningPair{Workload: w, ImageID: img}),
+			},
+			{
+				Server:    "beta",
+				NodeID:    "node-b",
+				Report:    makeReport("beta", "node-b", t1, t1.Add(3*time.Minute), t2, Succeeded, "", []Image{{ID: img, Owners: []Workload{w}, Findings: []Finding{sameKeyCrit}}}),
+				Inventory: makeInventory("beta", "node-b", now1, RunningPair{Workload: w, ImageID: img}),
+			},
+		},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now1)
+	if err != nil {
+		t.Fatalf("Merge 1: %v", err)
+	}
+	a1 := findAssessment(t, cp, w)
+	if !a1.Complete || a1.Severity() != "critical" {
+		t.Fatalf("a1 = %+v (sev=%q), want complete critical", a1, a1.Severity())
+	}
+	want1 := []Affected{
+		{ImageID: img, Finding: Finding{Advisory: "CVE-2026-2001", Package: "lib", Installed: "1.0", Fixed: "1.2, 1.3", Severity: "CRITICAL"}, Servers: []string{"alpha", "beta"}},
+		{ImageID: img, Finding: otherHigh, Servers: []string{"alpha"}},
+	}
+	if !reflect.DeepEqual(a1.Findings, want1) {
+		t.Fatalf("a1.Findings = %+v, want %+v", a1.Findings, want1)
+	}
+
+	// Next day: only HIGH findings remain, then the advisory set changes at the same severity.
+	highA := highFinding("CVE-2026-3001", "8.2.0")
+	highB := highFinding("CVE-2026-3002", "8.3.0")
+	cp2, err := Merge(cp, Evidence{
+		Servers: []Observation{
+			{
+				Server:    "alpha",
+				NodeID:    "node-a",
+				Report:    makeReport("alpha", "node-a", t2, t2.Add(2*time.Minute), t2.Add(24*time.Hour), Succeeded, "", []Image{{ID: img, Owners: []Workload{w}, Findings: []Finding{highA}}}),
+				Inventory: makeInventory("alpha", "node-a", now2, RunningPair{Workload: w, ImageID: img}),
+			},
+			{
+				Server:    "beta",
+				NodeID:    "node-b",
+				Report:    makeReport("beta", "node-b", t2, t2.Add(3*time.Minute), t2.Add(24*time.Hour), Succeeded, "", []Image{{ID: img, Owners: []Workload{w}, Findings: []Finding{highA}}}),
+				Inventory: makeInventory("beta", "node-b", now2, RunningPair{Workload: w, ImageID: img}),
+			},
+		},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now2)
+	if err != nil {
+		t.Fatalf("Merge 2: %v", err)
+	}
+	a2 := findAssessment(t, cp2, w)
+	if !a2.Complete || a2.Severity() != "warning" || len(a2.Findings) != 1 || a2.Findings[0].Finding.Advisory != "CVE-2026-3001" {
+		t.Fatalf("a2 = %+v (sev=%q)", a2, a2.Severity())
+	}
+
+	t3 := t2.Add(24 * time.Hour)
+	now3 := t3.Add(10 * time.Minute)
+	cp3, err := Merge(cp2, Evidence{
+		Servers: []Observation{
+			{
+				Server:    "alpha",
+				NodeID:    "node-a",
+				Report:    makeReport("alpha", "node-a", t3, t3.Add(2*time.Minute), t3.Add(24*time.Hour), Succeeded, "", []Image{{ID: img, Owners: []Workload{w}, Findings: []Finding{highB}}}),
+				Inventory: makeInventory("alpha", "node-a", now3, RunningPair{Workload: w, ImageID: img}),
+			},
+			{
+				Server:    "beta",
+				NodeID:    "node-b",
+				Report:    makeReport("beta", "node-b", t3, t3.Add(3*time.Minute), t3.Add(24*time.Hour), Succeeded, "", []Image{{ID: img, Owners: []Workload{w}, Findings: []Finding{highB}}}),
+				Inventory: makeInventory("beta", "node-b", now3, RunningPair{Workload: w, ImageID: img}),
+			},
+		},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now3)
+	if err != nil {
+		t.Fatalf("Merge 3: %v", err)
+	}
+	a3 := findAssessment(t, cp3, w)
+	if !a3.Complete || a3.Severity() != "warning" || len(a3.Findings) != 1 || a3.Findings[0].Finding.Advisory != "CVE-2026-3002" {
+		t.Fatalf("a3 = %+v (sev=%q), want updated same-severity advisory CVE-2026-3002", a3, a3.Severity())
+	}
+	if Detail(a2.Findings, !a2.Complete) == Detail(a3.Findings, !a3.Complete) {
+		t.Fatal("same-severity advisory change did not update detail")
+	}
+}
+
+func TestMergeReplacementAfterReportCommitSameServiceID(t *testing.T) {
+	t1 := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	now1 := t1.Add(10 * time.Minute)
+	now2 := t1.Add(15 * time.Minute)
+	next := t1.Add(24 * time.Hour)
+
+	w := mergeWorkload("prod", "web", "app")
+	sameOwner := []Owner{imageOwner(w, "svc-same-id", "shop-prod-web-app")}
+	imgA := imageID(10)
+	imgB := imageID(20)
+
+	t.Run("failing A replaced by B", func(t *testing.T) {
+		repA := makeReport("alpha", "node-a", t1, t1.Add(2*time.Minute), next, Succeeded, "", []Image{
+			{ID: imgA, Owners: []Workload{w}, Findings: []Finding{critFinding("CVE-2026-4001")}},
+		})
+		cp1, err := Merge(Checkpoint{}, Evidence{
+			Servers: []Observation{{
+				Server:    "alpha",
+				NodeID:    "node-a",
+				Report:    repA,
+				Inventory: makeInventory("alpha", "node-a", now1, RunningPair{Workload: w, ImageID: imgA}),
+			}},
+			Owners:            sameOwner,
+			OwnershipComplete: true,
+		}, now1)
+		if err != nil {
+			t.Fatalf("Merge 1: %v", err)
+		}
+
+		// Same service ID and workload, same committed report of A, but current inventory is now B.
+		cp2, err := Merge(cp1, Evidence{
+			Servers: []Observation{{
+				Server:    "alpha",
+				NodeID:    "node-a",
+				Report:    repA,
+				Inventory: makeInventory("alpha", "node-a", now2, RunningPair{Workload: w, ImageID: imgB}),
+			}},
+			Owners:            sameOwner,
+			OwnershipComplete: true,
+		}, now2)
+		if err != nil {
+			t.Fatalf("Merge 2: %v", err)
+		}
+		a := findAssessment(t, cp2, w)
+		if a.Complete {
+			t.Fatal("replacement B marked complete before scan")
+		}
+		if !reflect.DeepEqual(a.PendingIDs, []string{imgB}) {
+			t.Fatalf("PendingIDs = %v, want [%s]", a.PendingIDs, imgB)
+		}
+		if len(a.Findings) != 0 {
+			t.Fatalf("old image A findings leaked into current Findings: %+v", a.Findings)
+		}
+		wantRetained := &RetainedIncident{Severity: "critical", ImageIDs: []string{imgA}}
+		if !reflect.DeepEqual(a.Retained, wantRetained) {
+			t.Fatalf("Retained = %+v, want %+v", a.Retained, wantRetained)
+		}
+		if a.Severity() != "critical" {
+			t.Fatalf("Severity() = %q, want critical", a.Severity())
+		}
+	})
+
+	t.Run("clean A replaced by B", func(t *testing.T) {
+		repA := makeReport("alpha", "node-a", t1, t1.Add(2*time.Minute), next, Succeeded, "", []Image{
+			{ID: imgA, Owners: []Workload{w}, Findings: []Finding{}},
+		})
+		cp1, err := Merge(Checkpoint{}, Evidence{
+			Servers: []Observation{{
+				Server:    "alpha",
+				NodeID:    "node-a",
+				Report:    repA,
+				Inventory: makeInventory("alpha", "node-a", now1, RunningPair{Workload: w, ImageID: imgA}),
+			}},
+			Owners:            sameOwner,
+			OwnershipComplete: true,
+		}, now1)
+		if err != nil {
+			t.Fatalf("Merge 1: %v", err)
+		}
+		if got := findAssessment(t, cp1, w); !got.Complete || got.Severity() != "ok" {
+			t.Fatalf("initial clean A = %+v (sev=%q)", got, got.Severity())
+		}
+
+		cp2, err := Merge(cp1, Evidence{
+			Servers: []Observation{{
+				Server:    "alpha",
+				NodeID:    "node-a",
+				Report:    repA,
+				Inventory: makeInventory("alpha", "node-a", now2, RunningPair{Workload: w, ImageID: imgB}),
+			}},
+			Owners:            sameOwner,
+			OwnershipComplete: true,
+		}, now2)
+		if err != nil {
+			t.Fatalf("Merge 2: %v", err)
+		}
+		a := findAssessment(t, cp2, w)
+		if a.Complete || a.Severity() != "unknown" || !reflect.DeepEqual(a.PendingIDs, []string{imgB}) || a.Retained != nil {
+			t.Fatalf("clean A -> B = %+v (sev=%q), want incomplete unknown with pending B", a, a.Severity())
+		}
+	})
+}
+
+func TestReplacementRequiresItsOwnCleanAssessment(t *testing.T) {
+	t1 := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	t2 := t1.Add(24 * time.Hour)
+	t3 := t2.Add(24 * time.Hour)
+
+	w := mergeWorkload("prod", "web", "app")
+	owners := []Owner{imageOwner(w, "svc-web-1", "shop-prod-web-app")}
+	imgA := imageID(11)
+	imgB := imageID(22)
+
+	// 1. A failing.
+	now1 := t1.Add(10 * time.Minute)
+	repAFail := makeReport("alpha", "node-a", t1, t1.Add(2*time.Minute), t2, Succeeded, "", []Image{
+		{ID: imgA, Owners: []Workload{w}, Findings: []Finding{critFinding("CVE-2026-5001")}},
+	})
+	cp1, err := Merge(Checkpoint{}, Evidence{
+		Servers: []Observation{{
+			Server:    "alpha",
+			NodeID:    "node-a",
+			Report:    repAFail,
+			Inventory: makeInventory("alpha", "node-a", now1, RunningPair{Workload: w, ImageID: imgA}),
+		}},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now1)
+	if err != nil {
+		t.Fatalf("step 1: %v", err)
+	}
+
+	// 2. B pending (same service ID).
+	now2 := t1.Add(20 * time.Minute)
+	cp2, err := Merge(cp1, Evidence{
+		Servers: []Observation{{
+			Server:    "alpha",
+			NodeID:    "node-a",
+			Report:    repAFail,
+			Inventory: makeInventory("alpha", "node-a", now2, RunningPair{Workload: w, ImageID: imgB}),
+		}},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now2)
+	if err != nil {
+		t.Fatalf("step 2: %v", err)
+	}
+	a2 := findAssessment(t, cp2, w)
+	if a2.Complete || a2.Severity() != "critical" || a2.Retained == nil || !reflect.DeepEqual(a2.PendingIDs, []string{imgB}) {
+		t.Fatalf("step 2 assessment = %+v (sev=%q)", a2, a2.Severity())
+	}
+
+	// 3. Replayed / newer clean report of OLD image A while B is still running.
+	now3 := t2.Add(10 * time.Minute)
+	repAClean := makeReport("alpha", "node-a", t2, t2.Add(2*time.Minute), t3, Succeeded, "", []Image{
+		{ID: imgA, Owners: []Workload{w}, Findings: []Finding{}},
+	})
+	cp3, err := Merge(cp2, Evidence{
+		Servers: []Observation{{
+			Server:    "alpha",
+			NodeID:    "node-a",
+			Report:    repAClean,
+			Inventory: makeInventory("alpha", "node-a", now3, RunningPair{Workload: w, ImageID: imgB}),
+		}},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now3)
+	if err != nil {
+		t.Fatalf("step 3: %v", err)
+	}
+	a3 := findAssessment(t, cp3, w)
+	if a3.Complete || a3.Severity() != "critical" {
+		t.Fatalf("replayed clean A recovered or downgraded replacement B: %+v (sev=%q)", a3, a3.Severity())
+	}
+	wantRetained := &RetainedIncident{Severity: "critical", ImageIDs: []string{imgA}}
+	if !reflect.DeepEqual(a3.Retained, wantRetained) || !reflect.DeepEqual(a3.PendingIDs, []string{imgB}) {
+		t.Fatalf("step 3 retained/pending = %+v / %v", a3.Retained, a3.PendingIDs)
+	}
+
+	// 4. Successful clean assessment of B itself permits recovery.
+	now4 := t3.Add(10 * time.Minute)
+	repBClean := makeReport("alpha", "node-a", t3, t3.Add(2*time.Minute), t3.Add(24*time.Hour), Succeeded, "", []Image{
+		{ID: imgB, Owners: []Workload{w}, Findings: []Finding{}},
+	})
+	cp4, err := Merge(cp3, Evidence{
+		Servers: []Observation{{
+			Server:    "alpha",
+			NodeID:    "node-a",
+			Report:    repBClean,
+			Inventory: makeInventory("alpha", "node-a", now4, RunningPair{Workload: w, ImageID: imgB}),
+		}},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now4)
+	if err != nil {
+		t.Fatalf("step 4: %v", err)
+	}
+	a4 := findAssessment(t, cp4, w)
+	if !a4.Complete || a4.Severity() != "ok" || a4.Retained != nil || len(a4.PendingIDs) != 0 || len(a4.Findings) != 0 {
+		t.Fatalf("step 4 did not recover cleanly: %+v (sev=%q)", a4, a4.Severity())
+	}
+}
+
+func TestMergeRollingImageCoverage(t *testing.T) {
+	t1 := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	t2 := t1.Add(24 * time.Hour)
+
+	w := mergeWorkload("prod", "web", "app")
+	owners := []Owner{imageOwner(w, "svc-web-1", "shop-prod-web-app")}
+	imgA := imageID(31)
+	imgB := imageID(32)
+	critA := critFinding("CVE-2026-6001")
+
+	// Step 1: A runs on both servers, assessed with CRITICAL.
+	now1 := t1.Add(10 * time.Minute)
+	repAlphaA := makeReport("alpha", "node-a", t1, t1.Add(2*time.Minute), t2, Succeeded, "", []Image{
+		{ID: imgA, Owners: []Workload{w}, Findings: []Finding{critA}},
+	})
+	repBetaA := makeReport("beta", "node-b", t1, t1.Add(2*time.Minute), t2, Succeeded, "", []Image{
+		{ID: imgA, Owners: []Workload{w}, Findings: []Finding{critA}},
+	})
+	cp1, err := Merge(Checkpoint{}, Evidence{
+		Servers: []Observation{
+			{Server: "alpha", NodeID: "node-a", Report: repAlphaA, Inventory: makeInventory("alpha", "node-a", now1, RunningPair{Workload: w, ImageID: imgA})},
+			{Server: "beta", NodeID: "node-b", Report: repBetaA, Inventory: makeInventory("beta", "node-b", now1, RunningPair{Workload: w, ImageID: imgA})},
+		},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now1)
+	if err != nil {
+		t.Fatalf("step 1: %v", err)
+	}
+
+	// Step 2: Rolling update — alpha runs both A and B, beta runs B. Report still has only A.
+	now2 := t1.Add(15 * time.Minute)
+	cp2, err := Merge(cp1, Evidence{
+		Servers: []Observation{
+			{Server: "alpha", NodeID: "node-a", Report: repAlphaA, Inventory: makeInventory("alpha", "node-a", now2, RunningPair{Workload: w, ImageID: imgA}, RunningPair{Workload: w, ImageID: imgB})},
+			{Server: "beta", NodeID: "node-b", Report: repBetaA, Inventory: makeInventory("beta", "node-b", now2, RunningPair{Workload: w, ImageID: imgB})},
+		},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now2)
+	if err != nil {
+		t.Fatalf("step 2: %v", err)
+	}
+	a2 := findAssessment(t, cp2, w)
+	wantFindings2 := []Affected{{ImageID: imgA, Finding: critA, Servers: []string{"alpha"}}}
+	if a2.Complete || a2.Severity() != "critical" || !reflect.DeepEqual(a2.Findings, wantFindings2) || !reflect.DeepEqual(a2.PendingIDs, []string{imgB}) {
+		t.Fatalf("step 2 rolling = %+v (sev=%q), want findings %+v and pending [%s]", a2, a2.Severity(), wantFindings2, imgB)
+	}
+
+	// Step 3: A stops everywhere, only B runs, report still has only A.
+	now3 := t1.Add(20 * time.Minute)
+	cp3, err := Merge(cp2, Evidence{
+		Servers: []Observation{
+			{Server: "alpha", NodeID: "node-a", Report: repAlphaA, Inventory: makeInventory("alpha", "node-a", now3, RunningPair{Workload: w, ImageID: imgB})},
+			{Server: "beta", NodeID: "node-b", Report: repBetaA, Inventory: makeInventory("beta", "node-b", now3, RunningPair{Workload: w, ImageID: imgB})},
+		},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now3)
+	if err != nil {
+		t.Fatalf("step 3: %v", err)
+	}
+	a3 := findAssessment(t, cp3, w)
+	if a3.Complete || len(a3.Findings) != 0 || !reflect.DeepEqual(a3.PendingIDs, []string{imgB}) || a3.Severity() != "critical" {
+		t.Fatalf("step 3 after A stopped = %+v (sev=%q)", a3, a3.Severity())
+	}
+	if a3.Retained == nil || a3.Retained.Severity != "critical" || !reflect.DeepEqual(a3.Retained.ImageIDs, []string{imgA}) {
+		t.Fatalf("step 3 Retained = %+v, want critical for A", a3.Retained)
+	}
+
+	// Step 4: Scan assesses both A (failing) and B (clean) while both run, then A stops -> recovers cleanly.
+	now4 := t2.Add(10 * time.Minute)
+	repAlphaBoth := makeReport("alpha", "node-a", t2, t2.Add(2*time.Minute), t2.Add(24*time.Hour), Succeeded, "", []Image{
+		{ID: imgA, Owners: []Workload{w}, Findings: []Finding{critA}},
+		{ID: imgB, Owners: []Workload{w}, Findings: []Finding{}},
+	})
+	repBetaB := makeReport("beta", "node-b", t2, t2.Add(2*time.Minute), t2.Add(24*time.Hour), Succeeded, "", []Image{
+		{ID: imgB, Owners: []Workload{w}, Findings: []Finding{}},
+	})
+	cp4, err := Merge(cp2, Evidence{
+		Servers: []Observation{
+			{Server: "alpha", NodeID: "node-a", Report: repAlphaBoth, Inventory: makeInventory("alpha", "node-a", now4, RunningPair{Workload: w, ImageID: imgA}, RunningPair{Workload: w, ImageID: imgB})},
+			{Server: "beta", NodeID: "node-b", Report: repBetaB, Inventory: makeInventory("beta", "node-b", now4, RunningPair{Workload: w, ImageID: imgB})},
+		},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now4)
+	if err != nil {
+		t.Fatalf("step 4: %v", err)
+	}
+	a4 := findAssessment(t, cp4, w)
+	if !a4.Complete || len(a4.PendingIDs) != 0 || a4.Severity() != "critical" {
+		t.Fatalf("step 4 both assessed = %+v (sev=%q)", a4, a4.Severity())
+	}
+	now5 := t2.Add(15 * time.Minute)
+	cp5, err := Merge(cp4, Evidence{
+		Servers: []Observation{
+			{Server: "alpha", NodeID: "node-a", Report: repAlphaBoth, Inventory: makeInventory("alpha", "node-a", now5, RunningPair{Workload: w, ImageID: imgB})},
+			{Server: "beta", NodeID: "node-b", Report: repBetaB, Inventory: makeInventory("beta", "node-b", now5, RunningPair{Workload: w, ImageID: imgB})},
+		},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now5)
+	if err != nil {
+		t.Fatalf("step 5: %v", err)
+	}
+	a5 := findAssessment(t, cp5, w)
+	if !a5.Complete || a5.Severity() != "ok" || len(a5.Findings) != 0 || a5.Retained != nil {
+		t.Fatalf("step 5 after A stopped with B clean = %+v (sev=%q)", a5, a5.Severity())
+	}
+}
+
+func TestMergePartialCoverageNeverRecovers(t *testing.T) {
+	t1 := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	t2 := t1.Add(24 * time.Hour)
+	t3 := t2.Add(24 * time.Hour)
+
+	w := mergeWorkload("prod", "web", "app")
+	compW := composeWorkload("prod", "db", "postgres")
+	owners := []Owner{
+		imageOwner(w, "svc-web-1", "shop-prod-web-app"),
+		composeOwner("prod", "db", "", "shop-prod-db"),
+	}
+	img := imageID(41)
+	crit := critFinding("CVE-2026-7001")
+
+	// 1. Critical on both servers.
+	now1 := t1.Add(10 * time.Minute)
+	repAlpha1 := makeReport("alpha", "node-a", t1, t1.Add(2*time.Minute), t2, Succeeded, "", []Image{
+		{ID: img, Owners: []Workload{w}, Findings: []Finding{crit}},
+	})
+	repBeta1 := makeReport("beta", "node-b", t1, t1.Add(3*time.Minute), t2, Succeeded, "", []Image{
+		{ID: img, Owners: []Workload{w}, Findings: []Finding{crit}},
+	})
+	cp1, err := Merge(Checkpoint{}, Evidence{
+		Servers: []Observation{
+			{Server: "alpha", NodeID: "node-a", Report: repAlpha1, Inventory: makeInventory("alpha", "node-a", now1, RunningPair{Workload: w, ImageID: img})},
+			{Server: "beta", NodeID: "node-b", Report: repBeta1, Inventory: makeInventory("beta", "node-b", now1, RunningPair{Workload: w, ImageID: img})},
+		},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now1)
+	if err != nil {
+		t.Fatalf("step 1: %v", err)
+	}
+
+	// Re-reading the identical success one minute later is idempotent.
+	now1b := now1.Add(time.Minute)
+	cp1b, err := Merge(cp1, Evidence{
+		Servers: []Observation{
+			{Server: "alpha", NodeID: "node-a", Report: repAlpha1, Inventory: makeInventory("alpha", "node-a", now1b, RunningPair{Workload: w, ImageID: img})},
+			{Server: "beta", NodeID: "node-b", Report: repBeta1, Inventory: makeInventory("beta", "node-b", now1b, RunningPair{Workload: w, ImageID: img})},
+		},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now1b)
+	if err != nil {
+		t.Fatalf("idempotent re-read: %v", err)
+	}
+	if !bytes.Equal(encoded(t, cp1), encoded(t, cp1b)) {
+		t.Fatal("re-reading identical success changed checkpoint bytes")
+	}
+
+	// 2. Remote server beta becomes unavailable.
+	now2 := t1.Add(20 * time.Minute)
+	cp2, err := Merge(cp1b, Evidence{
+		Servers: []Observation{
+			{Server: "alpha", NodeID: "node-a", Report: repAlpha1, Inventory: makeInventory("alpha", "node-a", now2, RunningPair{Workload: w, ImageID: img})},
+			{Server: "beta", NodeID: "node-b", Reason: "disconnected"},
+		},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now2)
+	if err != nil {
+		t.Fatalf("step 2: %v", err)
+	}
+	covBeta2 := findCoverage(t, cp2, "node-b")
+	if covBeta2.Status != Failed || !covBeta2.RequireAfter.Equal(t1) {
+		t.Fatalf("beta coverage during outage = %+v, want Failed with RequireAfter=%s", covBeta2, t1)
+	}
+	a2 := findAssessment(t, cp2, w)
+	if a2.Complete || a2.Severity() != "critical" {
+		t.Fatalf("step 2 assessment = %+v (sev=%q)", a2, a2.Severity())
+	}
+
+	// 3. Local server alpha scans clean while beta is still unavailable -> must NOT recover.
+	now3 := t2.Add(10 * time.Minute)
+	repAlphaClean := makeReport("alpha", "node-a", t2, t2.Add(2*time.Minute), t3, Succeeded, "", []Image{
+		{ID: img, Owners: []Workload{w}, Findings: []Finding{}},
+	})
+	cp3, err := Merge(cp2, Evidence{
+		Servers: []Observation{
+			{Server: "alpha", NodeID: "node-a", Report: repAlphaClean, Inventory: makeInventory("alpha", "node-a", now3, RunningPair{Workload: w, ImageID: img})},
+			{Server: "beta", NodeID: "node-b", Reason: "disconnected"},
+		},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now3)
+	if err != nil {
+		t.Fatalf("step 3: %v", err)
+	}
+	a3 := findAssessment(t, cp3, w)
+	if a3.Complete || a3.Severity() != "critical" {
+		t.Fatalf("local clean recovered during remote outage: %+v (sev=%q)", a3, a3.Severity())
+	}
+	if len(a3.Findings) != 1 || !reflect.DeepEqual(a3.Findings[0].Servers, []string{"beta"}) {
+		t.Fatalf("expected beta stale finding preserved, got %+v", a3.Findings)
+	}
+
+	// 4. Remote reconnects with the unchanged pre-disconnect report (Slot == t1) -> must NOT recover.
+	// Even if alpha has a fresh clean report and beta sends an unchanged pre-disconnect report (clean or failing).
+	now4 := t1.Add(30 * time.Minute)
+	repAlphaCleanEarly := makeReport("alpha", "node-a", t1.Add(25*time.Minute), t1.Add(26*time.Minute), t2, Succeeded, "", []Image{
+		{ID: img, Owners: []Workload{w}, Findings: []Finding{}},
+	})
+	cp4, err := Merge(cp2, Evidence{
+		Servers: []Observation{
+			{Server: "alpha", NodeID: "node-a", Report: repAlphaCleanEarly, Inventory: makeInventory("alpha", "node-a", now4, RunningPair{Workload: w, ImageID: img})},
+			{Server: "beta", NodeID: "node-b", Report: repBeta1, Inventory: makeInventory("beta", "node-b", now4, RunningPair{Workload: w, ImageID: img})},
+		},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now4)
+	if err != nil {
+		t.Fatalf("step 4: %v", err)
+	}
+	covBeta4 := findCoverage(t, cp4, "node-b")
+	if covBeta4.Status == Succeeded || !covBeta4.RequireAfter.Equal(t1) {
+		t.Fatalf("unchanged pre-disconnect report cleared coverage requirement: %+v", covBeta4)
+	}
+	a4 := findAssessment(t, cp4, w)
+	if a4.Complete || a4.Severity() != "critical" {
+		t.Fatalf("unchanged pre-disconnect report recovered incident: %+v (sev=%q)", a4, a4.Severity())
+	}
+
+	// 5. Fresh remote clean report (Slot == t2 > t1) recovers the incident.
+	now5 := t2.Add(15 * time.Minute)
+	repBetaClean := makeReport("beta", "node-b", t2, t2.Add(3*time.Minute), t3, Succeeded, "", []Image{
+		{ID: img, Owners: []Workload{w}, Findings: []Finding{}},
+	})
+	cp5, err := Merge(cp4, Evidence{
+		Servers: []Observation{
+			{Server: "alpha", NodeID: "node-a", Report: repAlphaClean, Inventory: makeInventory("alpha", "node-a", now5, RunningPair{Workload: w, ImageID: img})},
+			{Server: "beta", NodeID: "node-b", Report: repBetaClean, Inventory: makeInventory("beta", "node-b", now5, RunningPair{Workload: w, ImageID: img})},
+		},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now5)
+	if err != nil {
+		t.Fatalf("step 5: %v", err)
+	}
+	covBeta5 := findCoverage(t, cp5, "node-b")
+	if covBeta5.Status != Succeeded || !covBeta5.RequireAfter.IsZero() {
+		t.Fatalf("fresh remote clean did not clear RequireAfter: %+v", covBeta5)
+	}
+	a5 := findAssessment(t, cp5, w)
+	if !a5.Complete || a5.Severity() != "ok" || len(a5.Findings) != 0 || a5.Retained != nil {
+		t.Fatalf("fresh remote clean did not recover: %+v (sev=%q)", a5, a5.Severity())
+	}
+
+	// Compose placement Gap makes the affected Compose workload incomplete without affecting unrelated workloads.
+	compImg := imageID(42)
+	repAlphaWithComp := makeReport("alpha", "node-a", t2, t2.Add(2*time.Minute), t3, Succeeded, "", []Image{
+		{ID: img, Owners: []Workload{w}, Findings: []Finding{}},
+		{ID: compImg, Owners: []Workload{compW}, Findings: []Finding{}},
+	})
+	cpGap, err := Merge(cp5, Evidence{
+		Servers: []Observation{
+			{Server: "alpha", NodeID: "node-a", Report: repAlphaWithComp, Inventory: makeInventory("alpha", "node-a", now5, RunningPair{Workload: w, ImageID: img}, RunningPair{Workload: compW, ImageID: compImg})},
+			{Server: "beta", NodeID: "node-b", Report: repBetaClean, Inventory: makeInventory("beta", "node-b", now5, RunningPair{Workload: w, ImageID: img})},
+		},
+		Owners:            owners,
+		Gaps:              []Gap{{Workload: Workload{Project: "shop", Environment: "prod", App: "db", Kind: "compose"}, Reason: "ambiguous compose placement"}},
+		OwnershipComplete: true,
+	}, now5)
+	if err != nil {
+		t.Fatalf("gap merge: %v", err)
+	}
+	if gotW := findAssessment(t, cpGap, w); !gotW.Complete || gotW.Severity() != "ok" {
+		t.Fatalf("unrelated workload affected by compose gap: %+v", gotW)
+	}
+	if gotComp := findAssessment(t, cpGap, compW); gotComp.Complete || gotComp.Severity() != "unknown" {
+		t.Fatalf("compose workload with placement gap = %+v (sev=%q), want incomplete unknown", gotComp, gotComp.Severity())
+	}
+
+	// A failed attempt or stale inventory makes coverage incomplete immediately.
+	repBetaFailed := makeReport("beta", "node-b", t2.Add(time.Hour), t2.Add(time.Hour+time.Minute), t3, Failed, "database", nil)
+	repBetaFailed.LastSuccess = repBetaClean.LastSuccess
+	cpFailed, err := Merge(cp5, Evidence{
+		Servers: []Observation{
+			{Server: "alpha", NodeID: "node-a", Report: repAlphaClean, Inventory: makeInventory("alpha", "node-a", t2.Add(time.Hour+2*time.Minute), RunningPair{Workload: w, ImageID: img})},
+			{Server: "beta", NodeID: "node-b", Report: repBetaFailed, Inventory: makeInventory("beta", "node-b", t2.Add(time.Hour+2*time.Minute), RunningPair{Workload: w, ImageID: img})},
+		},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, t2.Add(time.Hour+2*time.Minute))
+	if err != nil {
+		t.Fatalf("failed scan merge: %v", err)
+	}
+	if cov := findCoverage(t, cpFailed, "node-b"); cov.Status != Failed || cov.Reason != "database" {
+		t.Fatalf("failed scan coverage = %+v", cov)
+	}
+	if a := findAssessment(t, cpFailed, w); a.Complete || a.Severity() != "unknown" {
+		t.Fatalf("failed scan assessment = %+v (sev=%q)", a, a.Severity())
+	}
+
+	// Stale inventory (older than MaxInventoryAge) makes coverage incomplete and sets RequireAfter.
+	staleNow := t2.Add(2 * time.Hour)
+	cpStaleInv, err := Merge(cp5, Evidence{
+		Servers: []Observation{
+			{Server: "alpha", NodeID: "node-a", Report: repAlphaClean, Inventory: makeInventory("alpha", "node-a", staleNow, RunningPair{Workload: w, ImageID: img})},
+			{Server: "beta", NodeID: "node-b", Report: repBetaClean, Inventory: makeInventory("beta", "node-b", staleNow.Add(-MaxInventoryAge-time.Second), RunningPair{Workload: w, ImageID: img})},
+		},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, staleNow)
+	if err != nil {
+		t.Fatalf("stale inventory merge: %v", err)
+	}
+	if cov := findCoverage(t, cpStaleInv, "node-b"); cov.Status != Failed || cov.Reason != "stale inventory" || !cov.RequireAfter.Equal(t2) {
+		t.Fatalf("stale inventory coverage = %+v", cov)
+	}
+
+	// Overdue report (past Next + RunBudget) makes coverage incomplete.
+	overdueNow := t3.Add(RunBudget + time.Second)
+	cpOverdue, err := Merge(cp5, Evidence{
+		Servers: []Observation{
+			{Server: "alpha", NodeID: "node-a", Report: repAlphaClean, Inventory: makeInventory("alpha", "node-a", overdueNow, RunningPair{Workload: w, ImageID: img})},
+			{Server: "beta", NodeID: "node-b", Report: repBetaClean, Inventory: makeInventory("beta", "node-b", overdueNow, RunningPair{Workload: w, ImageID: img})},
+		},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, overdueNow)
+	if err != nil {
+		t.Fatalf("overdue merge: %v", err)
+	}
+	if cov := findCoverage(t, cpOverdue, "node-a"); cov.Status != Failed || cov.Reason != "overdue" {
+		t.Fatalf("overdue coverage = %+v", cov)
+	}
+	if a := findAssessment(t, cpOverdue, w); a.Complete || a.Severity() != "unknown" {
+		t.Fatalf("overdue assessment = %+v (sev=%q)", a, a.Severity())
+	}
+}
+
+func TestMergeStillRaisesNewFailuresDuringOutage(t *testing.T) {
+	t1 := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	t2 := t1.Add(24 * time.Hour)
+	t3 := t2.Add(24 * time.Hour)
+
+	web := mergeWorkload("prod", "web", "app")
+	api := mergeWorkload("prod", "api", "app")
+	owners := []Owner{
+		imageOwner(web, "svc-web", "shop-prod-web-app"),
+		imageOwner(api, "svc-api", "shop-prod-api-app"),
+	}
+	imgWeb := imageID(51)
+	imgAPI := imageID(52)
+
+	// Initial state: web is CRITICAL (on alpha only); api is OK (on both).
+	now1 := t1.Add(10 * time.Minute)
+	cp1, err := Merge(Checkpoint{}, Evidence{
+		Servers: []Observation{
+			{
+				Server: "alpha",
+				NodeID: "node-a",
+				Report: makeReport("alpha", "node-a", t1, t1.Add(2*time.Minute), t2, Succeeded, "", []Image{
+					{ID: imgWeb, Owners: []Workload{web}, Findings: []Finding{critFinding("CVE-2026-8001")}},
+					{ID: imgAPI, Owners: []Workload{api}, Findings: []Finding{}},
+				}),
+				Inventory: makeInventory("alpha", "node-a", now1, RunningPair{Workload: web, ImageID: imgWeb}, RunningPair{Workload: api, ImageID: imgAPI}),
+			},
+			{
+				Server: "beta",
+				NodeID: "node-b",
+				Report: makeReport("beta", "node-b", t1, t1.Add(2*time.Minute), t2, Succeeded, "", []Image{
+					{ID: imgAPI, Owners: []Workload{api}, Findings: []Finding{}},
+				}),
+				Inventory: makeInventory("beta", "node-b", now1, RunningPair{Workload: api, ImageID: imgAPI}),
+			},
+		},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now1)
+	if err != nil {
+		t.Fatalf("step 1: %v", err)
+	}
+
+	// During beta outage, alpha reports:
+	// - api gets a NEW critical finding -> must raise to critical immediately.
+	// - web reports only HIGH (fixed) -> must NOT downgrade retained critical while coverage is incomplete.
+	now2 := t2.Add(10 * time.Minute)
+	newCrit := critFinding("CVE-2026-8002")
+	onlyHigh := highFinding("CVE-2026-8003", "8.4.0")
+	repAlpha2 := makeReport("alpha", "node-a", t2, t2.Add(2*time.Minute), t3, Succeeded, "", []Image{
+		{ID: imgWeb, Owners: []Workload{web}, Findings: []Finding{onlyHigh}},
+		{ID: imgAPI, Owners: []Workload{api}, Findings: []Finding{newCrit}},
+	})
+	cp2, err := Merge(cp1, Evidence{
+		Servers: []Observation{
+			{
+				Server:    "alpha",
+				NodeID:    "node-a",
+				Report:    repAlpha2,
+				Inventory: makeInventory("alpha", "node-a", now2, RunningPair{Workload: web, ImageID: imgWeb}, RunningPair{Workload: api, ImageID: imgAPI}),
+			},
+			{Server: "beta", NodeID: "node-b", Reason: "disconnected"},
+		},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now2)
+	if err != nil {
+		t.Fatalf("step 2: %v", err)
+	}
+
+	aAPI := findAssessment(t, cp2, api)
+	if aAPI.Complete || aAPI.Severity() != "critical" || len(aAPI.Findings) != 1 || aAPI.Findings[0].Finding.Advisory != "CVE-2026-8002" {
+		t.Fatalf("api did not raise new critical during outage: %+v (sev=%q)", aAPI, aAPI.Severity())
+	}
+	aWeb := findAssessment(t, cp2, web)
+	if aWeb.Complete || aWeb.Severity() != "critical" {
+		t.Fatalf("web downgraded from critical while coverage was incomplete: %+v (sev=%q)", aWeb, aWeb.Severity())
+	}
+
+	// Once beta returns with a fresh scan, web can legitimately downgrade to warning.
+	now3 := t2.Add(15 * time.Minute)
+	repBeta2 := makeReport("beta", "node-b", t2, t2.Add(3*time.Minute), t3, Succeeded, "", []Image{
+		{ID: imgAPI, Owners: []Workload{api}, Findings: []Finding{newCrit}},
+	})
+	cp3, err := Merge(cp2, Evidence{
+		Servers: []Observation{
+			{Server: "alpha", NodeID: "node-a", Report: repAlpha2, Inventory: makeInventory("alpha", "node-a", now3, RunningPair{Workload: web, ImageID: imgWeb}, RunningPair{Workload: api, ImageID: imgAPI})},
+			{Server: "beta", NodeID: "node-b", Report: repBeta2, Inventory: makeInventory("beta", "node-b", now3, RunningPair{Workload: api, ImageID: imgAPI})},
+		},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now3)
+	if err != nil {
+		t.Fatalf("step 3: %v", err)
+	}
+	aWeb3 := findAssessment(t, cp3, web)
+	if !aWeb3.Complete || aWeb3.Severity() != "warning" || aWeb3.Retained != nil {
+		t.Fatalf("web after complete coverage = %+v (sev=%q), want complete warning", aWeb3, aWeb3.Severity())
+	}
+}
+
+func TestMergeRestartKeepsFreshnessRequirement(t *testing.T) {
+	t1 := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	t2 := t1.Add(24 * time.Hour)
+	t3 := t2.Add(24 * time.Hour)
+
+	w := mergeWorkload("prod", "web", "app")
+	owners := []Owner{imageOwner(w, "svc-web", "shop-prod-web-app")}
+	img := imageID(61)
+
+	// Initial state: alpha failing, beta clean at slot t1.
+	now1 := t1.Add(10 * time.Minute)
+	repAlpha1 := makeReport("alpha", "node-a", t1, t1.Add(2*time.Minute), t2, Succeeded, "", []Image{
+		{ID: img, Owners: []Workload{w}, Findings: []Finding{critFinding("CVE-2026-9001")}},
+	})
+	repBeta1 := makeReport("beta", "node-b", t1, t1.Add(2*time.Minute), t2, Succeeded, "", []Image{
+		{ID: img, Owners: []Workload{w}, Findings: []Finding{}},
+	})
+	cp1, err := Merge(Checkpoint{}, Evidence{
+		Servers: []Observation{
+			{Server: "alpha", NodeID: "node-a", Report: repAlpha1, Inventory: makeInventory("alpha", "node-a", now1, RunningPair{Workload: w, ImageID: img})},
+			{Server: "beta", NodeID: "node-b", Report: repBeta1, Inventory: makeInventory("beta", "node-b", now1, RunningPair{Workload: w, ImageID: img})},
+		},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now1)
+	if err != nil {
+		t.Fatalf("step 1: %v", err)
+	}
+
+	// Disconnect beta while alpha turns clean -> beta records RequireAfter = t1.
+	now2 := t1.Add(20 * time.Minute)
+	repAlphaClean := makeReport("alpha", "node-a", t1.Add(15*time.Minute), t1.Add(16*time.Minute), t2, Succeeded, "", []Image{
+		{ID: img, Owners: []Workload{w}, Findings: []Finding{}},
+	})
+	cpOutage, err := Merge(cp1, Evidence{
+		Servers: []Observation{
+			{Server: "alpha", NodeID: "node-a", Report: repAlphaClean, Inventory: makeInventory("alpha", "node-a", now2, RunningPair{Workload: w, ImageID: img})},
+			{Server: "beta", NodeID: "node-b", Reason: "disconnected"},
+		},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now2)
+	if err != nil {
+		t.Fatalf("outage merge: %v", err)
+	}
+
+	// Simulate restart by marshaling and decoding the checkpoint.
+	raw := encoded(t, cpOutage)
+	reloaded, err := DecodeCheckpoint(raw, now2)
+	if err != nil {
+		t.Fatalf("DecodeCheckpoint: %v", err)
+	}
+	if !bytes.Equal(raw, encoded(t, reloaded)) {
+		t.Fatal("checkpoint round-trip changed canonical bytes")
+	}
+	if cov := findCoverage(t, reloaded, "node-b"); !cov.RequireAfter.Equal(t1) {
+		t.Fatalf("reloaded RequireAfter = %s, want %s", cov.RequireAfter, t1)
+	}
+
+	// After restart, beta reconnects with its unchanged pre-disconnect CLEAN report (slot t1).
+	// Must NOT recover because RequireAfter == t1 survived restart!
+	now3 := t1.Add(25 * time.Minute)
+	cpAfterStale, err := Merge(reloaded, Evidence{
+		Servers: []Observation{
+			{Server: "alpha", NodeID: "node-a", Report: repAlphaClean, Inventory: makeInventory("alpha", "node-a", now3, RunningPair{Workload: w, ImageID: img})},
+			{Server: "beta", NodeID: "node-b", Report: repBeta1, Inventory: makeInventory("beta", "node-b", now3, RunningPair{Workload: w, ImageID: img})},
+		},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now3)
+	if err != nil {
+		t.Fatalf("post-restart stale reconnect: %v", err)
+	}
+	aStale := findAssessment(t, cpAfterStale, w)
+	if aStale.Complete || aStale.Severity() != "critical" {
+		t.Fatalf("stale pre-disconnect clean report recovered after restart: %+v (sev=%q)", aStale, aStale.Severity())
+	}
+
+	// Fresh clean scan from beta (slot t2 > t1) now clears RequireAfter and recovers.
+	now4 := t2.Add(10 * time.Minute)
+	repAlpha2 := makeReport("alpha", "node-a", t2, t2.Add(2*time.Minute), t3, Succeeded, "", []Image{
+		{ID: img, Owners: []Workload{w}, Findings: []Finding{}},
+	})
+	repBeta2 := makeReport("beta", "node-b", t2, t2.Add(3*time.Minute), t3, Succeeded, "", []Image{
+		{ID: img, Owners: []Workload{w}, Findings: []Finding{}},
+	})
+	cpRecovered, err := Merge(cpAfterStale, Evidence{
+		Servers: []Observation{
+			{Server: "alpha", NodeID: "node-a", Report: repAlpha2, Inventory: makeInventory("alpha", "node-a", now4, RunningPair{Workload: w, ImageID: img})},
+			{Server: "beta", NodeID: "node-b", Report: repBeta2, Inventory: makeInventory("beta", "node-b", now4, RunningPair{Workload: w, ImageID: img})},
+		},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now4)
+	if err != nil {
+		t.Fatalf("fresh recovery: %v", err)
+	}
+	if a := findAssessment(t, cpRecovered, w); !a.Complete || a.Severity() != "ok" {
+		t.Fatalf("fresh post-restart scan did not recover: %+v (sev=%q)", a, a.Severity())
+	}
+
+	// Verify DecodeCheckpoint rejects malformed checkpoints.
+	completeWithRetained := cpOutage
+	completeWithRetained.Assessments = slices.Clone(cpOutage.Assessments)
+	completeWithRetained.Assessments[0].Complete = true
+	for name, bad := range map[string][]byte{
+		"empty":                  []byte(`{}`),
+		"duplicate key":          bytes.Replace(raw, []byte(`"version":1`), []byte(`"version":1,"version":1`), 1),
+		"trailing":               append(bytes.Clone(raw), []byte(` {}`)...),
+		"wrong version":          bytes.Replace(raw, []byte(`"version":1`), []byte(`"version":2`), 1),
+		"complete with retained": encoded(t, completeWithRetained),
+		"impossible offset":      bytes.Replace(raw, []byte(`"require_after":"2026-12-15T02:00:00Z"`), []byte(`"require_after":"2026-12-15T02:00:00+00:60"`), 1),
+	} {
+		if _, err := DecodeCheckpoint(bad, now2); err == nil {
+			t.Errorf("DecodeCheckpoint accepted %s", name)
+		}
+	}
+}
+
+func TestMergeRestartKeepsReplacementIncidentSeparate(t *testing.T) {
+	t1 := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	t2 := t1.Add(24 * time.Hour)
+	now1 := t1.Add(10 * time.Minute)
+	now2 := t1.Add(15 * time.Minute)
+	now3 := t1.Add(20 * time.Minute)
+
+	w := mergeWorkload("prod", "web", "app")
+	owners := []Owner{imageOwner(w, "svc-web", "shop-prod-web-app")}
+	imgA := imageID(71)
+	imgB := imageID(72)
+
+	repA := makeReport("alpha", "node-a", t1, t1.Add(2*time.Minute), t2, Succeeded, "", []Image{
+		{ID: imgA, Owners: []Workload{w}, Findings: []Finding{highFinding("CVE-2026-9100", "8.5.0")}},
+	})
+	cp1, err := Merge(Checkpoint{}, Evidence{
+		Servers: []Observation{{
+			Server:    "alpha",
+			NodeID:    "node-a",
+			Report:    repA,
+			Inventory: makeInventory("alpha", "node-a", now1, RunningPair{Workload: w, ImageID: imgA}),
+		}},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now1)
+	if err != nil {
+		t.Fatalf("step 1: %v", err)
+	}
+
+	cp2, err := Merge(cp1, Evidence{
+		Servers: []Observation{{
+			Server:    "alpha",
+			NodeID:    "node-a",
+			Report:    repA,
+			Inventory: makeInventory("alpha", "node-a", now2, RunningPair{Workload: w, ImageID: imgB}),
+		}},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now2)
+	if err != nil {
+		t.Fatalf("step 2: %v", err)
+	}
+
+	raw := encoded(t, cp2)
+	reloaded, err := DecodeCheckpoint(raw, now2)
+	if err != nil {
+		t.Fatalf("DecodeCheckpoint: %v", err)
+	}
+	a := findAssessment(t, reloaded, w)
+	if a.Complete || len(a.Findings) != 0 || !reflect.DeepEqual(a.PendingIDs, []string{imgB}) {
+		t.Fatalf("reloaded replacement = %+v", a)
+	}
+	wantRetained := &RetainedIncident{Severity: "warning", ImageIDs: []string{imgA}}
+	if !reflect.DeepEqual(a.Retained, wantRetained) || a.Severity() != "warning" {
+		t.Fatalf("reloaded retained = %+v (sev=%q), want %+v", a.Retained, a.Severity(), wantRetained)
+	}
+
+	// Merging again after restart before B is scanned preserves the separation.
+	cp3, err := Merge(reloaded, Evidence{
+		Servers: []Observation{{
+			Server:    "alpha",
+			NodeID:    "node-a",
+			Report:    repA,
+			Inventory: makeInventory("alpha", "node-a", now3, RunningPair{Workload: w, ImageID: imgB}),
+		}},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now3)
+	if err != nil {
+		t.Fatalf("step 3: %v", err)
+	}
+	a3 := findAssessment(t, cp3, w)
+	if a3.Complete || len(a3.Findings) != 0 || !reflect.DeepEqual(a3.PendingIDs, []string{imgB}) || !reflect.DeepEqual(a3.Retained, wantRetained) {
+		t.Fatalf("post-restart replacement = %+v", a3)
+	}
+}
+
+func TestMergeRetiresOnlyWithCompleteOwnership(t *testing.T) {
+	t1 := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	t2 := t1.Add(24 * time.Hour)
+	now1 := t1.Add(10 * time.Minute)
+	now2 := t1.Add(15 * time.Minute)
+
+	w := mergeWorkload("prod", "web", "app")
+	owners := []Owner{imageOwner(w, "svc-web", "shop-prod-web-app")}
+	imgA := imageID(81)
+	imgB := imageID(82)
+
+	repAlpha := makeReport("alpha", "node-a", t1, t1.Add(2*time.Minute), t2, Succeeded, "", []Image{
+		{ID: imgA, Owners: []Workload{w}, Findings: []Finding{critFinding("CVE-2026-9200")}},
+	})
+	repBeta := makeReport("beta", "node-b", t1, t1.Add(2*time.Minute), t2, Succeeded, "", []Image{})
+
+	cp1, err := Merge(Checkpoint{}, Evidence{
+		Servers: []Observation{
+			{Server: "alpha", NodeID: "node-a", Report: repAlpha, Inventory: makeInventory("alpha", "node-a", now1, RunningPair{Workload: w, ImageID: imgA})},
+			{Server: "beta", NodeID: "node-b", Report: repBeta, Inventory: makeInventory("beta", "node-b", now1)},
+		},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now1)
+	if err != nil {
+		t.Fatalf("initial merge: %v", err)
+	}
+
+	t.Run("unavailable inventory prevents retirement", func(t *testing.T) {
+		cp, err := Merge(cp1, Evidence{
+			Servers: []Observation{
+				{Server: "alpha", NodeID: "node-a", Report: repAlpha, Inventory: nil},
+				{Server: "beta", NodeID: "node-b", Report: repBeta, Inventory: makeInventory("beta", "node-b", now2)},
+			},
+			Owners:            []Owner{},
+			OwnershipComplete: true,
+		}, now2)
+		if err != nil {
+			t.Fatalf("Merge: %v", err)
+		}
+		if !hasAssessment(cp, w) {
+			t.Fatal("retired workload when its server inventory was nil")
+		}
+		if a := findAssessment(t, cp, w); a.Complete || a.Severity() != "critical" {
+			t.Fatalf("preserved workload = %+v (sev=%q)", a, a.Severity())
+		}
+	})
+
+	t.Run("incomplete ownership prevents retirement", func(t *testing.T) {
+		cp, err := Merge(cp1, Evidence{
+			Servers: []Observation{
+				{Server: "alpha", NodeID: "node-a", Report: repAlpha, Inventory: makeInventory("alpha", "node-a", now2)},
+				{Server: "beta", NodeID: "node-b", Report: repBeta, Inventory: makeInventory("beta", "node-b", now2)},
+			},
+			Owners:            []Owner{},
+			OwnershipComplete: false,
+		}, now2)
+		if err != nil {
+			t.Fatalf("Merge: %v", err)
+		}
+		if !hasAssessment(cp, w) {
+			t.Fatal("retired workload when ownership was incomplete")
+		}
+		if a := findAssessment(t, cp, w); a.Complete || a.Severity() != "critical" {
+			t.Fatalf("preserved workload = %+v (sev=%q)", a, a.Severity())
+		}
+	})
+
+	t.Run("replacement is not retired", func(t *testing.T) {
+		cp, err := Merge(cp1, Evidence{
+			Servers: []Observation{
+				{Server: "alpha", NodeID: "node-a", Report: repAlpha, Inventory: makeInventory("alpha", "node-a", now2, RunningPair{Workload: w, ImageID: imgB})},
+				{Server: "beta", NodeID: "node-b", Report: repBeta, Inventory: makeInventory("beta", "node-b", now2)},
+			},
+			Owners:            owners,
+			OwnershipComplete: true,
+		}, now2)
+		if err != nil {
+			t.Fatalf("Merge: %v", err)
+		}
+		a := findAssessment(t, cp, w)
+		if a.Complete || a.Severity() != "critical" || !reflect.DeepEqual(a.PendingIDs, []string{imgB}) {
+			t.Fatalf("replacement = %+v (sev=%q)", a, a.Severity())
+		}
+	})
+
+	t.Run("proven removal retires silently", func(t *testing.T) {
+		cp, err := Merge(cp1, Evidence{
+			Servers: []Observation{
+				{Server: "alpha", NodeID: "node-a", Report: repAlpha, Inventory: makeInventory("alpha", "node-a", now2)},
+				{Server: "beta", NodeID: "node-b", Report: repBeta, Inventory: makeInventory("beta", "node-b", now2)},
+			},
+			Owners:            []Owner{},
+			OwnershipComplete: true,
+		}, now2)
+		if err != nil {
+			t.Fatalf("Merge: %v", err)
+		}
+		if hasAssessment(cp, w) {
+			t.Fatalf("did not retire removed workload: %+v", cp.Assessments)
+		}
+	})
+}
+
+func TestMergeDoesNotMutatePublishedSnapshot(t *testing.T) {
+	t1 := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	t2 := t1.Add(24 * time.Hour)
+	now1 := t1.Add(10 * time.Minute)
+	now2 := t1.Add(15 * time.Minute)
+	now3 := t2.Add(10 * time.Minute)
+
+	w1 := mergeWorkload("prod", "web", "app")
+	w2 := mergeWorkload("prod", "api", "app")
+	owners := []Owner{
+		imageOwner(w1, "svc-web", "shop-prod-web-app"),
+		imageOwner(w2, "svc-api", "shop-prod-api-app"),
+	}
+	imgA := imageID(91)
+	imgB := imageID(92)
+	imgC := imageID(93)
+
+	repAlpha1 := makeReport("alpha", "node-a", t1, t1.Add(2*time.Minute), t2, Succeeded, "", []Image{
+		{ID: imgA, Owners: []Workload{w1}, Findings: []Finding{critFinding("CVE-2026-9901")}},
+		{ID: imgC, Owners: []Workload{w2}, Findings: []Finding{highFinding("CVE-2026-9902", "2.0")}},
+	})
+	repBeta1 := makeReport("beta", "node-b", t1, t1.Add(2*time.Minute), t2, Succeeded, "", []Image{
+		{ID: imgA, Owners: []Workload{w1}, Findings: []Finding{critFinding("CVE-2026-9901")}},
+	})
+
+	published, err := Merge(Checkpoint{}, Evidence{
+		Servers: []Observation{
+			{Server: "alpha", NodeID: "node-a", Report: repAlpha1, Inventory: makeInventory("alpha", "node-a", now1, RunningPair{Workload: w1, ImageID: imgA}, RunningPair{Workload: w2, ImageID: imgC})},
+			{Server: "beta", NodeID: "node-b", Report: repBeta1, Inventory: makeInventory("beta", "node-b", now1, RunningPair{Workload: w1, ImageID: imgA})},
+		},
+		Owners:            owners,
+		OwnershipComplete: true,
+	}, now1)
+	if err != nil {
+		t.Fatalf("initial merge: %v", err)
+	}
+	beforeBytes := encoded(t, published)
+
+	stop := make(chan struct{})
+	errCh := make(chan error, 4)
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					got, err := json.Marshal(published)
+					if err != nil {
+						errCh <- err
+						return
+					}
+					if !bytes.Equal(got, beforeBytes) {
+						errCh <- fmt.Errorf("published snapshot changed while reading")
+						return
+					}
+					for _, a := range published.Assessments {
+						_ = a.Severity()
+						for _, f := range a.Findings {
+							_ = slices.Clone(f.Servers)
+						}
+					}
+				}
+			}
+		}()
+	}
+
+	// Run several mutations/transitions using published as previous while readers inspect published.
+	cp2, err := Merge(published, Evidence{
+		Servers: []Observation{
+			{Server: "alpha", NodeID: "node-a", Report: repAlpha1, Inventory: makeInventory("alpha", "node-a", now2, RunningPair{Workload: w1, ImageID: imgB})},
+			{Server: "beta", NodeID: "node-b", Reason: "disconnected"},
+		},
+		Owners:            []Owner{owners[0]},
+		OwnershipComplete: true,
+	}, now2)
+	if err != nil {
+		close(stop)
+		wg.Wait()
+		t.Fatalf("merge 2: %v", err)
+	}
+	cp2Bytes := encoded(t, cp2)
+
+	repAlphaClean := makeReport("alpha", "node-a", t2, t2.Add(2*time.Minute), t2.Add(24*time.Hour), Succeeded, "", []Image{
+		{ID: imgB, Owners: []Workload{w1}, Findings: []Finding{}},
+	})
+	repBetaClean := makeReport("beta", "node-b", t2, t2.Add(2*time.Minute), t2.Add(24*time.Hour), Succeeded, "", []Image{})
+	if _, err := Merge(cp2, Evidence{
+		Servers: []Observation{
+			{Server: "alpha", NodeID: "node-a", Report: repAlphaClean, Inventory: makeInventory("alpha", "node-a", now3, RunningPair{Workload: w1, ImageID: imgB})},
+			{Server: "beta", NodeID: "node-b", Report: repBetaClean, Inventory: makeInventory("beta", "node-b", now3)},
+		},
+		Owners:            []Owner{owners[0]},
+		OwnershipComplete: true,
+	}, now3); err != nil {
+		close(stop)
+		wg.Wait()
+		t.Fatalf("merge 3: %v", err)
+	}
+
+	close(stop)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Error(err)
+	}
+	if !bytes.Equal(beforeBytes, encoded(t, published)) {
+		t.Fatal("published snapshot mutated after Merge")
+	}
+	if !bytes.Equal(cp2Bytes, encoded(t, cp2)) {
+		t.Fatal("second published snapshot mutated after subsequent Merge")
+	}
+}
