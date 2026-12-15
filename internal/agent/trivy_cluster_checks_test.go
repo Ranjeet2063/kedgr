@@ -126,6 +126,11 @@ func TestTrivyHealthUsesScannerClock(t *testing.T) {
 		if got := checks[0].Run(context.Background()); got.State != monitor.OK {
 			t.Fatalf("monitor clock made fresh scan overdue: %+v", got)
 		}
+		cp.Coverage[0].LastSuccess = now.Add(trivy.ClockSkew / 2)
+		if got := checks[0].Run(context.Background()); got.State != monitor.OK {
+			t.Fatalf("accepted scanner clock skew refused: %+v", got)
+		}
+		cp.Coverage[0].LastSuccess = now
 		<-time.After(48 * time.Hour)
 		c.mon.Now = func() time.Time { return now.Add(-5 * 24 * time.Hour) }
 		if got := checks[0].Run(context.Background()); got.State != monitor.Warning || !strings.Contains(got.Detail, "overdue") {

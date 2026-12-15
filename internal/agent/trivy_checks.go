@@ -53,6 +53,10 @@ func (w *Monitoring) vulnerabilityChecks(ctx context.Context) ([]monitor.Check, 
 				}
 				result := vulnerabilityResult(a)
 				if result.State != monitor.Unknown {
+					if !a.Complete && prior.State == monitor.Critical && result.State == monitor.Warning {
+						result.State = monitor.Critical
+						result.Detail = trivyCheckDetail("previous assessment incident still open; " + result.Detail)
+					}
 					return result
 				}
 				break
@@ -180,7 +184,7 @@ func trivyHealth(c trivy.Coverage, now time.Time) monitor.Result {
 			"disconnected", "refused", "mismatch", "incompatible node", "unregistered", "missing report", "stale inventory", "overdue", "fresh scan required", "stale report":
 			reason = c.Reason
 		}
-	case c.Status == trivy.Succeeded && (c.LastSuccess.IsZero() || c.Next.IsZero() || c.LastSuccess.After(now)):
+	case c.Status == trivy.Succeeded && (c.LastSuccess.IsZero() || c.Next.IsZero()):
 		state, reason = monitor.Warning, "invalid report"
 	case c.Status == trivy.Succeeded && !c.RequireAfter.IsZero():
 		state, reason = monitor.Warning, "fresh scan required"

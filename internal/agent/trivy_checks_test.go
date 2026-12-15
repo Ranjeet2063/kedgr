@@ -133,7 +133,7 @@ func TestVulnerabilityFailureSurvivesMonitorRestart(t *testing.T) {
 		configureBothChannels(t, s, "http://hook.example.test/hook", "", `,"reminder":"0s"`)
 		cp := vulnerabilityFixture(trivyCritFinding)
 		ch := make(chan clusterDelivery, 16)
-		w, publish := vulnerabilityMonitor(t, s, &cp, ch)
+		w, _ := vulnerabilityMonitor(t, s, &cp, ch)
 		stop := startVulnerabilityMonitor(t, w)
 		first := vulnerabilityRow(t, s)
 		vulnerabilityDeliveries(t, ch, 2, "CVE-2026-0001")
@@ -147,12 +147,19 @@ func TestVulnerabilityFailureSurvivesMonitorRestart(t *testing.T) {
 		}
 		defer reopened.Close()
 		cp = trivy.Checkpoint{Version: 1}
-		w, publish = vulnerabilityMonitor(t, reopened, &cp, ch)
+		w, publish := vulnerabilityMonitor(t, reopened, &cp, ch)
 		stop2 := startVulnerabilityMonitor(t, w)
 		defer stop2()
 		row := vulnerabilityRow(t, reopened)
 		if row.State != monitor.Critical || row.NotifiedState != monitor.Critical || row.Since != first.Since {
 			t.Fatalf("restart lost incident: %+v", row)
+		}
+		vulnerabilityDeliveries(t, ch, 0, "")
+		cp = vulnerabilityFixture(trivyHighFinding)
+		cp.Assessments[0].Complete = false
+		vulnerabilityStep(publish, cp)
+		if row := vulnerabilityRow(t, reopened); row.State != monitor.Critical || !strings.Contains(row.Detail, "previous assessment incident still open") || !strings.Contains(row.Detail, "0 critical, 1 high") {
+			t.Fatalf("incomplete assessment lowered prior incident: %+v", row)
 		}
 		vulnerabilityDeliveries(t, ch, 0, "")
 		cp = vulnerabilityFixture(trivy.Finding{})
