@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"kedgr/internal/logctx"
 	"kedgr/internal/metrics"
 	"kedgr/internal/monitor"
+	"kedgr/internal/scope"
 	"kedgr/internal/state"
 	"kedgr/internal/trivy"
 )
@@ -32,6 +34,7 @@ type Cluster struct {
 	alerts        *ClusterAlerts
 	alertConfig   Config
 	hostname      string
+	hosted        []string // project/environment of each hosted environment, sorted
 	shared        Shared
 	samples       monitor.Samples
 	root          string
@@ -54,7 +57,7 @@ func OpenCluster(sh Shared, f File) (*Cluster, error) {
 		return nil, startupError{public: "cannot open cluster state", cause: err}
 	}
 	cluster := &Cluster{
-		store: s, alerts: f.Cluster.Alerts, alertConfig: Config{TelegramAPIURL: f.TelegramAPIURL, Listen: f.Listen}, hostname: hostname, shared: sh,
+		store: s, alerts: f.Cluster.Alerts, alertConfig: Config{TelegramAPIURL: f.TelegramAPIURL, Listen: f.Listen}, hostname: hostname, hosted: hostedNames(f.Environments), shared: sh,
 	}
 	if sh.Collector != nil {
 		cluster.samples = sh.Collector.Latest
@@ -120,6 +123,7 @@ func (c *Cluster) Start(ctx context.Context) {
 	c.mon = &monitor.Monitor{
 		Server:    c.hostname,
 		ServerFor: func(name string) string { return clusterCheckServer(name, c.hostname) },
+		Hosted:    c.hosted,
 		Store:     c.store,
 		CheckSet:  c.checkSet,
 		Notifier:  c.notifier,
@@ -298,4 +302,14 @@ func (c *Cluster) Close() {
 		}
 		_ = c.store.Close() //nolint:errcheck // Shutdown has joined the worker and no caller can use the store.
 	}
+}
+
+// hostedNames returns project/environment of each hosted environment, sorted.
+func hostedNames(envs []Hosted) []string {
+	out := make([]string, 0, len(envs))
+	for _, h := range envs {
+		out = append(out, (scope.ID{Project: h.Project, Environment: h.Environment}).String())
+	}
+	slices.Sort(out)
+	return out
 }

@@ -21,6 +21,7 @@ import (
 	"kedgr/internal/manifest"
 	"kedgr/internal/metrics"
 	"kedgr/internal/monitor"
+	"kedgr/internal/scope"
 	"kedgr/internal/state"
 )
 
@@ -239,8 +240,9 @@ func TestHostWarningSurvivesRestartAndRecoversOnce(t *testing.T) {
 				var channels []string
 				for _, delivery := range got {
 					channels = append(channels, delivery.channel)
-					if !strings.Contains(delivery.text, "server "+c.hostname+" reboot_required") {
-						t.Errorf("wrong delivery: %+v", delivery)
+					want := "server " + c.hostname + " (demo/lab, shop/lab) reboot_required"
+					if !strings.Contains(delivery.text, want) {
+						t.Errorf("wrong delivery: %+v, want substring %q", delivery, want)
 					}
 				}
 				slices.Sort(channels)
@@ -406,4 +408,27 @@ func TestHostCloseDrainsClusterMonitorBeforeClosingItsStore(t *testing.T) {
 			t.Errorf("cluster store remained open after shutdown: %v", err)
 		}
 	})
+}
+
+func TestClusterMonitorGetsSortedHostedEnvironments(t *testing.T) {
+	if got := hostedNames(nil); len(got) != 0 {
+		t.Errorf("hostedNames(nil) = %v, want empty", got)
+	}
+	sh, f := hostedFile(t,
+		scope.ID{Project: "shop", Environment: "prod"},
+		scope.ID{Project: "blog", Environment: "prod"},
+	)
+	c, err := OpenCluster(sh, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	want := []string{"blog/prod", "shop/prod"}
+	if !slices.Equal(c.hosted, want) {
+		t.Errorf("OpenCluster hosted = %v, want %v", c.hosted, want)
+	}
+	c.Start(context.Background())
+	if !slices.Equal(c.mon.Hosted, want) {
+		t.Errorf("monitor Hosted = %v, want %v", c.mon.Hosted, want)
+	}
 }
