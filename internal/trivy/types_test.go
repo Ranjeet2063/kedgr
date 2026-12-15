@@ -138,7 +138,7 @@ func TestReportRequiresPositiveEvidence(t *testing.T) {
 		})
 	}
 	b := encoded(t, good)
-	for _, bad := range [][]byte{bytes.Replace(b, []byte(`"images":[]`), nil, 1), bytes.Replace(b, []byte(`"version":1`), []byte(`"version":1,"version":1`), 1), bytes.Replace(b, []byte(`"server":"host"`), []byte{'"', 's', 'e', 'r', 'v', 'e', 'r', '"', ':', '"', 255, '"'}, 1), append(b, []byte(` {}`)...), bytes.Repeat([]byte(" "), 4*1024*1024+1)} {
+	for _, bad := range [][]byte{bytes.Replace(b, []byte(`"images":[]`), nil, 1), bytes.Replace(b, []byte(`"version":1`), []byte(`"version":1,"version":1`), 1), append(b, []byte(` {}`)...), bytes.Repeat([]byte(" "), 4*1024*1024+1)} {
 		if _, err := DecodeReport(bad, testNow); err == nil {
 			t.Errorf("accepted malformed report of %d bytes", len(bad))
 		}
@@ -455,5 +455,103 @@ func TestInventoryRequiresCurrentImageEvidenceImageLimit(t *testing.T) {
 	s.Pairs = append(s.Pairs, RunningPair{Workload: workload(), ImageID: imageID(512)})
 	if ValidateInventory(s, testNow) == nil {
 		t.Error("accepted 513 current images")
+	}
+}
+
+func TestFailedReportOwnershipUnavailableRoundTrip(t *testing.T) {
+	r := report()
+	r.Status = Failed
+	r.Reason = "ownership unavailable"
+	r.LastSuccess = r.Slot.Add(-time.Hour)
+	data := encoded(t, r)
+	got, err := DecodeReport(data, testNow)
+	if err != nil {
+		t.Fatalf("ownership unavailable round trip: %v", err)
+	}
+	if got.Reason != "ownership unavailable" || !bytes.Equal(encoded(t, got), data) {
+		t.Fatal("failed report changed on round trip")
+	}
+	r.Reason = "missing ownership"
+	if _, err := DecodeReport(encoded(t, r), testNow); err == nil {
+		t.Error("accepted obsolete missing ownership reason")
+	}
+}
+func TestScannerWireRejectsImpossibleTimestampOffsets(t *testing.T) {
+	offsets := []struct {
+		text  string
+		shift time.Duration
+	}{{"+00:60", time.Hour}, {"-00:60", -time.Hour}, {"+24:00", 24 * time.Hour}, {"-24:00", -24 * time.Hour}}
+	inventory := InventorySnapshot{Server: "host", NodeID: "node1", ObservedAt: testNow, Pairs: []RunningPair{}}
+	for _, offset := range offsets {
+		t.Run("inventory/"+offset.text, func(t *testing.T) {
+			var fields map[string]json.RawMessage
+			json.Unmarshal(encoded(t, inventory), &fields)
+			text := testNow.Add(offset.shift).Format("2006-01-02T15:04:05") + offset.text
+			fields["observed_at"] = encoded(t, text)
+			var got InventorySnapshot
+			if err := json.Unmarshal(encoded(t, fields), &got); err == nil {
+				t.Errorf("accepted inventory observed_at %q", text)
+			}
+		})
+		for _, key := range []string{"slot", "finished", "next", "last_success"} {
+			t.Run("report/"+key+"/"+offset.text, func(t *testing.T) {
+				var fields map[string]json.RawMessage
+				json.Unmarshal(encoded(t, report()), &fields)
+				var original time.Time
+				json.Unmarshal(fields[key], &original)
+				text := original.Add(offset.shift).Format("2006-01-02T15:04:05") + offset.text
+				fields[key] = encoded(t, text)
+				data := encoded(t, fields)
+				var got Report
+				if err := json.Unmarshal(data, &got); err == nil {
+					t.Errorf("accepted report %s %q", key, text)
+				}
+				if _, err := DecodeReport(data, testNow); err == nil {
+					t.Errorf("DecodeReport accepted %s %q", key, text)
+				}
+			})
+		}
+	}
+	for _, seconds := range []int{0, 23*3600 + 59*60, -23*3600 - 59*60} {
+		t.Run(fmt.Sprintf("valid offset/%d", seconds), func(t *testing.T) {
+			loc := time.FixedZone("", seconds)
+			s := inventory
+			s.ObservedAt = s.ObservedAt.In(loc)
+			var got InventorySnapshot
+			if err := json.Unmarshal(encoded(t, s), &got); err != nil {
+				t.Fatal(err)
+			}
+			if err := ValidateInventory(got, testNow); err != nil {
+				t.Fatal(err)
+			}
+			r := report()
+			r.Slot = r.Slot.In(loc)
+			r.Finished = r.Finished.In(loc)
+			r.Next = r.Next.In(loc)
+			r.LastSuccess = r.LastSuccess.In(loc)
+			if _, err := DecodeReport(encoded(t, r), testNow); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+func TestReportRejectsInvalidUTF8Finding(t *testing.T) {
+	r := report()
+	r.Images = []Image{{ID: imageID(1), Owners: []Workload{workload()}, Findings: []Finding{{Advisory: "CVE-2026-1", Package: "lib", Installed: "1", Severity: "HIGH"}}}}
+	good := encoded(t, r)
+	if _, err := DecodeReport(good, testNow); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"package", "advisory"} {
+		t.Run(field, func(t *testing.T) {
+			marker := []byte(`"` + field + `":"`)
+			if bytes.Count(good, marker) != 1 {
+				t.Fatal("finding field is not unique in fixture")
+			}
+			bad := bytes.Replace(good, marker, append(bytes.Clone(marker), 0xff), 1)
+			if _, err := DecodeReport(bad, testNow); err == nil {
+				t.Errorf("accepted invalid raw UTF-8 in finding %s", field)
+			}
+		})
 	}
 }

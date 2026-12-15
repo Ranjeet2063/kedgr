@@ -127,6 +127,8 @@ var (
 	errReport      = errors.New("invalid trivy report")
 	imageDigest    = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
 	composeProject = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,127}$`)
+	// time.Time.UnmarshalJSON normalizes impossible zone offsets such as +00:60.
+	timestampSyntax = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]+)?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$`)
 )
 
 func ParseHour(text string) (Hour, error) {
@@ -246,7 +248,11 @@ func ValidateOwnership(o Ownership) error {
 func (s *InventorySnapshot) UnmarshalJSON(data []byte) error {
 	type wire InventorySnapshot
 	var next wire
-	if len(data) > MaxInventoryBytes || !utf8.Valid(data) || strictjson.Unmarshal(data, &next) != nil {
+	if len(data) > MaxInventoryBytes || !utf8.Valid(data) {
+		return errInventory
+	}
+	var members map[string]json.RawMessage
+	if json.Unmarshal(data, &members) != nil || !validTimestamp(members["observed_at"]) || strictjson.Unmarshal(data, &next) != nil {
 		return errInventory
 	}
 	*s = InventorySnapshot(next)
@@ -274,7 +280,7 @@ func ValidateInventory(s InventorySnapshot, now time.Time) error {
 func (r *Report) UnmarshalJSON(data []byte) error {
 	type wire Report
 	var next wire
-	if len(data) > MaxReportBytes || !utf8.Valid(data) || strictjson.Unmarshal(data, &next) != nil {
+	if len(data) > MaxReportBytes || !utf8.Valid(data) {
 		return errReport
 	}
 	var members map[string]json.RawMessage
@@ -283,9 +289,12 @@ func (r *Report) UnmarshalJSON(data []byte) error {
 	}
 	for _, key := range []string{"version", "slot", "finished", "next", "last_success"} {
 		value, ok := members[key]
-		if !ok || bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+		if !ok || bytes.Equal(bytes.TrimSpace(value), []byte("null")) || (key != "version" && !validTimestamp(value)) {
 			return errReport
 		}
+	}
+	if strictjson.Unmarshal(data, &next) != nil {
+		return errReport
 	}
 	*r = Report(next)
 	return nil
@@ -396,7 +405,7 @@ func compareWorkload(a, b Workload) int {
 
 func validReason(reason string) bool {
 	switch reason {
-	case "inventory", "missing ownership", "priority", "database", "timeout", "invalid report", "output limit", "interrupted run", "unavailable storage":
+	case "inventory", "ownership unavailable", "priority", "database", "timeout", "invalid report", "output limit", "interrupted run", "unavailable storage":
 		return true
 	default:
 		return false
@@ -411,4 +420,9 @@ func (o *Ownership) UnmarshalJSON(data []byte) error {
 	}
 	*o = Ownership(next)
 	return nil
+}
+
+func validTimestamp(data json.RawMessage) bool {
+	var text string
+	return json.Unmarshal(data, &text) == nil && timestampSyntax.MatchString(text)
 }

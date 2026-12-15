@@ -575,3 +575,11 @@
 - Proven: The worker-host, own-agent diagnostic and duplicate-host diagnostic cases failed on d835a716. Restoring the early named-server check fails the worker case; skipping setup matching fails the multi-server agent case. The two malformed-manifest selector cases fail on 12512ce2 with exit 1 and a YAML diagnostic instead of usage and exit 2.
 - Existing violations: 1 eligibility check moved after matching and 1 missing selector-presence check restored before manifest loading, 0 baselined. The spec's first-install listen guidance and leave usage were updated with their tests.
 - Follow-up: none.
+
+## 2026-12-15: Validate Trivy wire evidence before normalization
+- Rule: In Trivy wire formats, preserve the binding failure reason, reject impossible timestamp offsets before time parsing, and test invalid UTF-8 in finding text, because normalization or unrelated name validation can hide malformed evidence.
+- Level: 2. The public contract retains string and time.Time fields, so wire checks and behavioral tests enforce these runtime constraints without changing its shape.
+- Enforced by: TestFailedReportOwnershipUnavailableRoundTrip, TestScannerWireRejectsImpossibleTimestampOffsets and TestReportRejectsInvalidUTF8Finding in internal/trivy/types_test.go.
+- Proven: Restoring missing ownership rejects the ownership unavailable round trip; bypassing timestamp syntax accepts impossible offsets; removing the report wire UTF-8 check accepts invalid finding package and advisory bytes. All three mutations fail their tests.
+- Existing violations: 1 reason, 5 timestamp fields and 1 masked fixture fixed; 0 baselined. The declined allocation finding remains unchanged.
+- Follow-up: none.
