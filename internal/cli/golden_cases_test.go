@@ -83,6 +83,33 @@ func goldenSetupServers(t *testing.T) string {
 	return strings.ReplaceAll(out, shellWord(dir), "<dir>")
 }
 
+func goldenChecksAccept(t *testing.T) string {
+	t.Setenv("NO_COLOR", "1")
+	result := api.AcceptedPublicPorts{Server: "vmi2947089", Accepted: []string{
+		"2377 Swarm management on ::",
+		"6501 on 0.0.0.0",
+		"7946 Swarm gossip on ::",
+	}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/projects/demo/environments/dev/cluster/checks/public_ports/accept" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		var body api.AcceptPublicPortsRequest
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode acceptance request: %v", err)
+		}
+		if err := json.NewEncoder(w).Encode(result); err != nil {
+			t.Errorf("encode accepted public ports: %v", err)
+		}
+	}))
+	defer server.Close()
+	code, out, errs := runCLI("checks", "accept", "public_ports", "-e", "dev", "--config", ingressCLIConfig(t, server.URL))
+	if code != 0 || errs != "" {
+		t.Fatalf("checks accept exit %d, stderr %q", code, errs)
+	}
+	return out
+}
+
 func goldenDoctor(t *testing.T) string {
 	t.Setenv("NO_COLOR", "1")
 	stampCLI(t, "v1.0.0")

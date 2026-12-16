@@ -281,7 +281,7 @@ The steps run in this order. Each one checks first and only acts when something 
 | `connect` | Connects over SSH, or locally, and finds out whether it is root or can `sudo`. |
 | `check` | Confirms Linux with systemd, a supported CPU and an assigned listen address, and checks the desired configuration for conflicts. Before provisioning, live setup also refuses an unusable binary source, an unavailable required release, an invalid supplied key or an occupied listen address. |
 | `docker` | Confirms Docker Engine is installed (version 25 or newer), enabled at boot and running. Installs it with Docker's official script when it is missing (unless `--no-install-docker`), and starts it when it is stopped. A Docker you did not install is never upgraded or reconfigured. Before a server joins the cluster, `preflight` requires its Docker build to match the agent server's. |
-| `swarm` | Turns on Swarm with your private address as the advertise address, with the management port on that address only. A server that already is a manager keeps its Swarm. A worker in another Swarm stops the run. |
+| `swarm` | Turns on Swarm with your private address as the advertise address, with the management port on that address only. A server that already is a manager keeps its Swarm. If its TCP 2377 socket listens on every address, setup reports firewall or re-creation guidance and keeps the step OK. Setup never repairs that binding automatically; see the port guidance in [Add a second server](#add-a-second-server). A worker in another Swarm stops the run. |
 | `network` | Creates the encrypted attachable overlay network for this hosted environment (`todo-prod` by default, or the name in the manifest), unless it exists. Existing unencrypted networks are kept. An existing network that is not an attachable overlay stops the run. Setup also checks the ingress and shared overlay subnets against the host's assigned network prefixes. |
 | `user` | Creates the `kedgr` system user and adds it to the `docker` group. |
 | `binary` | Installs the Kedgr binary as `/usr/local/bin/kedgr` (see "Where the binary comes from"). |
@@ -693,7 +693,7 @@ What you give up:
 
 If the directory has a manifest, setup reads the project, `network`, `protected` and the server's SSH destination (`servers`) from the merged manifest of the environment. A `--project` or `--network` flag that disagrees with the manifest is an error. With no `kedgr.yml` and no `--project`, setup stops and asks for `--project NAME`. Without a manifest or `--network`, the network defaults to `<project>-<environment>`.
 
-Server alert destinations use a YAML file with the same reminder, Telegram and webhook fields as manifest alerts. The file holds secret names. Set each value separately through SSH or `--local` as an operator who can run setup with root privileges. An agent API token has no access to server alert credentials.
+Server alert destinations use a YAML file with the same reminder, Telegram and webhook fields as manifest alerts. The file holds secret names. Set each value separately through SSH or `--local` as an operator who can run setup with root privileges. An agent API token has no access to server alert credentials. A person's admin token can accept current public-port evidence with `kedgr checks accept public_ports`; that changes monitoring, not these credentials or destinations.
 
 ```yaml
 reminder: 4h
@@ -842,7 +842,7 @@ To delete an OS-stored token too, run `kedgr context remove --project todo -e pr
 
 #### Alerts about the server
 
-One monitor per agent checks the server's disk, memory, Docker storage, public ports and reboot status. In a multi-server cluster it also checks each registered server's node (`server:<name>`, warning when one protocol behind and critical on any fault), Swarm manager quorum (`swarm_managers`, warning on an even count and critical when a manager is unreachable), whether ready Swarm nodes report the same Docker version (`docker_versions`, warning when they differ), and each remote server's disk mounts (`disk:<server>:<mount>`, while the agent's own server keeps `disk:<mount>`). Configure the server's channels using [setup](#the-other-setup-options). Read its stored checks with `kedgr checks --cluster -e prod` from any environment on the server. Each running environment still sends its own critical `hosted:<project>/<environment>` alert for an environment that failed to start, and a recovery after repair and restart.
+One monitor per agent checks the server's disk, memory, Docker storage, public ports and reboot status. In a multi-server cluster it also checks each registered server's node (`server:<name>`, warning when one protocol behind and critical on any fault), Swarm manager quorum (`swarm_managers`, warning on an even count and critical when a manager is unreachable), whether ready Swarm nodes report the same Docker version (`docker_versions`, warning when they differ), and each remote server's disk mounts (`disk:<server>:<mount>`, while the agent's own server keeps `disk:<mount>`). Configure the server's channels using [setup](#the-other-setup-options). Read its stored checks with `kedgr checks --cluster -e prod` from any environment on the server. Public-port acceptance uses a person's admin token and applies across those hosted environments; managing the server's alert credentials still requires privileged setup. Each running environment still sends its own critical `hosted:<project>/<environment>` alert for an environment that failed to start, and a recovery after repair and restart.
 
 #### Another laptop
 
@@ -914,7 +914,7 @@ The agent's checks are:
 | `drift:<app>` | A warning, not a failure: what an app runs differs from its applied release. See **Drift** in step 8. |
 | `compose_log_limit` | A warning, not a failure: services of deployed Compose apps whose logs grow without a size limit. See **Log rotation** in step 2. |
 | `memory_limit` | A warning, not a failure, shown only when Docker reports that it cannot limit memory: an app's `resources.memory` is then not enforced. See **On a Raspberry Pi** in [step 1](#step-1-prepare-a-server-and-set-it-up). |
-| `public_ports` | A warning, not a failure: TCP ports that listen on an address that is not loopback, private or VPN, and the ports that containers publish on one. Each port says what it is where Kedgr knows it, such as `2375 Docker API without TLS` or `5432 PostgreSQL`. Ports 22, 80 and 443 are listed without a warning. A listening port is not proof that it is reachable, because a firewall may sit in front. |
+| `public_ports` | A warning, not a failure: unaccepted TCP bindings on an address that is not loopback, private or VPN, including container publications. Each port says what it is where Kedgr knows it, such as `2375 Docker API without TLS` or `5432 PostgreSQL`. Ports 22, 80 and 443 are listed without a warning. Accepted bindings stay listed with ` (accepted)` and do not warn. A listening port is not proof that it is reachable, because a firewall may sit in front. |
 | `reboot_required` | A warning, not a failure: the host has a reboot pending, and the packages that asked for it when the host lists them. A host without the update notifier has no such check. |
 | `servers` | Each server's `kedgr node` state in the cluster. Warns without failing the exit code when a node is `behind`, and fails critically on any fault (`unregistered`, `unreachable`, `refused`, `mismatch`, `unsupported`) or when the cluster's node list is unavailable. |
 | `docker_versions` | Ready Swarm nodes report the same Docker version. Warns without failing the exit code when they differ, or when a ready node's version is missing. Never critical. |
@@ -923,6 +923,8 @@ The agent's checks are:
 A backup, a credential, an alert or a host warning in trouble does not make `doctor` exit non-zero: that is an alert, not a fault of the agent. The two host checks change nothing on the server. The firewall and the packages stay with your provisioning.
 
 `doctor` evaluates public ports and reboot status live. It also checks whether the server's configured alert credentials are usable, or tells you to run `kedgr setup --cluster-alerts FILE` if the server has no destinations. `checks --cluster` shows the last stored results of the monitor.
+
+A public binding's identity is its canonical address and TCP port. IPv4 and IPv6 wildcards are distinct; a changed address or port is a new binding. The ` (published by a container)` note is informational. A binding stays accepted if that note changes or Docker cannot supply it. Unaccepted warning bindings appear first, then unaccepted ports 22, 80 and 443, then accepted bindings, with each group ordered by port and address. Quiet ports can also be accepted and marked. A missing source makes the reading unknown unless available evidence already warrants a warning; it never proves that a binding disappeared. Acceptance requires both host sockets and Docker publications to be readable and replaces the whole accepted set.
 
 `kedgr agent-info` prints the environment, the host name, whether the agent is protected, and its version. A capable agent also reports `effective_protected` (configured or sticky protection). A legacy agent omits that field.
 
@@ -2205,6 +2207,28 @@ kedgr audit -e prod
 | `kedgr checks --cluster` | Stored host checks for the server that hosts the selected environment. |
 | `kedgr doctor` | Live diagnosis of the agent, server and selected environment. |
 
+To accept the server's current public TCP bindings, first review them with `kedgr doctor -e prod` and `kedgr checks --cluster -e prod`. Check your firewall and Docker publications yourself. Then run:
+
+```bash
+kedgr checks accept public_ports -e prod
+```
+
+<!-- kedgr-output: checks-accept.golden -->
+```text
+accepted public ports on server vmi2947089:
+  2377 Swarm management on ::
+  6501 on 0.0.0.0
+  7946 Swarm gossip on ::
+```
+
+Run `kedgr doctor -e prod` again to verify the live result. Acceptance wakes the server monitor; `kedgr checks --cluster -e prod` shows its stored result after evaluation. Accepted bindings stay visible with ` (accepted)` and do not warn. A delivered warning recovers through the ordinary monitor path when no unaccepted warning binding remains and both sources can be read.
+
+The command needs a person's `admin` token for the selected environment. Every agent token is refused, even on an unprotected environment, without an approval. Use `--project PROJECT` and `--config FILE` to select the same agent as `checks --cluster`; `--json` returns `server` and the full `accepted` array. The server is the control agent's own server. Acceptance applies to every environment that agent hosts, and another agent keeps its own set. It grants no access to server alert credentials.
+
+Each call takes a fresh reading and replaces the entire accepted set. Repeating it with unchanged bindings gives the same result. A complete empty reading clears it and prints `no public ports on server vmi2947089; accepted set cleared` for the example server. If a source cannot be read, acceptance stays unchanged. There is no individual-port selection or dry run. An older agent without this endpoint is refused with `this agent does not support accepting public ports; upgrade it with kedgr setup`.
+
+Acceptance changes monitoring only. It never checks or changes UFW, proves outside reachability, or changes Docker's publications.
+
 ---
 
 ### Step 6. Ship a new version of the API
@@ -2726,11 +2750,19 @@ kedgr secret set ALERT_WEBHOOK_URL -e prod
 kedgr alerts test -e prod
 ```
 
-`alerts test` sends a test message to each of the selected environment's configured channels and prints one line for each, `telegram: ok` or `webhook: failed: webhook returned HTTP 502`. It exits 1 when any channel failed. It needs a `deploy` token and has no dry run: it refuses `--dry-run`. An alert goes out when a check **changes state**. Its first symbol says which way: a red circle for critical, an orange one for warning, a green check for recovered, and a repeat arrow for a reminder. Hosted alerts name the project and environment immediately after the symbol. For example, a reminder reads `🔁 todo/prod still failing: probe:site: HTTP 503`, and a test reads `🧪 todo/prod test alert from kedgr`.
+`alerts test` sends a test message to each of the selected environment's configured channels and prints one line for each, `telegram: ok` or `webhook: failed: webhook returned HTTP 502`. It exits 1 when any channel failed. It needs a `deploy` token and has no dry run: it refuses `--dry-run`. An alert goes out when a check **changes state**, and a delivered public-port incident also alerts on new findings as described below. Its first symbol says which way: a red circle for critical, an orange one for warning, a green check for recovered, and a repeat arrow for a reminder. Hosted alerts name the project and environment immediately after the symbol. For example, a reminder reads `🔁 todo/prod still failing: probe:site: HTTP 503`, and a test reads `🧪 todo/prod test alert from kedgr`.
 
 If a check recovers before any configured channel receives its failure alert, the agent sends a recovery summary with the worst state and the start and end times, such as `✅ todo/prod probe:site was critical from 2026-11-16T10:00:01Z to 2026-11-16T10:00:31Z`. If more incidents end while the summary is waiting for delivery, it gives the number of incidents, their worst state, and the time from the first failure to the last recovery. The agent discards pending summaries when no alert channel is configured.
 
 Manifest alerts cover this environment's probes, apps and other environment checks. The agent evaluates host checks once and delivers host warnings and recoveries through the server-level destinations set by setup. Host alert text for this agent's own server starts with the severity symbol and `server HOSTNAME (PROJECT/ENV, ...)`, naming each hosted environment in sorted order; a reminder starts `🔁 still failing: server HOSTNAME (PROJECT/ENV, ...)`. A server that hosts no environment, and checks for another server, keep the bare `server HOSTNAME`. Without a server destination, the agent still records host checks and `doctor` reports that host problems alert nobody.
+
+Once a public-port warning has been delivered, a new unaccepted binding sends one immediate alert through the same channels, even while the check stays warning and even with reminders disabled. It names only the new findings. One finding uses `🟠 new finding: SUBJECT CHECK: DETAIL`; several use `🟠 new findings: SUBJECT CHECK: DETAIL`. Critical findings use `🔴`. For example:
+
+```text
+🟠 new finding: server desktop-fredi (b3f/b3f) public_ports: 29571 on 0.0.0.0 (published by a container)
+```
+
+Reminders keep their own cadence, set by `alerts.reminder`, or the server's setup alert file for host checks, with a default of `4h`. A finding alert does not move the next reminder deadline. Reminders still include the full stored detail. A binding that disappears from a complete reading and later returns alerts again. Delivered findings survive an agent restart; an incomplete reading, such as unavailable Docker, keeps them. Recovery clears them. Upgrading an agent sends no extra alert for findings already warned about. Changes to a port's display note or container publication annotation do not create a new finding. These finding alerts apply to `public_ports`; vulnerability alerts keep their own rules below.
 
 ##### The webhook
 
@@ -3401,7 +3433,7 @@ The `--agent` flag marks it as an agent token. It works at once, as for any toke
 
 - `--scope read` lets the AI agent only look. This is the safe default.
 - `--scope deploy` lets it ask for deploys, rollbacks, restarts, backups and so on.
-- The mark does not change what the scope allows. What changes is that **on a protected environment its changes are held.** On an unprotected environment, an agent token is served like any other token of its scope.
+- The mark does not change what the scope allows, except for commands reserved for people. **On a protected environment its changes are held.** On an unprotected environment, an agent token is served like any other token of its scope, subject to those human-only restrictions.
 - An agent token can **never approve or reject**, whatever its scope.
 
 #### What is held, and what is not
@@ -3412,7 +3444,9 @@ Held: `deploy`, `apply`, `rollback`, `restart`, `scale`, `exec`, `run`, `prune`,
 
 `key rotate` is not held: an agent token is refused with `an agent token cannot rotate the state key`, whatever its scope, on every environment.
 
-Not held: reads; `--dry-run` (it changes nothing, so an agent gets the plan at once); and every request on an unprotected environment. A request the token has no right to make is refused at once, not held.
+`checks accept public_ports` is also never held. Every agent token is refused with `an agent token cannot accept public ports`, on protected and unprotected environments alike. A person's `admin` token is required; `checks` and `checks --cluster` remain reads.
+
+Not held: reads; `--dry-run` (it changes nothing, so an agent gets the plan at once); and permitted requests on an unprotected environment. A request the token has no right to make is refused at once, not held.
 
 What an agent token's CLI sees:
 
@@ -3998,6 +4032,14 @@ Open these ports and allow ESP on the servers' **private addresses only** (never
 | No port | ESP (IP protocol 50) | Between all cluster servers | Encrypted overlay traffic |
 | `7711` | TCP | From the agent's server to each other server only | `kedgr node` API, on whichever address the node API uses (`kedgr_address` when set, else `address`) |
 
+For an existing manager whose TCP 2377 socket listens on `0.0.0.0` or `::`, setup keeps its Swarm and reports this exact OK detail:
+
+```text
+manager. Swarm was created without a listen address, so ports 2377 and 7946 listen on every address. Block them with a firewall or re-create the Swarm with --listen-addr.
+```
+
+Port 2377 handles cluster management; port 7946 handles node discovery and gossip. Restrict outside access while keeping the required cluster peers in the table able to communicate. Setup never leaves, re-creates or repairs an existing Swarm automatically. A manager bound to a specific address keeps the detail `manager`.
+
 Keep `7710/tcp` open on whichever address the agent API uses on the agent's server (`kedgr_address` when set, else `address`) for your CLI and CI, as on a single server.
 
 #### Encrypt an existing shared network
@@ -4216,6 +4258,7 @@ Every one of these also reads `-e` and `--config`. All accept `--json` except `s
 
 | Command | Scope | Flags it reads | What it does |
 | --- | --- | --- | --- |
+| `checks accept public_ports` | admin, human only | `--json` | Replace the control server's accepted public TCP bindings for all hosted environments. Starts no operation and has no dry run. |
 | `deploy <app>` | deploy | `--dry-run`, `--lock-wait <duration>`, `--diff`, `--detailed-exitcode`, `--request-id`, `--manifest-dir`, `--version`, `--commit`, `--adopt`, `--replace-existing`, `--allow-recreate` | Deploy an image app or a Compose app. `--diff` shows a field comparison in a dry run or before rollout. On a protected environment a human admin may give a tag. After checkout is frozen the CLI resolves that tag, shows the pinned digest and plan, and asks before admission. CI and agent tokens still give a digest. |
 | `deploy` (no app) | deploy | `--dry-run`, `--lock-wait <duration>`, `--diff`, `--detailed-exitcode`, `--manifest-dir`, `--version` (repeatable, `<app>=<ref>`), `--commit` | Deploy every app of the manifest in `depends_on` order and stop at the first failure or hold. Holds one deploy lock for the whole run. An image app given no version keeps the one it runs. `--diff` shows the field comparison for each app as it is reached. An interactive protected selection checks every plan before one confirmation. Refuses `--adopt`, `--replace-existing`, `--allow-recreate` and `--request-id`. |
 | `promote <app>` | deploy | `--from` (required), `--dry-run`, `--request-id`, `--manifest-dir`, `--commit` | Deploy the applied release of the same app in `--from` to this environment after a pinned preview and confirmation. |
