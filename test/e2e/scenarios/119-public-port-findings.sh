@@ -1,0 +1,210 @@
+#!/bin/bash
+# 119-public-port-findings proves that a port opening while public_ports already warns reaches the server's channels at
+# once, with reminders off. Marker A keeps the check warning. Marker B then opens, and both channels get one new-finding
+# alert naming B and not A. B closes and opens again at the same binding, which alerts again. Marker C opens on a later
+# restart: its alert shows that an evaluation ran, and B is not alerted again. Other runs on the shared daemon can publish
+# their own ports, so every count selects this run's server, check, message form and marker.
+set -uo pipefail
+. "$(dirname "$0")/../lib.sh"
+. "$RUN/digests.env"
+
+marker_owner="$FIXTURE_ID.$(openssl rand -hex 8)"
+private=$(mktemp -d "$E2E_ROOT/public-port-findings.XXXXXX") || exit 1
+server_chat=119
+
+# marker_name LETTER: the container that publishes marker LETTER.
+marker_name() { printf '%s-%s-finding-%s' "$PROJECT" "$ENVN" "$1"; }
+
+# owned_marker LETTER: the ID of marker LETTER when the container carries this run's label and the ID recorded at start.
+owned_marker() {
+  local id want
+  want=$(cat "$private/marker-$1" 2>/dev/null) || return 1
+  [ -n "$want" ] || return 1
+  id=$(d inspect --format '{{.Id}} {{index .Config.Labels "kedgr.e2e.fixture"}}' "$(marker_name "$1")" 2>/dev/null |
+    awk -v owner="$marker_owner" -v want="$want" '$1 == want && $2 == owner { print $1 }') || return 1
+  [ -n "$id" ] || return 1
+  printf '%s\n' "$id"
+}
+
+# remove_marker LETTER: removes this run's marker LETTER after rechecking its label and ID.
+remove_marker() {
+  local id
+  id=$(owned_marker "$1") || return 1
+  d rm -f "$id" >/dev/null || return 1
+  rm -f "$private/marker-$1"
+}
+
+cleanup() {
+  local letter
+  for letter in a b c; do
+    [ -f "$private/marker-$letter" ] || continue
+    remove_marker "$letter" || echo "could not remove public port marker $letter" >&2
+  done
+  rm -rf -- "$private"
+}
+trap cleanup EXIT
+
+# port_busy PORT: true when a socket listens on PORT on any address. It reads the kernel's tables, as the agent does.
+port_busy() {
+  awk -v p="$(printf '%04X' "$1")" '$4 == "0A" { split($2, a, ":"); if (a[2] == p) found = 1 } END { exit !found }' /proc/net/tcp /proc/net/tcp6 2>/dev/null
+}
+port_free() { ! port_busy "$1"; }
+
+# free_port EXCLUDED...: a free port in 20000-39999 other than the excluded ones.
+free_port() {
+  local candidate taken excluded
+  for _ in $(seq 1 50); do
+    candidate=$((20000 + RANDOM % 20000))
+    taken=0
+    for excluded in "$@"; do [ "$candidate" != "$excluded" ] || taken=1; done
+    if [ "$taken" -eq 0 ] && port_free "$candidate"; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# start_marker LETTER PORT: publishes the web image on 0.0.0.0:PORT under this run's label and records its one ID.
+start_marker() {
+  local name existing id labelled
+  name=$(marker_name "$1")
+  existing=$(d ps -aq --no-trunc --filter "name=^/${name}\$") || return 1
+  [ -z "$existing" ] || { echo "container $name already exists" >&2; return 1; }
+  id=$(d run -d --name "$name" --label "kedgr.e2e.fixture=$marker_owner" -p "0.0.0.0:$2:80" \
+    "$REG/e2e/web@$WEB_V1_DIGEST") || return 1
+  [[ $id =~ ^[0-9a-f]{64}$ ]] || { echo "unexpected container ID for $name" >&2; return 1; }
+  printf '%s\n' "$id" > "$private/marker-$1" || return 1
+  labelled=$(owned_marker "$1") || return 1
+  [ "$labelled" = "$id" ] || return 1
+  wait_for "port $2 listening" port_busy "$2"
+}
+
+die() { fail "$1" "$2"; finish; }
+
+port_a=$(free_port) || die "a free port for marker A" "none found in 20000-39999"
+port_b=$(free_port "$port_a") || die "a free port for marker B" "none found in 20000-39999"
+port_c=$(free_port "$port_a" "$port_b") || die "a free port for marker C" "none found in 20000-39999"
+echo "  marker ports: A $port_a, B $port_b, C $port_c"
+server=$(jq -er '.server | strings | select(test("^[a-z0-9][a-z0-9_-]*$"))' "$RUN/agent.json") ||
+  die "read the fixture server" "agent.json names no usable server"
+
+# 1. Marker A runs, and the server's Telegram and webhook destinations are configured with reminders off.
+stop_agent
+(umask 077; jq --arg chat "$server_chat" '.cluster.alerts = {reminder: "0s",
+  telegram: {bot_token_secret: "SERVER_TG", chat_id: $chat}, webhook: {url_secret: "SERVER_HOOK"}}' \
+  "$RUN/agent.json" > "$RUN/agent.json.new") && mv -f "$RUN/agent.json.new" "$RUN/agent.json" ||
+  die "configure server destinations" "agent.json could not be written"
+tr -d '\r\n' < "$RUN/tg-token" | "$CLUSTER_BIN" secret "$RUN/agent.json" SERVER_TG ||
+  die "store the server Telegram token" "fixture-cluster secret failed"
+printf 'http://%s/server' "$HOOK_LISTEN" | "$CLUSTER_BIN" secret "$RUN/agent.json" SERVER_HOOK ||
+  die "store the server webhook URL" "fixture-cluster secret failed"
+tg_reset || die "reset Telegram" "fake Telegram did not answer"
+hook_reset || die "reset the webhook" "fake webhook did not answer"
+start_marker a "$port_a" || die "start marker A" "the marker could not be started and identified"
+start_agent || die "start the agent with server destinations" "agent did not answer"
+
+# The jq helpers select one port's line in a public_ports detail or alert: it starts the text or follows a colon or a comma.
+names_port='def names($p): test("(^|: |, )" + $p + " on 0\\.0\\.0\\.0( |,|\\.|$)");'
+# telegram_count FORM PORT [EXCLUDED]: server Telegram messages of FORM that name PORT and not EXCLUDED.
+telegram_count() {
+  tg_messages | jq -e --arg chat "$server_chat" --arg form "$1" --arg port "$2" --arg excluded "${3:-}" "$names_port"'
+    [.[] | select(.chat_id == $chat and (.text | test($form)) and (.text | names($port)) and
+      ($excluded == "" or (.text | names($excluded) | not)))] | length'
+}
+# webhook_count FORM PORT [EXCLUDED]: server webhook alerts of FORM whose detail names PORT and not EXCLUDED.
+webhook_count() {
+  hook_requests | jq -e --arg server "$server" --arg form "$1" --arg port "$2" --arg excluded "${3:-}" "$names_port"'
+    [.[] | select(.method == "POST" and .path == "/server") | .body | fromjson |
+      select(.kind == "check" and .name == "public_ports" and .state == "warning" and .server == $server and
+        .environment == "" and (.text | test($form)) and (.detail | names($port)) and
+        ($excluded == "" or (.detail | names($excluded) | not)))] | length'
+}
+subject="server $server( \\([^)]*\\))? public_ports: "
+full_form="^🟠 $subject"
+finding_form="^🟠 new findings?: $subject"
+
+delivered() { # FORM PORT COUNT [EXCLUDED]
+  [ "$(telegram_count "$1" "$2" "${4:-}")" -ge "$3" ] && [ "$(webhook_count "$1" "$2" "${4:-}")" -ge "$3" ]
+}
+expect_delivered() { # WHAT FORM PORT COUNT [EXCLUDED]
+  expect_eq "server Telegram $1" "$4" "$(telegram_count "$2" "$3" "${5:-}")"
+  expect_eq "server webhook $1" "$4" "$(webhook_count "$2" "$3" "${5:-}")"
+}
+notified() { "$CLUSTER_BIN" notified "$RUN/cluster/state/state.db" public_ports warning; }
+public_row() {
+  adm checks --cluster --json |
+    jq -ec '[.[] | select(.name == "public_ports")] | select(length == 1) | .[0]'
+}
+# stored PORT... [-PORT...]: the stored public_ports row warns, from a complete reading, naming each PORT and no -PORT.
+stored() {
+  local row arg
+  row=$(public_row) || return 1
+  jq -e '.state == "warning" and (.detail | contains("Not checked") | not)' <<< "$row" >/dev/null || return 1
+  for arg in "$@"; do
+    case $arg in
+      -*) jq -e --arg port "${arg#-}" "$names_port"' .detail | names($port) | not' <<< "$row" >/dev/null || return 1 ;;
+      *) jq -e --arg port "$arg" "$names_port"' .detail | names($port)' <<< "$row" >/dev/null || return 1 ;;
+    esac
+  done
+}
+initial_delivered() { delivered "$full_form" "$port_a" 1 && notified; }
+
+# 2. The first warning names A in both channels and records its delivery.
+wait_for "the initial warning naming A" initial_delivered || die "initial warning naming A" "no delivery or checkpoint"
+expect_delivered "warning naming A" "$full_form" "$port_a" 1
+pass "the initial public_ports warning names marker A"
+
+# 3. B opens while A keeps the check warning. One new-finding alert names B and not A.
+stop_agent
+start_marker b "$port_b" || die "start marker B" "the marker could not be started and identified"
+start_agent || die "restart the agent with marker B" "agent did not answer"
+wait_for "the stored warning naming A and B" stored "$port_a" "$port_b" ||
+  die "stored warning names B" "$(public_row 2>&1)"
+if ! wait_for "the new-finding alert naming B" delivered "$finding_form" "$port_b" 1 "$port_a"; then
+  fail "new-finding alert naming B" "Telegram: $(tg_messages | jq -c --arg chat "$server_chat" '[.[] | select(.chat_id == $chat) | .text]')"
+  finish
+fi
+expect_delivered "new finding B" "$finding_form" "$port_b" 1 "$port_a"
+expect_delivered "new finding naming A" "$finding_form" "$port_a" 0
+expect_delivered "full warning naming B" "$full_form" "$port_b" 0
+
+# 4. B closes while A remains, and a complete reading records its absence. B then opens at the same binding and alerts again.
+stop_agent
+remove_marker b || die "remove marker B" "ownership could not be verified or docker rm failed"
+wait_for "port $port_b released" port_free "$port_b" || die "release port B" "port $port_b still listens"
+start_agent || die "restart the agent without marker B" "agent did not answer"
+wait_for "the stored warning without B" stored "$port_a" "-$port_b" ||
+  die "stored warning forgets B" "$(public_row 2>&1)"
+stop_agent
+start_marker b "$port_b" || die "restart marker B" "the marker could not be started and identified"
+start_agent || die "restart the agent with marker B again" "agent did not answer"
+wait_for "the second new-finding alert naming B" delivered "$finding_form" "$port_b" 2 "$port_a" ||
+  die "second new-finding alert naming B" "no second alert after B returned"
+expect_delivered "new finding B after it returned" "$finding_form" "$port_b" 2 "$port_a"
+
+# 5. A later restart with C added runs a fresh evaluation, which C's alert proves. B is not alerted again.
+stop_agent
+start_marker c "$port_c" || die "start marker C" "the marker could not be started and identified"
+start_agent || die "restart the agent with marker C" "agent did not answer"
+wait_for "the new-finding alert naming C" delivered "$finding_form" "$port_c" 1 "$port_b" ||
+  die "new-finding alert naming C" "no alert for C"
+expect_delivered "new finding C without A or B" "$finding_form" "$port_c" 1 "$port_b"
+expect_delivered "new finding naming A" "$finding_form" "$port_a" 0
+expect_delivered "new finding B after the later evaluation" "$finding_form" "$port_b" 2
+expect_delivered "full warning naming B" "$full_form" "$port_b" 0
+expect_delivered "full warning naming C" "$full_form" "$port_c" 0
+if stored "$port_a" "$port_b" "$port_c"; then
+  pass "the stored warning still names A, B and C"
+else
+  fail "the stored warning still names A, B and C" "$(public_row 2>&1)"
+fi
+
+for letter in c b a; do
+  if remove_marker "$letter"; then
+    pass "removed public port marker $letter"
+  else
+    fail "remove public port marker $letter" "ownership could not be verified or docker rm failed"
+  fi
+done
+finish
