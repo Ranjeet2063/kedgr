@@ -303,7 +303,7 @@ func TestDeliveredPublicPortSurvivesDockerReadFailure(t *testing.T) {
 	// The readings use real Docker clients, so they are taken before the bubble, whose clock cannot wait on a socket.
 	var results []monitor.Result
 	for _, e := range []*engine.Engine{published, failed, published} {
-		results = append(results, publicPorts(context.Background(), e, ""))
+		results = append(results, publicPorts(context.Background(), e, "", nil))
 	}
 	if !strings.Contains(results[0].Detail, "(published by a container)") || strings.Contains(results[1].Detail, "(published by a container)") ||
 		!results[1].FindingsIncomplete {
