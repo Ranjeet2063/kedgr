@@ -1,6 +1,12 @@
 package monitor
 
-import "slices"
+import (
+	"fmt"
+	"slices"
+	"strings"
+
+	"kedgr/internal/state"
+)
 
 // Finding identifies a condition independently of its display text.
 type Finding struct {
@@ -41,4 +47,24 @@ func compareFindings(delivered []string, res Result) findingChange {
 	}
 	slices.Sort(change.current)
 	return change
+}
+
+// findingAlert tells only the findings added to a delivered incident of check name, under the subject its other alerts
+// use. The stored detail is left for reminders.
+func (m *Monitor) findingAlert(name string, c state.CheckState, added []Finding) Alert {
+	a := m.alertOf(name, c, false, false)
+	lines := make([]string, len(added))
+	for i, f := range added {
+		lines[i] = f.Text
+	}
+	a.Detail = truncate(strings.Join(lines, ", "), maxMessage)
+	icon, form := "🟠", "new finding"
+	if c.State == Critical {
+		icon = "🔴"
+	}
+	if len(added) > 1 {
+		form = "new findings"
+	}
+	a.Text = truncate(fmt.Sprintf("%s %s: %s %s: %s", icon, form, a.Subject(), a.Name, a.Detail), maxMessage)
+	return a
 }
