@@ -96,6 +96,19 @@ http_code=$(operator_health) || true
 expect_eq "agent answers /healthz from the operator" 200 "$http_code"
 if [ "$E2E_FAILS" -ne 0 ]; then finish; fi
 
+swarm_identity() {
+  remote docker info --format '{{.Swarm.Cluster.ID}} {{.Swarm.NodeID}}' |
+    awk 'NF == 2 && $1 ~ /^[a-z0-9]+$/ && $2 ~ /^[a-z0-9]+$/ { print; n++ } END { if (n != 1) exit 1 }'
+}
+swarm_before=$(swarm_identity) || die "could not read the setup-created Swarm identity"
+[ -n "$swarm_before" ] || die "empty setup-created Swarm identity"
+expect_bound_manager() {
+  jq -e '[.steps[] | select(.step == "swarm")] |
+    length == 1 and .[0].status == "ok" and .[0].detail == "manager"' "$private/$1.json" >/dev/null ||
+    die "$1 did not retain the bound manager detail"
+  pass "$1 retains the bound manager detail"
+}
+
 cluster_dir=/var/lib/kedgr/cluster
 cluster_layout() {
   remote cat /etc/kedgr/agent.json | jq -e --arg dir "$cluster_dir" '
@@ -138,6 +151,7 @@ pass "operator HTTP is blocked while SSH and fixture-local health work"
 
 run_setup doctor -e "$ENVN"
 expect_code "setup with doctor fallback" 0 "$?"
+expect_bound_manager doctor
 if jq -e 'any(.steps[]; .step == "verify" and .status == "ok" and (.detail | contains("checked on the server")))' \
   "$private/doctor.json" >/dev/null; then
   pass "authenticated doctor checked on the server"
@@ -161,6 +175,10 @@ if [ "$E2E_FAILS" -ne 0 ]; then finish; fi
 second_env="$ENVN-next"
 run_setup second-plan -e "$second_env" --dry-run --verbose
 expect_code "plan setup of a second environment" 0 "$?"
+expect_bound_manager second-plan
+swarm_after=$(swarm_identity) || die "could not read the Swarm identity after rerun and dry run"
+[ -n "$swarm_after" ] || die "empty Swarm identity after rerun and dry run"
+expect_eq "rerun and dry run preserve the Swarm cluster and node IDs" "$swarm_before" "$swarm_after"
 if jq -e '[.steps[] | select(.step == "service") | .commands[]] |
   any(contains("$(date +%s) + 150 ))")) and any(contains("--on-active=360s "))' "$private/second-plan.json" >/dev/null; then
   pass "two environments get a 150-second wait and 360-second guard"

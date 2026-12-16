@@ -46,6 +46,12 @@ else
   bash "$fixture" install-docker "$server" > "$LOG/cluster-alerts-install-docker.log" 2>&1 || die "could not install Docker"
 fi
 inside docker swarm init --advertise-addr "$ip" >/dev/null
+swarm_identity() {
+  inside docker info --format '{{.Swarm.Cluster.ID}} {{.Swarm.NodeID}}' |
+    awk 'NF == 2 && $1 ~ /^[a-z0-9]+$/ && $2 ~ /^[a-z0-9]+$/ { print; n++ } END { if (n != 1) exit 1 }'
+}
+swarm_before=$(swarm_identity) || die "could not read the original Swarm identity"
+[ -n "$swarm_before" ] || die "empty original Swarm identity"
 ssh -M -S "$tunnel" -fNT -o BatchMode=yes -o ExitOnForwardFailure=yes \
   -R "$TG_LISTEN:$TG_LISTEN" -R "$HOOK_LISTEN:$HOOK_LISTEN" -R "$REG:$REG" "$server"
 
@@ -71,6 +77,17 @@ setup_pair() {
 cli() { local project=$1; shift; "$BIN" "$@" --project "$project" -e "$ENVN" --config "$cfg"; }
 setup_pair "$PROJECT"
 setup_pair "$peer"
+wildcard_detail='manager. Swarm was created without a listen address, so ports 2377 and 7946 listen on every address. Block them with a firewall or re-create the Swarm with --listen-addr.'
+for project in "$PROJECT" "$peer"; do
+  jq -e --arg detail "$wildcard_detail" '
+    [.steps[] | select(.step == "swarm")] |
+    length == 1 and .[0].status == "ok" and .[0].detail == $detail' "$private/setup-$project.json" >/dev/null ||
+    die "setup did not explain the wildcard Swarm manager"
+done
+pass "setup explains the existing wildcard Swarm manager"
+swarm_after=$(swarm_identity) || die "could not read the Swarm identity after setup"
+[ -n "$swarm_after" ] || die "empty Swarm identity after setup"
+expect_eq "setup preserves the Swarm cluster and node IDs" "$swarm_before" "$swarm_after"
 
 first_chat=101 second_chat=102 server_chat=103
 first_hook="/hooks/$PROJECT/$ENVN" second_hook="/hooks/$peer/$ENVN" server_hook="/hooks/$PROJECT/$ENVN/server"

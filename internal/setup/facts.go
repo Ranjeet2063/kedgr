@@ -34,8 +34,9 @@ type Facts struct {
 	DockerActive                 bool
 	DockerEnabled                bool
 
-	SwarmState   string // the Swarm's local node state: inactive, active, pending, error or locked; empty when unknown
-	SwarmManager bool
+	SwarmState    string // the Swarm's local node state: inactive, active, pending, error or locked; empty when unknown
+	SwarmManager  bool
+	SwarmWildcard bool
 
 	NetworkOptions    map[string]string
 	NetworkFound      bool
@@ -102,6 +103,17 @@ if [ -n "$d" ]; then
     swarm=$($t docker info --format '{{.Swarm.LocalNodeState}} {{.Swarm.ControlAvailable}}' 2>/dev/null)
     echo "swarm=$swarm"
     if [ "$swarm" = "active true" ]; then
+      for table in /proc/net/tcp /proc/net/tcp6; do
+        [ -r "$table" ] || continue
+        if awk '$4 == "0A" && ($2 == "00000000:0949" ||
+                $2 == "00000000000000000000000000000000:0949") {
+                found = 1
+              }
+              END { exit !found }' "$table" 2>/dev/null; then
+          echo "swarm_wildcard=yes"
+          break
+        fi
+      done
       # Keep stdout and stderr separate without writing a file in a dry run.
       marker='
 kedgr_ingress_result='
@@ -274,6 +286,8 @@ func ParseFacts(out string) *Facts {
 				f.SwarmState = fields[0]
 			}
 			f.SwarmManager = len(fields) > 1 && fields[1] == "true"
+		case "swarm_wildcard":
+			f.SwarmWildcard = value == "yes"
 		case "network":
 			var fields []string
 			for len(fields) < 4 && value != "" {

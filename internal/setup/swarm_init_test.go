@@ -26,9 +26,12 @@ func testSwarmInitAddress(t *testing.T, swarmIP net.IP, wantIP string) {
 	s.F = ParseFacts(strings.Join(f.probe, "\n"))
 	s.Opts.DefaultListenIP = net.ParseIP("100.64.0.5")
 	s.Opts.SwarmIP = swarmIP
-	status, _, err := swarmStep(t.Context(), s)
+	status, detail, err := swarmStep(t.Context(), s)
 	if err != nil || status != StatusChanged {
 		t.Fatalf("status=%q error=%v", status, err)
+	}
+	if want := "turned on Swarm advertising " + wantIP; detail != want {
+		t.Fatalf("detail=%q, want %q", detail, want)
 	}
 	want := "docker swarm init --advertise-addr '" + wantIP + "' --listen-addr '" + wantIP + ":2377' >/dev/null"
 	if len(f.changes()) != 1 || f.changes()[0] != want {
