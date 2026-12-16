@@ -165,7 +165,11 @@ func (c *Cluster) checkSet(ctx context.Context) ([]monitor.Check, bool) {
 		out = append(out, monitor.DockerDiskCheck(samples, ""))
 	}
 	out = append(out, monitor.MemoryCheck(samples))
-	out = append(out, hostChecks(c.shared.Engine, c.alertConfig.Listen)...)
+	var accepted acceptedPortsReader
+	if c.store != nil {
+		accepted = c.store.AcceptedPublicPorts
+	}
+	out = append(out, hostChecks(c.shared.Engine, c.alertConfig.Listen, accepted)...)
 	multi, complete := c.clusterMultiServerChecks(ctx)
 	out = append(out, multi...)
 	trivyChecks, trivyComplete := c.trivyChecks()

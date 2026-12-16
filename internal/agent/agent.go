@@ -67,9 +67,10 @@ type Config struct {
 	// startupChecks reads the host's startup result. A standalone environment has no host result.
 	startupChecks func() []api.Check
 	// Hosted environments get read access to the cluster's readiness and persisted checks.
-	clusterChecks    func(context.Context) []api.Check
-	clusterCheckRows func(context.Context) ([]clusterCheckRow, error)
-	hostedNames      []string
+	acceptedPublicPorts acceptedPortsReader
+	clusterChecks       func(context.Context) []api.Check
+	clusterCheckRows    func(context.Context) ([]clusterCheckRow, error)
+	hostedNames         []string
 }
 
 // outboundHTTP returns the HTTP client for those services: nil, which is each package's default, unless a test set dial.
@@ -676,7 +677,7 @@ func (rt *routeRuntime) handleDoctor(call routeCall) {
 			checks = append(checks, check)
 		}
 	}
-	checks = append(checks, hostDoctorChecks(r.Context(), e, c.Listen)...)
+	checks = append(checks, hostDoctorChecks(r.Context(), e, c.Listen, c.acceptedPublicPorts)...)
 	if swarmControl {
 		serversCtx, cancelServers := context.WithTimeout(r.Context(), doctorServersTimeout)
 		if check, ok := serversDoctorCheck(serversCtx, e); ok {

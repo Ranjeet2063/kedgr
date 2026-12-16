@@ -273,11 +273,21 @@ func agentPortOf(listen string) uint16 {
 	return uint16(n)
 }
 
+type acceptedPortsReader func(context.Context) (map[string]bool, error)
+
 // publicPorts is the public_ports check: the public listeners of the host and the ports that containers publish on a public
 // address. e is nil when Docker cannot be asked, and listen is the agent's listen address.
-func publicPorts(ctx context.Context, e *engine.Engine, listen string) monitor.Result {
+func publicPorts(ctx context.Context, e *engine.Engine, listen string, accepted acceptedPortsReader) monitor.Result {
 	reading := readPublicPorts(ctx, e)
-	return publicPortsResult(reading.ports, reading.missing, agentPortOf(listen), nil)
+	var keys map[string]bool
+	if accepted != nil {
+		var err error
+		keys, err = accepted(ctx)
+		if err != nil {
+			return monitor.Result{State: monitor.Unknown, Detail: "accepted public ports unavailable"}
+		}
+	}
+	return publicPortsResult(reading.ports, reading.missing, agentPortOf(listen), keys)
 }
 
 func readPublicPorts(ctx context.Context, e *engine.Engine) publicPortReading {
@@ -342,9 +352,9 @@ func packageNames(b []byte) []string {
 
 // hostChecks returns the monitor's host checks: the public ports, and the reboot check when the host provides the mechanism.
 // Neither is critical; both warn and change nothing on the host.
-func hostChecks(e *engine.Engine, listen string) []monitor.Check {
+func hostChecks(e *engine.Engine, listen string, accepted acceptedPortsReader) []monitor.Check {
 	out := []monitor.Check{monitor.NewFunc("public_ports", hostCheckInterval, 1, func(ctx context.Context) monitor.Result {
-		return publicPorts(ctx, e, listen)
+		return publicPorts(ctx, e, listen, accepted)
 	})}
 	if rebootMechanism(hostFiles) {
 		out = append(out, monitor.NewFunc("reboot_required", hostCheckInterval, 1, func(context.Context) monitor.Result {
@@ -356,10 +366,10 @@ func hostChecks(e *engine.Engine, listen string) []monitor.Check {
 
 // hostDoctorChecks is the doctor's view of hostChecks: the same results, each as a check that is never critical, so the
 // doctor still exits 0 with them.
-func hostDoctorChecks(parent context.Context, e *engine.Engine, listen string) []api.Check {
+func hostDoctorChecks(parent context.Context, e *engine.Engine, listen string, accepted acceptedPortsReader) []api.Check {
 	ctx, cancel := context.WithTimeout(parent, hostDoctorTimeout)
 	defer cancel()
-	ports := publicPorts(ctx, e, listen)
+	ports := publicPorts(ctx, e, listen, accepted)
 	out := []api.Check{{Name: "public_ports", OK: ports.State == monitor.OK, Detail: ports.Detail}}
 	if rebootMechanism(hostFiles) {
 		reboot := rebootResult(hostFiles)

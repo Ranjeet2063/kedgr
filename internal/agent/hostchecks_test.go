@@ -307,7 +307,7 @@ func TestPublicPortsWarnsAboutAPublishedDatabase(t *testing.T) {
 		{"IP":"0.0.0.0","PrivatePort":5432,"PublicPort":5432,"Type":"tcp"},
 		{"IP":"0.0.0.0","PrivatePort":53,"PublicPort":5353,"Type":"udp"},
 		{"PrivatePort":6379,"Type":"tcp"}]}]`)
-	res := publicPorts(context.Background(), e, "10.0.0.5:9999")
+	res := publicPorts(context.Background(), e, "10.0.0.5:9999", nil)
 	if res.State != monitor.Warning {
 		t.Fatalf("state %s, want warning: %+v", res.State, res)
 	}
@@ -334,7 +334,7 @@ func TestPublicPortsListsWebAndSSHWithoutWarning(t *testing.T) {
    4: 0100007F:1F90 00000000:0000 0A
 `})
 	e, _ := doctorDocker(t, map[string]string{})
-	res := publicPorts(context.Background(), e, "10.0.0.5:9999")
+	res := publicPorts(context.Background(), e, "10.0.0.5:9999", nil)
 	if res.State != monitor.OK {
 		t.Fatalf("state %s, want ok: %+v", res.State, res)
 	}
@@ -354,7 +354,7 @@ func TestPublicPortsIsOKWhenNothingIsPublic(t *testing.T) {
    1: 0500000A:1538 00000000:0000 0A
 `})
 	e, _ := doctorDocker(t, map[string]string{})
-	res := publicPorts(context.Background(), e, "10.0.0.5:9999")
+	res := publicPorts(context.Background(), e, "10.0.0.5:9999", nil)
 	if res.State != monitor.OK || res.Detail != "no port listens on a public address" {
 		t.Fatalf("nothing public: %+v", res)
 	}
@@ -365,7 +365,7 @@ func TestPublicPortsNamesTheAgentsOwnPort(t *testing.T) {
    0: 00000000:270F 00000000:0000 0A
 `})
 	e, _ := doctorDocker(t, map[string]string{})
-	res := publicPorts(context.Background(), e, "10.0.0.5:9999")
+	res := publicPorts(context.Background(), e, "10.0.0.5:9999", nil)
 	if res.State != monitor.Warning || !strings.Contains(res.Detail, "9999 kedgr agent on 0.0.0.0") {
 		t.Fatalf("agent port: %+v", res)
 	}
@@ -375,14 +375,14 @@ func TestPublicPortsIsUnknownWhenASourceIsMissing(t *testing.T) {
 	setHostFiles(t, map[string]string{"proc/net/tcp": `  sl  local_address rem_address   st
    0: 00000000:0016 00000000:0000 0A
 `})
-	res := publicPorts(context.Background(), nil, "10.0.0.5:9999")
+	res := publicPorts(context.Background(), nil, "10.0.0.5:9999", nil)
 	if res.State != monitor.Unknown || !strings.Contains(res.Detail, "Not checked: container ports") {
 		t.Fatalf("without Docker: %+v", res)
 	}
 
 	setHostFiles(t, map[string]string{})
 	e, _ := doctorDocker(t, map[string]string{})
-	res = publicPorts(context.Background(), e, "10.0.0.5:9999")
+	res = publicPorts(context.Background(), e, "10.0.0.5:9999", nil)
 	if res.State != monitor.Unknown || !strings.Contains(res.Detail, "Not checked: host sockets") {
 		t.Fatalf("without /proc: %+v", res)
 	}
@@ -394,7 +394,7 @@ func TestPublicPortsAcceptsAKernelWithoutIPv6(t *testing.T) {
    0: 00000000:0016 00000000:0000 0A
 `})
 	e, _ := doctorDocker(t, map[string]string{})
-	res := publicPorts(context.Background(), e, "10.0.0.5:9999")
+	res := publicPorts(context.Background(), e, "10.0.0.5:9999", nil)
 	if res.State != monitor.OK {
 		t.Fatalf("without tcp6: %+v", res)
 	}
@@ -451,7 +451,7 @@ func TestRebootCheckIsSkippedWhereTheHostHasNoMechanism(t *testing.T) {
 	if rebootMechanism(hostFiles) {
 		t.Fatal("a host without the update notifier has the mechanism")
 	}
-	for _, c := range hostChecks(nil, "10.0.0.5:9999") {
+	for _, c := range hostChecks(nil, "10.0.0.5:9999", nil) {
 		if c.Name() == "reboot_required" {
 			t.Fatal("reboot check on a host without the mechanism")
 		}
