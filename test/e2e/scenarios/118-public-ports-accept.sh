@@ -10,6 +10,7 @@ marker_name="$PROJECT-$ENVN-accept-a"
 marker_b="$PROJECT-$ENVN-accept-b"
 peer="$PROJECT-two"
 hook_path="/public-ports-accept/$PROJECT/$ENVN"
+marker_names='def names($line): startswith($line) or contains(": "+$line) or contains(", "+$line);'
 declare -A marker_ids=()
 
 cleanup() {
@@ -30,8 +31,9 @@ adm() { local command=$1; shift; env_cmd "$PROJECT" "$ENVN" "$command" "$@"; }
 
 free_port() {
   local candidate hex
-  for _ in $(seq 1 50); do
-    candidate=$((11000 + RANDOM % 3000))
+  # Put the initial warning ahead of ordinary container publications; quiet ports have named rendering.
+  for candidate in $(seq 1 1023); do
+    case $candidate in 22|80|443) continue ;; esac
     [ "$candidate" != "${1:-}" ] || continue
     hex=$(printf '%04X' "$candidate") || return 1
     if ! awk -v p="$hex" '$4 == "0A" { split($2,a,":"); if (a[2]==p) found=1 } END { exit !found }' /proc/net/tcp /proc/net/tcp6; then
@@ -71,30 +73,68 @@ public_row() {
   jq -ec '[.[] | select(.name=="public_ports")] | select(length==1) | .[0]' <<< "$rows"
 }
 
-view_matches() { # ROW A_MODE B_MODE
-  jq -e --arg a "$line_a" --arg b "$line_b" --arg am "$2" --arg bm "$3" '
+persisted_public_ports() {
+  python3 - "$RUN/cluster/state/state.db" <<'PY'
+import json, pathlib, sqlite3, sys
+
+with sqlite3.connect(pathlib.Path(sys.argv[1]).resolve().as_uri() + "?mode=ro", uri=True) as db:
+    db.execute("BEGIN")
+    rows = db.execute("SELECT state, delivered_keys FROM checks WHERE environment=? AND name=?",
+                      ("cluster", "public_ports")).fetchall()
+    accepted = [row[0] for row in db.execute("SELECT exposure FROM accepted_public_ports ORDER BY exposure")]
+if len(rows) != 1:
+    sys.exit("expected exactly one persisted public_ports check")
+state, raw = rows[0]
+keys = json.loads(raw)
+if not isinstance(keys, list) or not all(isinstance(key, str) and key for key in keys) or len(set(keys)) != len(keys):
+    sys.exit("invalid persisted delivered keys")
+print(json.dumps(dict(state=state, accepted_keys=accepted, delivered_keys=keys)))
+PY
+}
+
+persisted_matches() { # ROW A_MODE B_MODE
+  jq -e --arg a "0.0.0.0:$port_a" --arg b "0.0.0.0:$port_b" --arg am "$2" --arg bm "$3" '
+    def matches($key;$mode):
+      if $mode=="accepted" then (.accepted_keys|index($key)!=null) and (.delivered_keys|index($key)==null)
+      elif $mode=="unaccepted" then (.accepted_keys|index($key)==null)
+      else (.delivered_keys|index($key)==null) end;
+    matches($a;$am) and matches($b;$bm) and
+    (if $am=="unaccepted" or $bm=="unaccepted" then .state=="warning" else true end)' <<< "$1" >/dev/null
+}
+
+view_matches() { # ROW A_MODE B_MODE [ALLOW_TRUNCATION]
+  jq -e --arg a "$line_a" --arg b "$line_b" --arg am "$2" --arg bm "$3" --argjson stored "${4:-false}" '
     def entries:
       .detail | if startswith("listening on a public address: ") then
         ltrimstr("listening on a public address: ") | split(". A listening port")[0] | split(", ")
       else [] end;
-    def matches($line;$mode):
-      if $mode=="accepted" then index($line+" (accepted)")!=null and index($line)==null
-      elif $mode=="unaccepted" then index($line)!=null and index($line+" (accepted)")==null
+    def matches($line;$mode;$cut):
+      if $mode=="accepted" then (index($line+" (accepted)")!=null or $cut) and index($line)==null
+      elif $mode=="unaccepted" then (index($line)!=null or $cut) and index($line+" (accepted)")==null
       else index($line)==null and index($line+" (accepted)")==null end;
+    ($stored and (.detail|endswith("..."))) as $cut |
     entries as $entries |
-    ($entries | matches($a;$am) and matches($b;$bm)) and
-    (if $am=="unaccepted" and $bm=="accepted" then ($entries|index($a)) < ($entries|index($b+" (accepted)"))
-     elif $bm=="unaccepted" and $am=="accepted" then ($entries|index($b)) < ($entries|index($a+" (accepted)"))
+    ($entries | matches($a;$am;$cut) and matches($b;$bm;$cut)) and
+    (if $am=="unaccepted" and $bm=="accepted" then
+       if ($entries|index($a))!=null and ($entries|index($b+" (accepted)"))!=null then ($entries|index($a)) < ($entries|index($b+" (accepted)")) else $cut end
+     elif $bm=="unaccepted" and $am=="accepted" then
+       if ($entries|index($b))!=null and ($entries|index($a+" (accepted)"))!=null then ($entries|index($b)) < ($entries|index($a+" (accepted)")) else $cut end
      else true end)' <<< "$1" >/dev/null
 }
 
 check_views() { # PHASE A_MODE B_MODE
-  local phase=$1 am=$2 bm=$3 project rows row diagnosis doctor
+  local phase=$1 am=$2 bm=$3 project rows row diagnosis doctor persisted persisted_state
+  persisted=$(persisted_public_ports) || return 1
+  printf '%s\n' "$persisted" > "$LOG/118-$phase-persisted.json" || return 1
+  persisted_matches "$persisted" "$am" "$bm" || return 1
+  persisted_state=$(jq -er '.state' <<< "$persisted") || return 1
   for project in "$PROJECT" "$peer"; do
     rows=$(env_cmd "$project" "$ENVN" checks --cluster --json) || return 1
     row=$(jq -ec '[.[]|select(.name=="public_ports")]|select(length==1)|.[0]' <<< "$rows") || return 1
     printf '%s\n' "$row" > "$LOG/118-$phase-$project-checks.json" || return 1
-    view_matches "$row" "$am" "$bm" || return 1
+    # Persisted bindings and the full live doctor establish identity; detail is only a bounded display.
+    view_matches "$row" "$am" "$bm" true || return 1
+    jq -e --arg state "$persisted_state" '.state==$state' <<< "$row" >/dev/null || return 1
     if [ "$am" = unaccepted ] || [ "$bm" = unaccepted ]; then
       jq -e '.state=="warning"' <<< "$row" >/dev/null || return 1
     fi
@@ -114,6 +154,9 @@ show_views() { # PHASE
   for project in "$PROJECT" "$peer"; do
     printf '  %s %s checks: ' "$1" "$project"
     cat "$LOG/118-$1-$project-checks.json" || return 1
+    if jq -e '.detail|endswith("...")' "$LOG/118-$1-$project-checks.json" >/dev/null; then
+      printf '  stored detail truncated; persisted bindings and the full doctor verify this run\n'
+    fi
     printf '  %s %s doctor: ' "$1" "$project"
     cat "$LOG/118-$1-$project-doctor.json" || return 1
   done
@@ -123,15 +166,15 @@ telegram_warnings() {
   local messages
   messages=$(curl_local --fail --max-time 30 "http://$TG_LISTEN/_fake/messages") || return 1
   jq -e 'type=="array"' <<< "$messages" >/dev/null || return 1
-  jq -er --arg line "$1" '[.[] | select(.chat_id=="118" and (.text|contains("public_ports") and contains($line) and (contains($line+" (accepted)")|not)))] | length' <<< "$messages"
+  jq -er --arg line "$1" "$marker_names"'[.[] | select(.chat_id=="118" and (.text|contains("public_ports") and names($line) and (names($line+" (accepted)")|not)))] | length' <<< "$messages"
 }
 
 webhook_warnings() {
   local requests
   requests=$(curl_local --fail --max-time 30 "http://$HOOK_LISTEN/_fake/requests") || return 1
   jq -e 'type=="array"' <<< "$requests" >/dev/null || return 1
-  jq -er --arg path "$hook_path" --arg line "$1" '[.[] | select(.method=="POST" and .path==$path) | .body | fromjson |
-    select(.name=="public_ports" and .state=="warning" and (.text|contains($line) and (contains($line+" (accepted)")|not)))] | length' <<< "$requests"
+  jq -er --arg path "$hook_path" --arg line "$1" "$marker_names"'[.[] | select(.method=="POST" and .path==$path) | .body | fromjson |
+    select(.name=="public_ports" and .state=="warning" and (.text|names($line) and (names($line+" (accepted)")|not)))] | length' <<< "$requests"
 }
 
 warning_delivered() {
@@ -149,6 +192,31 @@ for project in "$PROJECT" "$peer"; do
 done
 pass "both hosted environments answer on the selected agent"
 
+port_a=$(free_port) || die "no low free port for A"
+[ -n "$port_a" ] || die "empty port for A"
+port_b=$(free_port "$port_a") || die "no low free port for B"
+[ -n "$port_b" ] || die "empty port for B"
+line_a="$port_a on 0.0.0.0 (published by a container)"
+line_b="$port_b on 0.0.0.0 (published by a container)"
+diagnosis=$(adm doctor --json 2>"$LOG/118-fixture-doctor.stderr") || die "cannot inspect the initial detail budget"
+printf '%s\n' "$diagnosis" > "$LOG/118-fixture-doctor.json" || die "cannot save the initial inventory"
+python3 - "$LOG/118-fixture-doctor.json" "$port_a" "$line_a" <<'PY' || die "initial warning detail lacks marker space; this is a fixture limit, not an acceptance failure"
+import json, sys
+
+with open(sys.argv[1]) as source:
+    checks = [check for check in json.load(source)["checks"] if check["name"] == "public_ports"]
+if len(checks) != 1 or "Not checked:" in checks[0]["detail"]:
+    sys.exit("cannot establish the initial public-port inventory")
+detail = checks[0]["detail"]
+prefix = "listening on a public address: "
+entries = detail[len(prefix):].split(". A listening port")[0].split(", ") if detail.startswith(prefix) else []
+lower = [line for line in entries if int(line.split()[0]) < int(sys.argv[2])
+         and int(line.split()[0]) not in (22, 80, 443) and not line.endswith(" (accepted)")]
+size = len((prefix + ", ".join(lower + [sys.argv[3]])).encode())
+if size > 509:
+    sys.exit(f"initial marker would need {size} detail bytes before the producer's truncation marker")
+print(f"  initial marker uses {size} of 509 available detail bytes")
+PY
 stop_agent || die "cannot stop the agent before preparing markers"
 (umask 077; jq '.cluster.alerts={reminder:"0s",telegram:{bot_token_secret:"ACCEPT_TG",chat_id:"118"},webhook:{url_secret:"ACCEPT_HOOK"}}' "$RUN/agent.json" > "$RUN/agent.json.new") &&
   mv -f "$RUN/agent.json.new" "$RUN/agent.json" || die "cannot configure fixture alert destinations"
@@ -156,12 +224,6 @@ fixture_token=$(cat "$RUN/tg-token") || die "cannot read the fixture Telegram to
 printf '%s' "$fixture_token" | "$CLUSTER_BIN" secret "$RUN/agent.json" ACCEPT_TG || die "cannot store the fixture Telegram token"
 unset fixture_token
 printf 'http://%s%s' "$HOOK_LISTEN" "$hook_path" | "$CLUSTER_BIN" secret "$RUN/agent.json" ACCEPT_HOOK || die "cannot store the fixture webhook"
-port_a=$(free_port) || die "no free port for A"
-[ -n "$port_a" ] || die "empty port for A"
-port_b=$(free_port "$port_a") || die "no free port for B"
-[ -n "$port_b" ] || die "empty port for B"
-line_a="$port_a on 0.0.0.0 (published by a container)"
-line_b="$port_b on 0.0.0.0 (published by a container)"
 start_marker "$marker_name" "$port_a" || die "cannot start owned marker A"
 start_agent || die "cannot start the agent with A"
 wait_for "A warning in both doctors and stored checks" check_views before unaccepted absent || die "A warning missing"
