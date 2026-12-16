@@ -28,6 +28,35 @@ import (
 
 type commandPlanRestorer struct{ deploy.VolumeRestorer }
 
+func TestAcceptPublicPortsStrictRequest(t *testing.T) {
+	setHostFiles(t, map[string]string{"proc/net/tcp": acceptedListener})
+	f := newAcceptPortsFixture(t, false)
+	acceptBindings(t, f.h.cluster, "0.0.0.0:6501")
+	for _, body := range []string{"", "null", "[]", "{} {}", `{"unknown":true}`, `{"Dry_Run":false}`, `{"unknown":1,"unknown":2}`, `{"dry_run":true}`, `{"dry_run":false}`} {
+		w := f.post(0, adminOf(f.f, 0), body)
+		if w.Code != 400 || strings.TrimSpace(w.Body.String()) != `{"code":"bad_request","message":"invalid request"}` {
+			t.Errorf("body %q: %d %s", body, w.Code, w.Body.String())
+		}
+		wantAcceptedBindings(t, f.h.cluster, "0.0.0.0:6501")
+	}
+	for _, query := range []string{"?server=other", "?run=1", "?lease=00112233445566778899aabbccddeeff", "?bad=%zz", "?dry_run=true"} {
+		w := serve(f.h, "POST", f.ids[0].APIPath()+acceptPublicPortsPath+query, adminOf(f.f, 0), `{}`)
+		if w.Code != 400 || strings.TrimSpace(w.Body.String()) != `{"code":"bad_request","message":"invalid request"}` {
+			t.Errorf("query %q: %d %s", query, w.Code, w.Body.String())
+		}
+		wantAcceptedBindings(t, f.h.cluster, "0.0.0.0:6501")
+	}
+	r := asPlan(httptest.NewRequest("POST", f.ids[0].APIPath()+acceptPublicPortsPath, strings.NewReader(`{}`)))
+	r.Header.Set("Authorization", "Bearer "+adminOf(f.f, 0))
+	w := httptest.NewRecorder()
+	f.h.ServeHTTP(w, r)
+	if w.Code != 400 {
+		t.Errorf("planning request: %d %s", w.Code, w.Body.String())
+	}
+	wantAcceptedBindings(t, f.h.cluster, "0.0.0.0:6501")
+	wantNoAcceptOperations(t, f)
+}
+
 func (commandPlanRestorer) CheckRestoreCommand(_ context.Context, key string) (deploy.RestorePlan, error) {
 	return deploy.RestorePlan{Key: key, Backup: "command", App: "api"}, nil
 }

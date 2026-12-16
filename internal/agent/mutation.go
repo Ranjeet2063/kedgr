@@ -110,6 +110,10 @@ func newDeploymentHandler(c Config, e *engine.Engine, col *metrics.Collector, d 
 			writeError(w, 403, "forbidden", "an agent token cannot move the environment")
 			return
 		}
+		if row.pattern == "cluster/checks/public_ports/accept" && actor.Agent {
+			writeError(w, 403, "forbidden", "an agent token cannot accept public ports")
+			return
+		}
 		if !scopeAllows(scope, required) {
 			writeError(w, 403, "forbidden", "forbidden")
 			return
@@ -166,6 +170,33 @@ func (rt *routeRuntime) serveOrdinary(w http.ResponseWriter, r *http.Request, ac
 		return
 	}
 	row.handle(rt, routeCall{w: w, r: r, actor: actor, rest: rest, row: row})
+}
+
+func (rt *routeRuntime) handleAcceptPublicPorts(call routeCall, read readRouteBody[api.AcceptPublicPortsRequest]) {
+	w, r := call.w, call.r
+	if _, err := read(); err != nil || r.URL.RawQuery != "" || r.URL.ForceQuery {
+		writeError(w, 400, "bad_request", "invalid request")
+		return
+	}
+	ctx := r.Context()
+	if refusedByHandoff(w, rt.d.Store.Gate(ctx)) {
+		return
+	}
+	outcome := "failed"
+	defer func() {
+		recordRouteAudit(ctx, rt.d.Store, call.stateActor(), "checks_accept_public_ports", outcome, "checks_accept_public_ports")
+	}()
+	if rt.c.acceptPublicPorts == nil {
+		writeError(w, 503, "state_unavailable", "state unavailable")
+		return
+	}
+	result, err := rt.c.acceptPublicPorts(ctx)
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	outcome = "succeeded"
+	writeReadResult(w, result, nil)
 }
 
 func (rt *routeRuntime) handleLockStatus(call routeCall) {

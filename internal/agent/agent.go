@@ -68,6 +68,7 @@ type Config struct {
 	startupChecks func() []api.Check
 	// Hosted environments get read access to the cluster's readiness and persisted checks.
 	acceptedPublicPorts acceptedPortsReader
+	acceptPublicPorts   func(context.Context) (api.AcceptedPublicPorts, error)
 	clusterChecks       func(context.Context) []api.Check
 	clusterCheckRows    func(context.Context) ([]clusterCheckRow, error)
 	hostedNames         []string

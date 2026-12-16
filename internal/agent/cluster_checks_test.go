@@ -2,11 +2,14 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -15,11 +18,343 @@ import (
 	"time"
 
 	"kedgr/internal/api"
+	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
 	"kedgr/internal/monitor"
 	"kedgr/internal/scope"
 	"kedgr/internal/state"
 )
+
+const acceptPublicPortsPath = "cluster/checks/public_ports/accept"
+
+type acceptPortsFixture struct {
+	h       *Host
+	f       File
+	ids     [2]scope.ID
+	readers [2]string
+	daemon  *acceptanceHost
+}
+
+func newAcceptPortsFixture(t *testing.T, protected bool) *acceptPortsFixture {
+	t.Helper()
+	sh, f, ids, readers := clusterRouteFile(t)
+	f.Environments[0].Protected = protected
+	for i, tc := range []struct {
+		scope string
+		agent bool
+	}{{"deploy", false}, {"read", true}, {"deploy", true}, {"admin", true}} {
+		f.Environments[0].Tokens = append(f.Environments[0].Tokens, Token{Name: fmt.Sprintf("extra-%d", i), Scope: tc.scope, Agent: tc.agent, Digest: Digest(hostToken(ids[0], string(rune('b'+i))))})
+	}
+	daemon := &acceptanceHost{read: make(chan struct{}, 16)}
+	sh.Engine = acceptanceEngine(t, daemon)
+	return &acceptPortsFixture{h: openClusterRouteHost(t, sh, f), f: f, ids: ids, readers: readers, daemon: daemon}
+}
+
+func (f *acceptPortsFixture) post(index int, token, body string) *httptest.ResponseRecorder {
+	return serve(f.h, "POST", f.ids[index].APIPath()+acceptPublicPortsPath, token, body)
+}
+
+func wantAcceptedBindings(t *testing.T, c *Cluster, keys ...string) {
+	t.Helper()
+	want := map[string]bool{}
+	for _, key := range keys {
+		want[key] = true
+	}
+	got, err := c.store.AcceptedPublicPorts(t.Context())
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("accepted keys = %v, %v; want %v", got, err, want)
+	}
+}
+
+func acceptPortsDB(t *testing.T, dir string) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite", filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return db
+}
+
+func wantNoAcceptOperations(t *testing.T, f *acceptPortsFixture) {
+	t.Helper()
+	for _, dir := range []string{f.f.Cluster.StateDir, f.f.Environments[0].StateDir, f.f.Environments[1].StateDir} {
+		var count int
+		if err := acceptPortsDB(t, dir).QueryRowContext(t.Context(), "SELECT COUNT(*) FROM operations").Scan(&count); err != nil || count != 0 {
+			t.Fatalf("operation count = %d, %v", count, err)
+		}
+	}
+}
+
+func TestAcceptPublicPortsNeedsHumanAdmin(t *testing.T) {
+	setHostFiles(t, map[string]string{"proc/net/tcp": acceptedListener})
+	for _, protected := range []bool{false, true} {
+		t.Run(fmt.Sprint(protected), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newAcceptPortsFixture(t, protected)
+				acceptBindings(t, f.h.cluster, "0.0.0.0:6501")
+				for _, tc := range []struct {
+					token   string
+					status  int
+					message string
+				}{
+					{"", 401, "unauthorized"}, {hostToken(f.ids[0], "f"), 401, "unauthorized"},
+					{f.readers[0], 403, "forbidden"}, {hostToken(f.ids[0], "b"), 403, "forbidden"},
+					{hostToken(f.ids[0], "c"), 403, "an agent token cannot accept public ports"},
+					{hostToken(f.ids[0], "d"), 403, "an agent token cannot accept public ports"},
+					{hostToken(f.ids[0], "e"), 403, "an agent token cannot accept public ports"},
+				} {
+					w := f.post(0, tc.token, `{}`)
+					var got api.Error
+					if w.Code != tc.status || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.Message != tc.message {
+						t.Errorf("token refusal: %d %s; want %d %q", w.Code, w.Body.String(), tc.status, tc.message)
+					}
+					wantAcceptedBindings(t, f.h.cluster, "0.0.0.0:6501")
+				}
+				if len(f.daemon.read) != 0 {
+					t.Fatal("refused token inspected Docker")
+				}
+				if rows, err := f.h.order[0].deployment.Store.Approvals(t.Context(), "", time.Time{}); err != nil || len(rows) != 0 {
+					t.Fatalf("approvals: %v %v", rows, err)
+				}
+				if w := serve(f.h, "GET", f.ids[0].APIPath()+"cluster/checks", hostToken(f.ids[0], "c"), ""); w.Code != 200 {
+					t.Fatalf("agent read: %d %s", w.Code, w.Body.String())
+				}
+				if w := f.post(0, adminOf(f.f, 0), `{}`); w.Code != 200 {
+					t.Fatalf("human admin: %d %s", w.Code, w.Body.String())
+				}
+				wantAcceptedBindings(t, f.h.cluster, "0.0.0.0:5432")
+				wantNoAcceptOperations(t, f)
+
+			})
+		})
+	}
+	t.Run("handoff", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newAcceptPortsFixture(t, false)
+			acceptBindings(t, f.h.cluster, "0.0.0.0:6501")
+			setHandoffRow(t, f.h.order[0].deployment.Store, state.Handoff{Phase: state.HandoffArrived, Side: state.HandoffTarget})
+			wantMoving(t, "accept public ports", f.post(0, adminOf(f.f, 0), `{}`), state.ErrArriving.Error())
+			wantAcceptedBindings(t, f.h.cluster, "0.0.0.0:6501")
+			if len(f.daemon.read) != 0 {
+				t.Fatal("handoff refusal inspected Docker")
+			}
+
+		})
+	})
+}
+
+func TestAcceptPublicPortsReadsCurrentInventory(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		setHostFiles(t, map[string]string{"proc/net/tcp": acceptedListener})
+		f := newAcceptPortsFixture(t, false)
+		if err := f.h.cluster.store.PutCheck(t.Context(), state.CheckState{Name: "public_ports", State: monitor.Warning, Detail: "stale 6501"}); err != nil {
+			t.Fatal(err)
+		}
+		f.daemon.ports = []engine.PublishedPort{{IP: "0.0.0.0", PublicPort: 5432, Type: "tcp"}, {IP: "0.0.0.0", PublicPort: 5432, Type: "tcp"}, {IP: "::", PublicPort: 22, Type: "tcp"}}
+		for step := 0; step < 4; step++ {
+			wantKeys := []string{"0.0.0.0:5432", "[::]:22"}
+			wantLines := []string{"22 SSH on :: (published by a container)", "5432 PostgreSQL on 0.0.0.0 (published by a container)"}
+			if step >= 2 {
+				f.daemon.ports = nil
+				wantKeys = []string{"0.0.0.0:5432"}
+				wantLines = []string{"5432 PostgreSQL on 0.0.0.0"}
+			}
+			if step == 3 {
+				setHostFiles(t, map[string]string{"proc/net/tcp": ""})
+				wantKeys = nil
+				wantLines = []string{}
+			}
+			w := f.post(0, adminOf(f.f, 0), `{}`)
+			var got api.AcceptedPublicPorts
+			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.Server != f.h.cluster.hostname || !reflect.DeepEqual(got.Accepted, wantLines) {
+				t.Fatalf("step %d: %d %s", step, w.Code, w.Body.String())
+			}
+			wantAcceptedBindings(t, f.h.cluster, wantKeys...)
+		}
+		wantNoAcceptOperations(t, f)
+	})
+}
+
+func TestAcceptPublicPortsRefusesIncompleteInventory(t *testing.T) {
+	for _, source := range []string{"Docker", "malformed Docker", "host sockets", "state write"} {
+		t.Run(source, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				setHostFiles(t, map[string]string{"proc/net/tcp": acceptedListener})
+				f := newAcceptPortsFixture(t, false)
+				acceptBindings(t, f.h.cluster, "0.0.0.0:6501")
+				code, message := "public_ports_unavailable", "cannot read all public ports; acceptance unchanged"
+				switch source {
+				case "Docker":
+					f.daemon.err = fmt.Errorf("private Docker diagnostic")
+				case "malformed Docker":
+					f.daemon.ports = []engine.PublishedPort{{IP: "private-invalid-address", PublicPort: 5432, Type: "tcp"}}
+				case "host sockets":
+					setHostFiles(t, map[string]string{})
+				case "state write":
+					code, message = "state_unavailable", "cannot save accepted public ports"
+					if _, err := acceptPortsDB(t, f.f.Cluster.StateDir).ExecContext(t.Context(), `CREATE TRIGGER refuse_accept BEFORE INSERT ON accepted_public_ports BEGIN SELECT RAISE(ABORT,'private driver diagnostic'); END`); err != nil {
+						t.Fatal(err)
+					}
+				}
+				w := f.post(0, adminOf(f.f, 0), `{}`)
+				var got api.Error
+				if w.Code != 503 || json.Unmarshal(w.Body.Bytes(), &got) != nil || string(got.Code) != code || got.Message != message {
+					t.Fatalf("%s: %d %s", source, w.Code, w.Body.String())
+				}
+				wantAcceptedBindings(t, f.h.cluster, "0.0.0.0:6501")
+
+			})
+		})
+	}
+	t.Run("callback unavailable", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newApprovalFixture(t, false, nil)
+			w := f.call("POST", "/"+acceptPublicPortsPath, apAdminToken, `{}`)
+			if w.Code != 503 || strings.TrimSpace(w.Body.String()) != `{"code":"state_unavailable","message":"state unavailable"}` {
+				t.Fatalf("unavailable callback: %d %s", w.Code, w.Body.String())
+			}
+
+		})
+	})
+}
+
+func TestAcceptPublicPortsUsesSelectedEnvironment(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		setHostFiles(t, map[string]string{"proc/net/tcp": acceptedListener})
+		f := newAcceptPortsFixture(t, false)
+		other := newAcceptPortsFixture(t, false)
+		for i := range f.ids {
+			if w := f.post(i, adminOf(f.f, 1-i), `{}`); w.Code != 401 {
+				t.Fatalf("cross-project token: %d %s", w.Code, w.Body.String())
+			}
+		}
+		if w := f.post(1, adminOf(f.f, 1), `{}`); w.Code != 200 {
+			t.Fatalf("second hosted admin: %d %s", w.Code, w.Body.String())
+		}
+		wantAcceptedBindings(t, f.h.cluster, "0.0.0.0:5432")
+		wantAcceptedBindings(t, other.h.cluster)
+		for i := range f.ids {
+			w := serve(f.h, "GET", f.ids[i].APIPath()+"doctor", f.readers[i], "")
+			var got api.DoctorReport
+			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil {
+				t.Fatalf("doctor: %d %s", w.Code, w.Body.String())
+			}
+			if check, found := findCheck(got.Checks, "public_ports"); !found || !check.OK || !strings.Contains(check.Detail, " (accepted)") {
+				t.Fatalf("hosted doctor: %+v", check)
+			}
+		}
+	})
+}
+
+func TestAcceptPublicPortsKicksRecovery(t *testing.T) {
+	setHostFiles(t, map[string]string{"proc/net/tcp": acceptedListener})
+	synctest.Test(t, func(t *testing.T) {
+		f := newAcceptPortsFixture(t, false)
+		c := f.h.cluster
+		c.alerts = &ClusterAlerts{Reminder: "0s", Webhook: &manifest.Webhook{URLSecret: "HOOK"}}
+		deliveries := make(chan clusterDelivery, 16)
+		c.alertConfig.dial = clusterTestDial(deliveries)
+		if err := c.store.PutSecret(t.Context(), state.Actor{ID: "fixture"}, state.SecretInfo{Name: "HOOK"}, []byte("http://fixture.example.test/hook")); err != nil {
+			t.Fatal(err)
+		}
+		c.Start(t.Context())
+		synctest.Wait()
+		if row := cutoverCheck(t, c, "public_ports"); row.State != monitor.Warning || row.NotifiedState != monitor.Warning {
+			t.Fatalf("initial delivered warning: %+v", row)
+		}
+		messages := cutoverMessages(deliveries)
+		if len(messages) != 1 || !strings.Contains(messages[0].text, "public_ports") {
+			t.Fatalf("initial deliveries: %+v", messages)
+		}
+		db := acceptPortsDB(t, f.f.Cluster.StateDir)
+		if _, err := db.ExecContext(t.Context(), `CREATE TRIGGER refuse_accept BEFORE INSERT ON accepted_public_ports BEGIN SELECT RAISE(ABORT,'private write failure'); END`); err != nil {
+			t.Fatal(err)
+		}
+		f.daemon.read = make(chan struct{}, 16)
+		if w := f.post(0, adminOf(f.f, 0), `{}`); w.Code != 503 {
+			t.Fatalf("refused write: %d %s", w.Code, w.Body.String())
+		}
+		synctest.Wait()
+		if count := len(f.daemon.read); count != 1 {
+			t.Fatalf("failed write caused monitor evaluation: %d reads, want acceptance read only", count)
+		}
+		if _, err := db.ExecContext(t.Context(), `DROP TRIGGER refuse_accept`); err != nil {
+			t.Fatal(err)
+		}
+		f.daemon.read = make(chan struct{}, 16)
+		started := time.Now()
+		if w := f.post(0, adminOf(f.f, 0), `{}`); w.Code != 200 {
+			t.Fatalf("accept: %d %s", w.Code, w.Body.String())
+		}
+		synctest.Wait()
+		if row := cutoverCheck(t, c, "public_ports"); row.State != monitor.OK || row.NotifiedState != monitor.OK {
+			t.Fatalf("recovery was not kicked: %+v", row)
+		}
+		if time.Since(started) != 0 || len(f.daemon.read) != 2 {
+			t.Fatalf("acceptance did not wake monitor immediately: %s, %d reads", time.Since(started), len(f.daemon.read))
+		}
+		messages = cutoverMessages(deliveries)
+		if len(messages) != 1 || !strings.Contains(messages[0].text, "public_ports") || !strings.HasSuffix(messages[0].text, "public_ports recovered") {
+			t.Fatalf("recovery deliveries: %+v", messages)
+		}
+		wantNoAcceptOperations(t, f)
+		c.Close()
+		reopened := openCutoverCluster(t, Shared{}, f.f, nil)
+		defer reopened.Close()
+		wantAcceptedBindings(t, reopened, "0.0.0.0:5432")
+	})
+}
+
+func TestAcceptPublicPortsAuditsCaller(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		setHostFiles(t, map[string]string{"proc/net/tcp": acceptedListener})
+		f := newAcceptPortsFixture(t, false)
+		for _, outcome := range []string{"succeeded", "failed"} {
+			if outcome == "failed" {
+				f.daemon.err = fmt.Errorf("private Docker diagnostic")
+			}
+			w := f.post(1, adminOf(f.f, 1), `{}`)
+			wantStatus := 200
+			if outcome == "failed" {
+				wantStatus = 503
+			}
+			if w.Code != wantStatus {
+				t.Fatalf("%s: %d %s", outcome, w.Code, w.Body.String())
+			}
+			rows, err := f.h.order[1].deployment.Store.AuditLog(t.Context(), 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			found := false
+			for _, row := range rows {
+				if row.Action != "checks_accept_public_ports" || row.Outcome != outcome {
+					continue
+				}
+				found = true
+				if row.ActorID != tokenID(sha256.Sum256([]byte(adminOf(f.f, 1)))) || row.ActorName != "admin" || row.Remote != "192.0.2.1:1234" || row.OperationID != "" {
+					t.Fatalf("audit actor: %+v", row)
+				}
+			}
+			if !found {
+				t.Fatalf("missing %s acceptance audit: %+v", outcome, rows)
+			}
+		}
+		rows, err := f.h.order[0].deployment.Store.AuditLog(t.Context(), 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range rows {
+			if row.Action == "checks_accept_public_ports" {
+				t.Fatalf("audit crossed environments: %+v", row)
+			}
+		}
+	})
+}
 
 func clusterRouteFile(t *testing.T) (Shared, File, [2]scope.ID, [2]string) {
 	t.Helper()

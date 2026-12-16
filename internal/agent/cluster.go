@@ -298,6 +298,30 @@ func (c *Cluster) kickTrivy() {
 	c.mon.Kick("trivy:")
 }
 
+func (c *Cluster) acceptPublicPorts(ctx context.Context) (api.AcceptedPublicPorts, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	reading := readPublicPorts(ctx, c.shared.Engine)
+	if len(reading.missing) > 0 {
+		return api.AcceptedPublicPorts{}, api.NewError(503, "public_ports_unavailable", "cannot read all public ports; acceptance unchanged", ctx.Err())
+	}
+	result := api.AcceptedPublicPorts{Server: c.hostname, Accepted: make([]string, 0, len(reading.ports))}
+	keys := make([]string, 0, len(reading.ports))
+	for _, port := range reading.ports {
+		keys = append(keys, port.key())
+		result.Accepted = append(result.Accepted, portLine(port, agentPortOf(c.alertConfig.Listen)))
+	}
+	slices.Sort(keys)
+	keys = slices.Compact(keys)
+	if err := c.store.ReplaceAcceptedPublicPorts(ctx, keys); err != nil {
+		return api.AcceptedPublicPorts{}, api.NewError(503, "state_unavailable", "cannot save accepted public ports", err)
+	}
+	if c.mon != nil {
+		c.mon.Kick("public_ports")
+	}
+	return result, nil
+}
+
 // Close stops the monitor before releasing its store.
 func (c *Cluster) Close() {
 	if c != nil {

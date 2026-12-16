@@ -18,6 +18,7 @@ import (
 // gatedRoutes are the ordinary writes an unfinished handoff refuses, each through its real route (amendments A6-6, A8-2,
 // A8-7 and A8-13). Each body is the least the route needs to reach the gate.
 var gatedRoutes = []struct{ name, method, path, body string }{
+	{"accept public ports", "POST", "/cluster/checks/public_ports/accept", `{}`},
 	{"deploy", "POST", "/deploys", `{"request_id":"gate-deploy","app":"web"}`},
 	{"adopt", "POST", "/deploys", `{"request_id":"gate-adopt","app":"web","adopt":true}`},
 	{"rollback", "POST", "/rollback", `{"request_id":"gate-rollback","app":"web"}`},

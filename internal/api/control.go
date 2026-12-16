@@ -6,6 +6,13 @@ import (
 	"time"
 )
 
+type AcceptPublicPortsRequest struct{}
+
+type AcceptedPublicPorts struct {
+	Server   string   `json:"server"`
+	Accepted []string `json:"accepted"`
+}
+
 type DryRunRequest struct {
 	DryRun bool `json:"dry_run"`
 }
