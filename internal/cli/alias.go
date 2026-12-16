@@ -19,7 +19,7 @@ import (
 // deploymentCommands are the commands runDeployment serves: they call the agent and read their own flags.
 var deploymentCommands = []string{"config", "versions", "promote", "deploy", "apply", "rollback", "restart", "scale", "exec", "run", "prune", "remove", "destroy", "wait", "history", "diagnostics", "follow", "audit", "lock", "recovery", "stateful", "cancel", "secret", "ingress", "alerts", "job", "backup", "restore", "state-backup", "key", "approvals", "approve", "reject", "token", "authorization"}
 
-// readCommandNames are the commands Run serves with a GET.
+// readCommandNames are the commands Run serves through the shared read parser, including checks acceptance.
 var readCommandNames = []string{"ps", "describe", "stats", "logs", "df", "doctor", "checks", "jobs", "server", "agent-info"}
 
 // localCommands are the public built-ins that never call the agent through a manifest alias: they serve, set up or print locally.
@@ -90,7 +90,7 @@ var commandSummaries = map[string]string{
 	"logs":          "Read an app's container logs",
 	"df":            "Show disk space and Docker disk usage",
 	"doctor":        "Run the agent's own checks",
-	"checks":        "Show stored environment or server checks",
+	"checks":        "Show checks or accept the server's public ports",
 	"jobs":          "List jobs, their schedules, and their last runs",
 	"agent-info":    "Show the environment, host, protection, and agent version",
 }

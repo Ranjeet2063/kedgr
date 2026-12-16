@@ -24,6 +24,8 @@ func runNamedHelp(args []string, out, errout io.Writer, dir string) int {
 
 func hasHelpSubcommand(cmd, sub string) bool {
 	switch cmd {
+	case "checks":
+		return sub == "accept"
 	case "skill":
 		return sub == "print" || sub == "install"
 	case "server":
@@ -100,6 +102,8 @@ func (f readFlag) appliesTo(cmd string) bool {
 // server keeps serverUsage for refusals so its full subcommand syntax stays pinned; printReadHelp prints server list help.
 func readUsage(cmd string) string {
 	switch cmd {
+	case "checks":
+		return "usage: kedgr checks [--cluster | accept public_ports] [flags]"
 	case "describe", "logs":
 		return "usage: kedgr " + cmd + " APP [flags]"
 	case "server":

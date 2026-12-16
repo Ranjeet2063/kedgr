@@ -132,7 +132,7 @@ func TestReadCommandsRefuseDashDashWithUsage(t *testing.T) {
 		{"logs", []string{"api"}, "usage: kedgr logs APP [flags]"},
 		{"df", nil, "usage: kedgr df [flags]"},
 		{"doctor", nil, "usage: kedgr doctor [flags]"},
-		{"checks", nil, "usage: kedgr checks [flags]"},
+		{"checks", nil, "usage: kedgr checks [--cluster | accept public_ports] [flags]"},
 		{"jobs", nil, "usage: kedgr jobs [flags]"},
 		{"server", []string{"list"}, "usage: kedgr server <list|drain|activate|remove> [NAME] -e ENV [--project P] [--manifest-dir DIR] [--timeout 10m] [--dry-run] [--json]"},
 		{"agent-info", nil, "usage: kedgr agent-info [flags]"},
