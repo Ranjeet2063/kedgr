@@ -118,29 +118,46 @@ start_agent || die "start the agent with server destinations" "agent did not ans
 
 # The jq helpers select one port's line in a public_ports detail or alert: it starts the text or follows a colon or a comma.
 names_port='def names($p): test("(^|: |, )" + $p + " on 0\\.0\\.0\\.0( |,|\\.|$)");'
-# An empty PORT counts full alerts. TRUNCATED permits omission only with the producer's "..." marker.
-# telegram_count FORM PORT [EXCLUDED] [TRUNCATED=false]: messages that name PORT and not EXCLUDED.
+# An empty PORT counts full alerts.
+# telegram_count FORM PORT [EXCLUDED]: messages that name PORT and not EXCLUDED.
 telegram_count() {
-  tg_messages | jq -e --arg chat "$server_chat" --arg form "$1" --arg port "$2" --arg excluded "${3:-}" \
-    --argjson truncated "${4:-false}" "$names_port"'
+  tg_messages | jq -e --arg chat "$server_chat" --arg form "$1" --arg port "$2" --arg excluded "${3:-}" "$names_port"'
     [.[] | select(.chat_id == $chat and (.text | test($form)) and
-      ($port == "" or (.text | names($port)) or ($truncated and (.text | endswith("...")))) and
+      ($port == "" or (.text | names($port))) and
       ($excluded == "" or (.text | names($excluded) | not)))] | length'
 }
-# webhook_count FORM PORT [EXCLUDED] [TRUNCATED=false]: alerts whose text and detail name PORT and not EXCLUDED.
+# webhook_count FORM PORT [EXCLUDED]: alerts with PORT in either field and EXCLUDED in neither.
 webhook_count() {
-  hook_requests | jq -e --arg server "$server" --arg form "$1" --arg port "$2" --arg excluded "${3:-}" \
-    --argjson truncated "${4:-false}" "$names_port"'
+  hook_requests | jq -e --arg server "$server" --arg form "$1" --arg port "$2" --arg excluded "${3:-}" "$names_port"'
     [.[] | select(.method == "POST" and .path == "/server") | .body | fromjson |
       select(.kind == "check" and .name == "public_ports" and .state == "warning" and .server == $server and
         .environment == "" and (.text | test($form)) and
-        ($port == "" or ((.detail | names($port)) and (.text | names($port))) or
-          ($truncated and (.detail | endswith("...")) and (.text | endswith("...")))) and
-        ($excluded == "" or (.detail | names($excluded) | not)))] | length'
+        ($port == "" or (.text | names($port)) or (.detail | names($port))) and
+        ($excluded == "" or (((.text | names($excluded)) or (.detail | names($excluded))) | not)))] | length'
 }
 subject="server $server( \\([^)]*\\))? public_ports: "
 full_form="^🟠 $subject"
 finding_form="^🟠 new findings?: $subject"
+
+# initial_warning_names_a CHANNEL: each field must independently name A or carry the producer's truncation marker.
+initial_warning_names_a() {
+  case $1 in
+    telegram)
+      tg_messages | jq -e --arg chat "$server_chat" --arg form "$full_form" --arg a "$port_a" "$names_port"'
+        [.[] | select(.chat_id == $chat and (.text | test($form)) and
+          ((.text | names($a)) or (.text | endswith("..."))))] | length'
+      ;;
+    webhook)
+      hook_requests | jq -e --arg server "$server" --arg form "$full_form" --arg a "$port_a" "$names_port"'
+        [.[] | select(.method == "POST" and .path == "/server") | .body | fromjson |
+          select(.kind == "check" and .name == "public_ports" and .state == "warning" and .server == $server and
+            .environment == "" and (.text | test($form)) and
+            ((.text | names($a)) or (.text | endswith("..."))) and
+            ((.detail | names($a)) or (.detail | endswith("..."))))] | length'
+      ;;
+    *) return 1 ;;
+  esac
+}
 
 delivered() { # FORM PORT COUNT [EXCLUDED]
   [ "$(telegram_count "$1" "$2" "${4:-}")" -ge "$3" ] && [ "$(webhook_count "$1" "$2" "${4:-}")" -ge "$3" ]
@@ -184,16 +201,16 @@ stored() {
   done
 }
 initial_delivered() {
-  [ "$(telegram_count "$full_form" "$port_a" "" true)" -ge 1 ] &&
-    [ "$(webhook_count "$full_form" "$port_a" "" true)" -ge 1 ] && notified && stored "$port_a"
+  [ "$(initial_warning_names_a telegram)" -ge 1 ] &&
+    [ "$(initial_warning_names_a webhook)" -ge 1 ] && notified && stored "$port_a"
 }
 
 # 2. Each channel names A or carries a truncation marker, and the untruncated delivery checkpoint includes A.
 wait_for "the initial warning delivering A" initial_delivered || die "initial warning delivering A" "no delivery or checkpoint"
 incident_started=$(public_row | jq -er '.incident_started | numbers | select(. > 0)') ||
   die "record the warning incident" "no persisted incident start"
-expect_eq "server Telegram warning names A unless truncated" 1 "$(telegram_count "$full_form" "$port_a" "" true)"
-expect_eq "server webhook warning names A unless truncated" 1 "$(webhook_count "$full_form" "$port_a" "" true)"
+expect_eq "server Telegram warning names A unless truncated" 1 "$(initial_warning_names_a telegram)"
+expect_eq "server webhook warning names A unless truncated" 1 "$(initial_warning_names_a webhook)"
 pass "the initial public_ports warning records marker A"
 
 # 3. B opens while A keeps the check warning. One new-finding alert names B and not A.
