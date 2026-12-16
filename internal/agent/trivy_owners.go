@@ -200,6 +200,81 @@ func (h *Host) trivyOwnership(ctx context.Context) ownershipRead {
 	return read
 }
 
+func trivyTaskGaps(ctx context.Context, cl engine.Cluster, owners []trivy.Owner, servers map[string]serverOwnership) []trivy.Gap {
+	byService := map[string][]trivy.Owner{}
+	for _, owner := range owners {
+		if owner.Workload.Kind == "image" && owner.ServiceID != "" {
+			byService[owner.ServiceID] = append(byService[owner.ServiceID], owner)
+		}
+	}
+	serviceIDs := make([]string, 0, len(byService))
+	for id := range byService {
+		serviceIDs = append(serviceIDs, id)
+	}
+	slices.Sort(serviceIDs)
+	var gaps []trivy.Gap
+	for _, id := range serviceIDs {
+		addGap := func(nodeID, reason string) {
+			for _, owner := range byService[id] {
+				gaps = append(gaps, trivy.Gap{Workload: owner.Workload, NodeID: nodeID, Reason: reason})
+			}
+		}
+		tasks, err := cl.ServiceTasks(ctx, id)
+		if err != nil {
+			addGap("", "task inventory unavailable")
+			continue
+		}
+		for _, task := range tasks {
+			if task.ServiceID != id || task.ID == "" || !knownTaskState(task.State) || (task.State == "running" && task.NodeID == "") {
+				addGap("", "task inventory unavailable")
+				continue
+			}
+			if task.State != "running" {
+				continue
+			}
+			if _, registered := servers[task.NodeID]; !registered {
+				addGap(task.NodeID, "unregistered swarm node")
+			}
+		}
+	}
+	slices.SortFunc(gaps, compareGap)
+	return slices.CompactFunc(gaps, func(a, b trivy.Gap) bool { return compareGap(a, b) == 0 })
+}
+
+type placedTrivyOwner struct {
+	NodeID string
+	Owner  trivy.Owner
+}
+
+func changedTrivyOwnership(before, after ownershipRead) []trivy.Gap {
+	owners := func(read ownershipRead) map[placedTrivyOwner]bool {
+		set := map[placedTrivyOwner]bool{}
+		for nodeID, entry := range read.Servers {
+			if entry.Err != nil {
+				continue
+			}
+			for _, owner := range entry.Ownership.Owners {
+				set[placedTrivyOwner{NodeID: nodeID, Owner: owner}] = true
+			}
+		}
+		return set
+	}
+	oldOwners, newOwners := owners(before), owners(after)
+	var gaps []trivy.Gap
+	for owner := range oldOwners {
+		if !newOwners[owner] {
+			gaps = append(gaps, trivy.Gap{Workload: owner.Owner.Workload, NodeID: owner.NodeID, Reason: "ownership changed"})
+		}
+	}
+	for owner := range newOwners {
+		if !oldOwners[owner] {
+			gaps = append(gaps, trivy.Gap{Workload: owner.Owner.Workload, NodeID: owner.NodeID, Reason: "ownership changed"})
+		}
+	}
+	slices.SortFunc(gaps, compareGap)
+	return slices.CompactFunc(gaps, func(a, b trivy.Gap) bool { return compareGap(a, b) == 0 })
+}
+
 func resolveComposePlacement(
 	where manifest.Where,
 	w trivy.Workload,
@@ -293,4 +368,149 @@ func compareGap(a, b trivy.Gap) int {
 		cmp.Compare(a.NodeID, b.NodeID),
 		cmp.Compare(a.Reason, b.Reason),
 	)
+}
+
+// retirementEvidence proves absence independently of the scan ownership filter.
+// Historical owners are never added to a scanner's current authority.
+func (c *trivyCollector) retirementEvidence(ctx context.Context, previous trivy.Checkpoint, owners []trivy.Owner, read ownershipRead) (map[trivy.Workload]bool, []trivy.Gap) {
+	checked := map[trivy.Workload]bool{}
+	var gaps []trivy.Gap
+	type listing struct {
+		containers []engine.InventoryContainer
+		valid      bool
+	}
+	listings := map[string]listing{}
+	eng := c.host.cluster.shared.Engine
+	resolver := eng.Hosts().Resolver()
+	budget := c.remoteBudget
+	if budget <= 0 {
+		budget = trivyRemoteBudget
+	}
+	for _, a := range previous.Assessments {
+		owned := false
+		for _, o := range owners {
+			if trivyOwnerMatches(o.Workload, a.Workload) {
+				owned = true
+				break
+			}
+		}
+		if owned {
+			continue
+		}
+		absent := read.Complete && len(a.LastOwners) > 0 && ctx.Err() == nil
+		for _, o := range a.LastOwners {
+			if !absent {
+				break
+			}
+			if o.Workload.Kind == "image" {
+				live, err := eng.Cluster().InspectService(ctx, o.ServiceID)
+				var status *engine.StatusError
+				deleted := errors.As(err, &status) && status.Code == 404
+				if (err != nil && !deleted) || (!deleted && live.ID != o.ServiceID) {
+					absent = false
+					break
+				}
+				var tasks []engine.ServiceTask
+				if deleted {
+					tasks, err = eng.Cluster().RemovedServiceTasks(ctx, o.ServiceID)
+				} else {
+					tasks, err = eng.Cluster().ServiceTasks(ctx, o.ServiceID)
+				}
+				if err != nil {
+					absent = false
+					break
+				}
+				for _, task := range tasks {
+					if task.ServiceID != o.ServiceID || task.ID == "" || task.NodeID == "" || !terminalTaskState(task.State) {
+						absent = false
+						break
+					}
+				}
+				continue
+			}
+			if len(read.Servers) == 0 {
+				absent = false
+			}
+			for nodeID, entry := range read.Servers {
+				if entry.Err != nil || entry.Ownership.Server == "" {
+					absent = false
+					break
+				}
+				raw, ok := listings[nodeID]
+				if !ok {
+					reqCtx, cancel := context.WithTimeout(ctx, budget)
+					host, err := resolver.Host(reqCtx, entry.Ownership.Server)
+					if err == nil {
+						raw.containers, err = host.InventoryContainers(reqCtx)
+					}
+					raw.valid = err == nil && raw.containers != nil && reqCtx.Err() == nil
+					cancel()
+					listings[nodeID] = raw
+				}
+				if !raw.valid {
+					absent = false
+					break
+				}
+				for _, container := range raw.containers {
+					if container.ID == "" || !knownContainerState(container.State) {
+						absent = false
+						break
+					}
+					if container.Labels["com.docker.compose.project"] != o.ComposeProject {
+						continue
+					}
+					role := container.Labels["com.docker.compose.service"]
+					if role == "" || (role == a.Workload.Role && !terminalContainerState(container.State)) {
+						absent = false
+						break
+					}
+				}
+				if !absent {
+					break
+				}
+			}
+		}
+		if absent && ctx.Err() == nil {
+			checked[a.Workload] = true
+		} else {
+			gaps = append(gaps, trivy.Gap{Workload: a.Workload, Reason: "retirement unconfirmed"})
+		}
+	}
+	return checked, gaps
+}
+
+// State lists follow Docker v28.5.2's api/types/swarm/task.go (TaskState) and
+// api/types/container/state.go (ContainerState). Only terminal states prove
+// absence; unknown states prove neither presence nor absence.
+func knownTaskState(state string) bool {
+	switch state {
+	case "new", "allocated", "pending", "assigned", "accepted", "preparing", "ready", "starting",
+		"running", "complete", "shutdown", "failed", "rejected", "remove", "orphaned":
+		return true
+	}
+	return false
+}
+
+func knownContainerState(state string) bool {
+	switch state {
+	case "created", "running", "paused", "restarting", "removing", "exited", "dead":
+		return true
+	}
+	return false
+}
+
+func terminalTaskState(state string) bool {
+	switch state {
+	case "complete", "shutdown", "failed", "rejected", "remove", "orphaned":
+		return true
+	}
+	return false
+}
+
+func terminalContainerState(state string) bool {
+	return state == "exited" || state == "dead"
+}
+
+func trivyOwnerMatches(owner, workload trivy.Workload) bool {
+	return owner.Project == workload.Project && owner.Environment == workload.Environment && owner.App == workload.App && owner.Kind == workload.Kind && (owner.Role == workload.Role || (owner.Kind == "compose" && owner.Role == ""))
 }

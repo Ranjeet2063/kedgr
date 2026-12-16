@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -759,7 +760,7 @@ func TestMergePartialCoverageNeverRecovers(t *testing.T) {
 		{ID: img, Owners: []Workload{w}, Findings: []Finding{}},
 		{ID: compImg, Owners: []Workload{compW}, Findings: []Finding{}},
 	})
-	cpGap, err := Merge(cp5, Evidence{
+	cpGap, err := Merge(Checkpoint{}, Evidence{
 		Servers: []Observation{
 			{Server: "alpha", NodeID: "node-a", Report: repAlphaWithComp, Inventory: makeInventory("alpha", "node-a", now5, RunningPair{Workload: w, ImageID: img}, RunningPair{Workload: compW, ImageID: compImg})},
 			{Server: "beta", NodeID: "node-b", Report: repBetaClean, Inventory: makeInventory("beta", "node-b", now5, RunningPair{Workload: w, ImageID: img})},
@@ -1173,6 +1174,7 @@ func TestMergeRetiresOnlyWithCompleteOwnership(t *testing.T) {
 		},
 		Owners:            owners,
 		OwnershipComplete: true,
+		RetirementChecked: map[Workload]bool{w: true},
 	}, now1)
 	if err != nil {
 		t.Fatalf("initial merge: %v", err)
@@ -1186,6 +1188,7 @@ func TestMergeRetiresOnlyWithCompleteOwnership(t *testing.T) {
 			},
 			Owners:            []Owner{},
 			OwnershipComplete: true,
+			RetirementChecked: map[Workload]bool{w: true},
 		}, now2)
 		if err != nil {
 			t.Fatalf("Merge: %v", err)
@@ -1226,6 +1229,7 @@ func TestMergeRetiresOnlyWithCompleteOwnership(t *testing.T) {
 			},
 			Owners:            owners,
 			OwnershipComplete: true,
+			RetirementChecked: map[Workload]bool{w: true},
 		}, now2)
 		if err != nil {
 			t.Fatalf("Merge: %v", err)
@@ -1244,6 +1248,7 @@ func TestMergeRetiresOnlyWithCompleteOwnership(t *testing.T) {
 			},
 			Owners:            []Owner{},
 			OwnershipComplete: true,
+			RetirementChecked: map[Workload]bool{w: true},
 		}, now2)
 		if err != nil {
 			t.Fatalf("Merge: %v", err)
@@ -1931,6 +1936,967 @@ func TestMergeCollectionBlipsAroundDailySlot(t *testing.T) {
 					}
 				}
 			})
+		})
+	}
+}
+
+// legacyObservationCheckpoint removes fields absent before observed report tracking.
+func legacyObservationCheckpoint(t *testing.T, cp Checkpoint) []byte {
+	t.Helper()
+	var wire map[string]json.RawMessage
+	if err := json.Unmarshal(encoded(t, cp), &wire); err != nil {
+		t.Fatal(err)
+	}
+	var coverage []map[string]json.RawMessage
+	if err := json.Unmarshal(wire["coverage"], &coverage); err != nil {
+		t.Fatal(err)
+	}
+	for _, cov := range coverage {
+		delete(cov, "slot")
+		delete(cov, "observed_status")
+		delete(cov, "report_hash")
+	}
+	wire["coverage"] = encoded(t, coverage)
+	return encoded(t, wire)
+}
+
+func TestDecodeCheckpointRestoresRunningObservationBeforeOutage(t *testing.T) {
+	slot := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	runningSlot := slot.Add(24 * time.Hour)
+	now := runningSlot.Add(10 * time.Minute)
+	w := mergeWorkload("prod", "web", "app")
+	images := []Image{{ID: imageID(1), Owners: []Workload{w}, Findings: []Finding{}}}
+	success := makeReport("alpha", "node-a", slot, slot.Add(time.Minute), runningSlot, Succeeded, "", images)
+	ev := Evidence{Owners: []Owner{imageOwner(w, "svc-web", "shop-prod-web-app")}, OwnershipComplete: true}
+	ev.Servers = []Observation{{Server: "alpha", NodeID: "node-a", Report: success, Inventory: makeInventory("alpha", "node-a", slot.Add(2*time.Minute), RunningPair{Workload: w, ImageID: imageID(1)})}}
+	cp, err := Merge(Checkpoint{}, ev, slot.Add(2*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	running := makeReport("alpha", "node-a", runningSlot, time.Time{}, runningSlot.Add(24*time.Hour), Running, "", images)
+	running.LastSuccess = success.LastSuccess
+	ev.Servers[0].Report = running
+	ev.Servers[0].Inventory.ObservedAt = now
+	cp, err = Merge(cp, ev, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp, err = DecodeCheckpoint(legacyObservationCheckpoint(t, cp), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cov := findCoverage(t, cp, "node-a"); !cov.Slot.Equal(runningSlot) {
+		t.Errorf("restored running slot = %s, want %s", cov.Slot, runningSlot)
+	}
+	ev.Servers[0].Reason = "disconnected"
+	cp, err = Merge(cp, ev, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cov := findCoverage(t, cp, "node-a"); cov.Status != Failed || cov.ObservedStatus != Running || !cov.Slot.Equal(runningSlot) {
+		t.Errorf("outage coverage lost running observation: %+v", cov)
+	}
+	// An outage must survive ordinary persistence without becoming a scan failure.
+	for range 2 {
+		before := encoded(t, cp)
+		cp, err = DecodeCheckpoint(before, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after := encoded(t, cp); !bytes.Equal(before, after) {
+			t.Fatalf("checkpoint changed on reload: %s -> %s", before, after)
+		}
+	}
+	ev.Servers[0].Reason = ""
+	cp, err = Merge(cp, ev, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cov := findCoverage(t, cp, "node-a")
+	if cov.Status != Running || cov.ObservedStatus != Running || !cov.Slot.Equal(runningSlot) || !cov.RequireAfter.IsZero() || !findAssessment(t, cp, w).Complete {
+		t.Errorf("reconnected coverage = %+v; assessment = %+v, want complete running coverage", cov, findAssessment(t, cp, w))
+	}
+	if !bytes.Equal(encoded(t, cp.Contributions[0].Report), encoded(t, success)) {
+		t.Errorf("previous success changed: %+v", cp.Contributions)
+	}
+}
+
+func TestDecodeCheckpointDoesNotInventAnObservedSlot(t *testing.T) {
+	slot := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	candidate := slot.Add(23 * time.Hour)
+	now := candidate.Add(10 * time.Minute)
+	r := makeReport("alpha", "node-a", slot, slot.Add(time.Minute), candidate, Succeeded, "", []Image{})
+	for _, name := range []string{"explicit_current_slot", "missing_contribution", "future_candidate", "inconsistent_next", "ambiguous_failed_health", "prior_freshness_barrier", "successful_observation", "failed_health_at_successful_slot", "explicit_status", "invalid_status"} {
+		t.Run(name, func(t *testing.T) {
+			cp := Checkpoint{Version: 1, Contributions: []Contribution{{Server: "alpha", NodeID: "node-a", Report: *r}}, Assessments: []Assessment{}, Coverage: []Coverage{{Server: "alpha", NodeID: "node-a", Status: Running, LastSuccess: r.LastSuccess, Next: candidate.Add(25 * time.Hour)}}}
+			wantSlot, wantStatus := candidate, Running
+			switch name {
+			case "explicit_current_slot":
+				cp.Coverage[0].Slot = candidate.Add(time.Minute)
+				wantSlot = cp.Coverage[0].Slot
+			case "missing_contribution":
+				cp.Contributions = []Contribution{}
+				wantSlot = time.Time{}
+			case "future_candidate":
+				cp.Contributions[0].Report.Next = now.Add(time.Minute)
+				wantSlot = time.Time{}
+			case "inconsistent_next":
+				cp.Coverage[0].Next = candidate
+				wantSlot = time.Time{}
+			case "ambiguous_failed_health":
+				cp.Coverage[0].Status = Failed
+				wantSlot, wantStatus = time.Time{}, ""
+			case "prior_freshness_barrier":
+				cp.Coverage[0].RequireAfter = slot
+			case "successful_observation":
+				cp.Coverage[0].Status = Succeeded
+				cp.Coverage[0].Next = candidate
+				wantSlot, wantStatus = slot, Succeeded
+			case "failed_health_at_successful_slot":
+				cp.Coverage[0].Status = Failed
+				cp.Coverage[0].Slot = slot
+				wantSlot, wantStatus = slot, Succeeded
+			case "explicit_status":
+				cp.Coverage[0].Status = Failed
+				wantSlot, wantStatus = time.Time{}, Failed
+			}
+			data := encoded(t, cp)
+			if name == "explicit_status" || name == "invalid_status" {
+				var wire map[string]json.RawMessage
+				if err := json.Unmarshal(data, &wire); err != nil {
+					t.Fatal(err)
+				}
+				var covs []map[string]json.RawMessage
+				if err := json.Unmarshal(wire["coverage"], &covs); err != nil {
+					t.Fatal(err)
+				}
+				status := "failed"
+				if name == "invalid_status" {
+					status = "invalid"
+				}
+				covs[0]["observed_status"] = encoded(t, status)
+				wire["coverage"] = encoded(t, covs)
+				data = encoded(t, wire)
+			}
+			got, err := DecodeCheckpoint(data, now)
+			if name == "invalid_status" {
+				if err == nil {
+					t.Fatal("accepted invalid observed status")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			cov := got.Coverage[0]
+			if !cov.Slot.Equal(wantSlot) || cov.ObservedStatus != wantStatus || !cov.RequireAfter.Equal(cp.Coverage[0].RequireAfter) {
+				t.Errorf("restored coverage = %+v, observed status %q; want slot %s, status %q, barrier %s", cov, cov.ObservedStatus, wantSlot, wantStatus, cp.Coverage[0].RequireAfter)
+			}
+			if wantSlot.IsZero() {
+				after, err := Merge(got, Evidence{Servers: []Observation{{Server: "alpha", NodeID: "node-a", Reason: "disconnected"}}}, now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if c := after.Coverage[0]; !c.Slot.IsZero() || c.ObservedStatus != wantStatus || !c.RequireAfter.Equal(cov.RequireAfter) {
+					t.Errorf("collection invented an observation: %+v", c)
+				}
+			}
+			// Repeated decoding preserves both proven fields and unknown observations.
+			canonical := encoded(t, got)
+			for range 2 {
+				got, err = DecodeCheckpoint(canonical, now)
+				if err != nil || !bytes.Equal(canonical, encoded(t, got)) {
+					t.Fatalf("unstable checkpoint reload: %+v, %v", got, err)
+				}
+			}
+		})
+	}
+}
+
+func mergeReportCheckpoint(t *testing.T, previous Checkpoint, r *Report, now time.Time) Checkpoint {
+	t.Helper()
+	w := mergeWorkload("prod", "web", "app")
+	cp, err := Merge(previous, Evidence{
+		Servers: []Observation{{Server: r.Server, NodeID: r.NodeID, Report: r, Inventory: makeInventory(r.Server, r.NodeID, now, RunningPair{Workload: w, ImageID: imageID(1)})}},
+		Owners:  []Owner{imageOwner(w, "svc-web", "shop-prod-web-app")}, OwnershipComplete: true,
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cp
+}
+
+func TestMergeRejectsRegressionPastLatestObservation(t *testing.T) {
+	a := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	b, now := a.Add(24*time.Hour), a.Add(24*time.Hour+10*time.Minute)
+	w := mergeWorkload("prod", "web", "app")
+	images := []Image{{ID: imageID(1), Owners: []Workload{w}, Findings: []Finding{critFinding("CVE-2026-1001")}}}
+	success := makeReport("alpha", "node-a", a, a.Add(time.Minute), b, Succeeded, "", images)
+	for _, latestStatus := range []Status{Running, Failed} {
+		t.Run(string(latestStatus), func(t *testing.T) {
+			base := mergeReportCheckpoint(t, Checkpoint{}, success, a.Add(2*time.Minute))
+			latest := makeReport("alpha", "node-a", b, time.Time{}, b.Add(24*time.Hour), latestStatus, "", images)
+			latest.LastSuccess = success.LastSuccess
+			if latestStatus == Failed {
+				latest.Finished, latest.Reason = b.Add(time.Minute), "database"
+			}
+			base = mergeReportCheckpoint(t, base, latest, now)
+			for _, incomingStatus := range []Status{Succeeded, Running, Failed, Pending} {
+				t.Run(string(incomingStatus), func(t *testing.T) {
+					r := makeReport("alpha", "node-a", a, time.Time{}, b, incomingStatus, "", nil)
+					switch incomingStatus {
+					case Succeeded:
+						r = success
+					case Failed:
+						r.Finished, r.Reason = a.Add(time.Minute), "database"
+					case Pending:
+						r.Slot = time.Time{}
+					}
+					got := mergeReportCheckpoint(t, base, r, now)
+					cov, want := got.Coverage[0], base.Coverage[0]
+					if cov.Status != Failed || cov.Reason != "stale report" {
+						t.Errorf("regression accepted: %+v", cov)
+					}
+					cov.Status, cov.Reason = want.Status, want.Reason
+					if !bytes.Equal(encoded(t, cov), encoded(t, want)) {
+						t.Errorf("accepted identity changed: %+v, want %+v", cov, want)
+					}
+					if !bytes.Equal(encoded(t, got.Contributions), encoded(t, base.Contributions)) {
+						t.Error("older report replaced successful contribution")
+					}
+					if assessment := findAssessment(t, got, w); assessment.Complete || assessment.Severity() != "critical" {
+						t.Errorf("regression lost incident: %+v", assessment)
+					}
+					if _, err := DecodeCheckpoint(encoded(t, got), now); err != nil {
+						t.Fatal(err)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestMergeRejectsConflictingTerminalReports(t *testing.T) {
+	slot := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	now := slot.Add(10 * time.Minute)
+	w := mergeWorkload("prod", "web", "app")
+	for _, status := range []Status{Succeeded, Failed} {
+		for _, change := range []string{"findings", "fixes", "owners", "terminal_status", "reason", "finished", "next", "after_outage"} {
+			t.Run(string(status)+"/"+change, func(t *testing.T) {
+				r := makeReport("alpha", "node-a", slot, slot.Add(time.Minute), slot.Add(24*time.Hour), status, "", []Image{{ID: imageID(1), Owners: []Workload{w}, Findings: []Finding{highFinding("CVE-2026-1001", "2")}}})
+				if status == Failed {
+					r.Reason = "database"
+					r.LastSuccess = slot.Add(-time.Hour)
+				}
+				base := mergeReportCheckpoint(t, Checkpoint{}, r, now)
+				if change == "after_outage" {
+					var err error
+					base, err = Merge(base, Evidence{Servers: []Observation{{Server: r.Server, NodeID: r.NodeID, Reason: "disconnected"}}, Owners: []Owner{imageOwner(w, "svc-web", "shop-prod-web-app")}, OwnershipComplete: true}, now)
+					if err != nil {
+						t.Fatal(err)
+					}
+					base, err = DecodeCheckpoint(encoded(t, base), now)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				other := cloneReport(*r)
+				switch change {
+				case "findings", "after_outage":
+					other.Images[0].Findings = []Finding{}
+				case "fixes":
+					other.Images[0].Findings[0].Fixed = "3"
+				case "owners":
+					other.Images[0].Owners = []Workload{mergeWorkload("prod", "other", "app")}
+				case "terminal_status":
+					if status == Succeeded {
+						other.Status, other.Reason, other.LastSuccess = Failed, "database", slot.Add(-time.Hour)
+					} else {
+						other.Status, other.Reason, other.LastSuccess = Succeeded, "", other.Finished
+					}
+				case "reason":
+					if status == Succeeded {
+						other.Status, other.Reason, other.LastSuccess = Failed, "timeout", slot.Add(-time.Hour)
+					} else {
+						other.Reason = "timeout"
+					}
+				case "finished":
+					other.Finished = other.Finished.Add(time.Minute)
+					if status == Succeeded {
+						other.LastSuccess = other.Finished
+					}
+				case "next":
+					other.Next = other.Next.Add(time.Hour)
+				}
+				got := mergeReportCheckpoint(t, base, &other, now)
+				cov, want := got.Coverage[0], base.Coverage[0]
+				if cov.Status != Failed || cov.Reason != "conflicting report" {
+					t.Errorf("terminal conflict accepted: %+v", cov)
+				}
+				cov.Status, cov.Reason = want.Status, want.Reason
+				if !bytes.Equal(encoded(t, cov), encoded(t, want)) || !bytes.Equal(encoded(t, got.Contributions), encoded(t, base.Contributions)) {
+					t.Error("terminal conflict replaced accepted evidence")
+				}
+				if _, err := DecodeCheckpoint(encoded(t, got), now); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
+	}
+}
+
+func TestMergeSameSlotLifecycleIsIdempotent(t *testing.T) {
+	slot := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	now := slot.Add(10 * time.Minute)
+	w, other := mergeWorkload("prod", "web", "app"), mergeWorkload("stage", "web", "app")
+	for _, terminal := range []Status{Succeeded, Failed} {
+		t.Run(string(terminal), func(t *testing.T) {
+			r := makeReport("alpha", "node-a", slot, time.Time{}, slot.Add(24*time.Hour), Running, "", []Image{
+				{ID: imageID(1), Owners: []Workload{w, other}, Findings: []Finding{critFinding("CVE-2026-1"), highFinding("CVE-2026-2", "2")}},
+				{ID: imageID(2), Owners: []Workload{other}, Findings: []Finding{}},
+			})
+			r.LastSuccess = slot.Add(-time.Hour)
+			cp := mergeReportCheckpoint(t, Checkpoint{}, r, now)
+			if repeat := mergeReportCheckpoint(t, cp, r, now); !bytes.Equal(encoded(t, cp), encoded(t, repeat)) {
+				t.Fatal("identical running report changed checkpoint")
+			}
+			r.Status, r.Finished = terminal, slot.Add(time.Minute)
+			if terminal == Succeeded {
+				r.LastSuccess = r.Finished
+			} else {
+				r.Reason = "database"
+			}
+			cp = mergeReportCheckpoint(t, cp, r, now)
+			if cov := cp.Coverage[0]; cov.Status != terminal {
+				t.Fatalf("running completion refused: %+v", cov)
+			}
+			// Compare the application checkpoint after equivalent ordering and time-zone changes.
+			slices.Reverse(r.Images)
+			for i := range r.Images {
+				slices.Reverse(r.Images[i].Owners)
+				slices.Reverse(r.Images[i].Findings)
+			}
+			zone := time.FixedZone("offset", 3600)
+			r.Slot, r.Finished, r.Next, r.LastSuccess = r.Slot.In(zone), r.Finished.In(zone), r.Next.In(zone), r.LastSuccess.In(zone)
+			var err error
+			cp, err = DecodeCheckpoint(encoded(t, cp), now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if repeat := mergeReportCheckpoint(t, cp, r, now); !bytes.Equal(encoded(t, cp), encoded(t, repeat)) {
+				t.Errorf("equivalent terminal report changed checkpoint: before %s; after %s", encoded(t, cp), encoded(t, repeat))
+			}
+			back := cloneReport(*r)
+			back.Status, back.Finished, back.LastSuccess, back.Reason = Running, time.Time{}, slot.Add(-time.Hour), ""
+			if cov := mergeReportCheckpoint(t, cp, &back, now).Coverage[0]; cov.Reason != "conflicting report" {
+				t.Errorf("terminal slot returned to running: %+v", cov)
+			}
+		})
+	}
+}
+
+func TestCheckpointRejectsInvalidObservedIdentity(t *testing.T) {
+	now := time.Date(2026, 12, 15, 2, 10, 0, 0, time.UTC)
+	for _, name := range []string{"unknown_legacy", "migrated_running", "valid_running_hash", "valid_pending_hash", "hash_without_status", "short_hash", "long_hash", "uppercase_hash", "nonhex_hash", "invalid_status", "pending_with_slot", "running_without_slot", "terminal_without_slot"} {
+		t.Run(name, func(t *testing.T) {
+			cp := Checkpoint{Version: 1, Contributions: []Contribution{}, Assessments: []Assessment{}, Coverage: []Coverage{{Server: "alpha", NodeID: "node-a", Status: Failed, Slot: now.Add(-time.Minute), Next: now.Add(time.Hour)}}}
+			var wire map[string]json.RawMessage
+			if err := json.Unmarshal(encoded(t, cp), &wire); err != nil {
+				t.Fatal(err)
+			}
+			var covs []map[string]json.RawMessage
+			if err := json.Unmarshal(wire["coverage"], &covs); err != nil {
+				t.Fatal(err)
+			}
+			status, hash := string(Running), strings.Repeat("a", 64)
+			valid := false
+			switch name {
+			case "unknown_legacy":
+				status, hash, valid = "", "", true
+			case "migrated_running":
+				hash, valid = "", true
+			case "valid_running_hash":
+				valid = true
+			case "valid_pending_hash":
+				status, valid = string(Pending), true
+				delete(covs[0], "slot")
+			case "hash_without_status":
+				status = ""
+			case "short_hash":
+				hash = strings.Repeat("a", 63)
+			case "long_hash":
+				hash = strings.Repeat("a", 65)
+			case "uppercase_hash":
+				hash = strings.Repeat("A", 64)
+			case "nonhex_hash":
+				hash = strings.Repeat("g", 64)
+			case "invalid_status":
+				status = "invalid"
+			case "pending_with_slot":
+				status = string(Pending)
+			case "running_without_slot":
+				delete(covs[0], "slot")
+			case "terminal_without_slot":
+				status = string(Failed)
+				delete(covs[0], "slot")
+			}
+			if status != "" {
+				covs[0]["observed_status"] = encoded(t, status)
+			}
+			if hash != "" {
+				covs[0]["report_hash"] = encoded(t, hash)
+			}
+			wire["coverage"] = encoded(t, covs)
+			_, err := DecodeCheckpoint(encoded(t, wire), now)
+			if (err == nil) != valid {
+				t.Errorf("identity %s: error %v, want valid %t", name, err, valid)
+			}
+		})
+	}
+}
+
+func TestMergeMigratedRunningStatusSurvivesCollectionFailure(t *testing.T) {
+	a := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	b, now := a.Add(24*time.Hour), a.Add(24*time.Hour+10*time.Minute)
+	w := mergeWorkload("prod", "web", "app")
+	success := makeReport("alpha", "node-a", a, a.Add(time.Minute), b, Succeeded, "", []Image{{ID: imageID(1), Owners: []Workload{w}, Findings: []Finding{}}})
+	cp := mergeReportCheckpoint(t, Checkpoint{}, success, a.Add(2*time.Minute))
+	running := cloneReport(*success)
+	running.Status, running.Slot, running.Finished, running.Next = Running, b, time.Time{}, b.Add(24*time.Hour)
+	cp = mergeReportCheckpoint(t, cp, &running, now)
+	var err error
+	cp, err = DecodeCheckpoint(legacyObservationCheckpoint(t, cp), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp, err = Merge(cp, Evidence{Servers: []Observation{{Server: "alpha", NodeID: "node-a", Reason: "disconnected"}}, Owners: []Owner{imageOwner(w, "svc-web", "shop-prod-web-app")}, OwnershipComplete: true}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp, err = DecodeCheckpoint(encoded(t, cp), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp = mergeReportCheckpoint(t, cp, &running, now)
+	if cov := cp.Coverage[0]; cov.Status != Running || cov.ObservedStatus != Running || cov.ReportHash == "" || !cov.RequireAfter.IsZero() || !findAssessment(t, cp, w).Complete {
+		t.Fatalf("migrated running report refused after collection failure: %+v", cov)
+	}
+	terminal := cloneReport(running)
+	terminal.Status, terminal.Finished, terminal.Reason = Failed, b.Add(time.Minute), "database"
+	cp = mergeReportCheckpoint(t, cp, &terminal, now)
+	if cp.Coverage[0].ObservedStatus != Failed {
+		t.Fatal("terminal failure was not accepted")
+	}
+	cp, err = DecodeCheckpoint(encoded(t, cp), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cov := mergeReportCheckpoint(t, cp, &running, now).Coverage[0]; cov.Reason != "conflicting report" || cov.ObservedStatus != Failed {
+		t.Errorf("terminal failed scan regressed to running: %+v", cov)
+	}
+}
+
+func TestMergeRenamesDisconnectedContribution(t *testing.T) {
+	slot := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	now := slot.Add(10 * time.Minute)
+	w := mergeWorkload("prod", "web", "app")
+	r := makeReport("beta", "node-b", slot, slot.Add(time.Minute), slot.Add(24*time.Hour), Succeeded, "", []Image{{ID: imageID(1), Owners: []Workload{w}, Findings: []Finding{critFinding("CVE-2026-1")}}})
+	before := mergeReportCheckpoint(t, Checkpoint{}, r, now)
+	original := encoded(t, before)
+	after, err := Merge(before, Evidence{Servers: []Observation{{Server: "gamma", NodeID: "node-b", Reason: "disconnected"}}, Owners: []Owner{imageOwner(w, "svc-web", "shop-prod-web-app")}, OwnershipComplete: true}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cov := after.Coverage[0]; cov.Server != "gamma" || cov.ReportHash != before.Coverage[0].ReportHash || !cov.RequireAfter.IsZero() {
+		t.Errorf("renamed coverage = %+v", cov)
+	}
+	if c := after.Contributions[0]; c.Server != "gamma" || c.Report.Server != "gamma" {
+		t.Errorf("renamed contribution = %+v", c)
+	}
+	if a := findAssessment(t, after, w); len(a.Findings) != 1 || !slices.Equal(a.Findings[0].Servers, []string{"gamma"}) {
+		t.Errorf("renamed affected servers = %+v", a)
+	}
+	if !bytes.Equal(original, encoded(t, before)) {
+		t.Fatal("rename mutated published checkpoint")
+	}
+	after, err = DecodeCheckpoint(encoded(t, after), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	renamed := cloneReport(*r)
+	renamed.Server = "gamma"
+	after = mergeReportCheckpoint(t, after, &renamed, now)
+	if cov := after.Coverage[0]; cov.Status != Succeeded || cov.ReportHash != before.Coverage[0].ReportHash {
+		t.Errorf("display name changed report identity: %+v", cov)
+	}
+	if !findAssessment(t, after, w).Complete {
+		t.Error("rename lost usable coverage")
+	}
+	// A saved-copy rename does not authorize a reply with the old identity.
+	refused, err := Merge(after, Evidence{Servers: []Observation{{Server: "gamma", NodeID: "node-b", Report: r, Inventory: makeInventory("gamma", "node-b", now, RunningPair{Workload: w, ImageID: imageID(1)})}}, Owners: []Owner{imageOwner(w, "svc-web", "shop-prod-web-app")}, OwnershipComplete: true}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cov := refused.Coverage[0]; cov.Reason != "invalid report" || cov.ReportHash != after.Coverage[0].ReportHash {
+		t.Errorf("mismatched incoming name accepted: %+v", cov)
+	}
+}
+
+func TestMergeRenameDuringRescanKeepsFreshSuccess(t *testing.T) {
+	a := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	b, now := a.Add(24*time.Hour), a.Add(24*time.Hour+10*time.Minute)
+	w := mergeWorkload("prod", "web", "app")
+	r := makeReport("beta", "node-b", a, a.Add(time.Minute), b, Succeeded, "", []Image{{ID: imageID(1), Owners: []Workload{w}, Findings: []Finding{}}})
+	cp := mergeReportCheckpoint(t, Checkpoint{}, r, a.Add(2*time.Minute))
+	running := cloneReport(*r)
+	running.Status, running.Slot, running.Finished, running.Next = Running, b, time.Time{}, b.Add(24*time.Hour)
+	cp = mergeReportCheckpoint(t, cp, &running, now)
+	hash := cp.Coverage[0].ReportHash
+	var err error
+	cp, err = Merge(cp, Evidence{Servers: []Observation{{Server: "beta", NodeID: "node-b", Reason: "disconnected"}}, Owners: []Owner{imageOwner(w, "svc-web", "shop-prod-web-app")}, OwnershipComplete: true}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	running.Server = "gamma"
+	cp = mergeReportCheckpoint(t, cp, &running, now)
+	if cov := cp.Coverage[0]; cov.Server != "gamma" || cov.Status != Running || cov.ReportHash != hash || !cov.RequireAfter.IsZero() || !cov.LastSuccess.Equal(r.LastSuccess) {
+		t.Errorf("same-node rename raised freshness barrier: %+v", cov)
+	}
+	if c := cp.Contributions[0]; c.Server != "gamma" || c.Report.Server != "gamma" {
+		t.Errorf("rename left stale successful name: %+v", c)
+	}
+	if assessment := findAssessment(t, cp, w); !assessment.Complete || assessment.Severity() != "ok" {
+		t.Errorf("rename lost fresh success: %+v", assessment)
+	}
+}
+
+func TestMergeReplacementDoesNotInheritServerEvidence(t *testing.T) {
+	a := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	b, now := a.Add(24*time.Hour), a.Add(10*time.Minute)
+	w := mergeWorkload("prod", "web", "app")
+	r := makeReport("beta", "node-b", a, a.Add(time.Minute), b, Succeeded, "", []Image{{ID: imageID(1), Owners: []Workload{w}, Findings: []Finding{critFinding("CVE-2026-1")}}})
+	cp := mergeReportCheckpoint(t, Checkpoint{}, r, now)
+	for attempt := range 2 {
+		var err error
+		cp, err = Merge(cp, Evidence{Servers: []Observation{{Server: "beta", NodeID: "node-c", Reason: "disconnected"}}, Owners: []Owner{imageOwner(w, "svc-web", "shop-prod-web-app")}, OwnershipComplete: true}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cov := cp.Coverage[0]
+		if cov.NodeID != "node-c" || !cov.LastSuccess.IsZero() || !cov.Next.IsZero() || !cov.Slot.IsZero() || cov.ObservedStatus != "" || cov.ReportHash != "" || !cov.RequireAfter.Equal(a) || len(cp.Contributions) != 0 {
+			t.Errorf("replacement inherited node history on merge %d: %+v; contributions %+v", attempt, cov, cp.Contributions)
+		}
+		if assessment := findAssessment(t, cp, w); len(assessment.Findings) != 0 || assessment.Retained == nil || assessment.Retained.Severity != "critical" || !slices.Equal(assessment.Retained.ImageIDs, []string{imageID(1)}) || assessment.Complete {
+			t.Errorf("predecessor finding attributed to replacement on merge %d: %+v", attempt, assessment)
+		}
+		cp, err = DecodeCheckpoint(encoded(t, cp), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := cloneReport(*r)
+	old.NodeID = "node-c"
+	old.Images[0].Findings = []Finding{}
+	cp = mergeReportCheckpoint(t, cp, &old, now)
+	if cov := cp.Coverage[0]; cov.Status != Failed || cov.Reason != "fresh scan required" || !cov.RequireAfter.Equal(a) || len(cp.Contributions) != 0 {
+		t.Errorf("replacement old-slot report accepted as fresh: %+v", cov)
+	}
+	if assessment := findAssessment(t, cp, w); assessment.Complete || assessment.Retained == nil || len(assessment.Findings) != 0 {
+		t.Errorf("old-slot report lost separate predecessor incident: %+v", assessment)
+	}
+	var err error
+	cp, err = DecodeCheckpoint(encoded(t, cp), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh := cloneReport(old)
+	fresh.Slot, fresh.Finished, fresh.LastSuccess, fresh.Next = b, b.Add(time.Minute), b.Add(time.Minute), b.Add(24*time.Hour)
+	cp = mergeReportCheckpoint(t, cp, &fresh, b.Add(10*time.Minute))
+	if cov := cp.Coverage[0]; cov.Status != Succeeded || !cov.RequireAfter.IsZero() || !cov.LastSuccess.Equal(fresh.LastSuccess) {
+		t.Errorf("new-node fresh success refused: %+v", cov)
+	}
+	if assessment := findAssessment(t, cp, w); !assessment.Complete || assessment.Severity() != "ok" || assessment.Retained != nil {
+		t.Errorf("fresh replacement did not recover: %+v", assessment)
+	}
+}
+
+func TestMergeOfflineFindingUsesItsOwnContribution(t *testing.T) {
+	a := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	b := a.Add(24 * time.Hour)
+	w := mergeWorkload("prod", "web", "app")
+	for _, offline := range []string{"alpha", "beta"} {
+		for _, restart := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/restart_%t", offline, restart), func(t *testing.T) {
+				low := highFinding("CVE-2026-5001", "1.2")
+				high := low
+				high.Severity, high.Fixed = "CRITICAL", "1.3"
+				reports := map[string]*Report{
+					"alpha": makeReport("alpha", "node-a", a, a.Add(time.Minute), b, Succeeded, "", []Image{{ID: imageID(1), Owners: []Workload{w}, Findings: []Finding{low}}}),
+					"beta":  makeReport("beta", "node-b", a, a.Add(time.Minute), b, Succeeded, "", []Image{{ID: imageID(1), Owners: []Workload{w}, Findings: []Finding{high}}}),
+				}
+				ev := Evidence{Owners: []Owner{imageOwner(w, "svc-web", "shop-prod-web-app")}, OwnershipComplete: true}
+				for _, server := range []string{"alpha", "beta"} {
+					r := reports[server]
+					ev.Servers = append(ev.Servers, Observation{Server: server, NodeID: r.NodeID, Report: r, Inventory: makeInventory(server, r.NodeID, a.Add(2*time.Minute), RunningPair{Workload: w, ImageID: imageID(1)})})
+				}
+				cp, err := Merge(Checkpoint{}, ev, a.Add(2*time.Minute))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if initial := findAssessment(t, cp, w); initial.Severity() != "critical" || !initial.Complete {
+					t.Fatalf("initial combined assessment = %+v", initial)
+				}
+				original := encoded(t, cp)
+				if restart {
+					cp, err = DecodeCheckpoint(original, b.Add(10*time.Minute))
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				for i := range ev.Servers {
+					obs := &ev.Servers[i]
+					if obs.Server == offline {
+						obs.Reason = "disconnected"
+						obs.Report = nil
+						obs.Inventory = nil
+					} else {
+						obs.Report = makeReport(obs.Server, obs.NodeID, b, b.Add(time.Minute), b.Add(24*time.Hour), Succeeded, "", []Image{{ID: imageID(1), Owners: []Workload{w}, Findings: []Finding{}}})
+						obs.Inventory = makeInventory(obs.Server, obs.NodeID, b.Add(10*time.Minute), RunningPair{Workload: w, ImageID: imageID(1)})
+					}
+				}
+				for range 2 {
+					previous := cp
+					before := encoded(t, previous)
+					cp, err = Merge(cp, ev, b.Add(10*time.Minute))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !bytes.Equal(before, encoded(t, previous)) {
+						t.Fatal("offline reconstruction mutated published checkpoint")
+					}
+					assessment := findAssessment(t, cp, w)
+					want := low
+					if offline == "beta" {
+						want = high
+					}
+					if len(assessment.Findings) != 1 || assessment.Findings[0].Finding != want || !slices.Equal(assessment.Findings[0].Servers, []string{offline}) {
+						t.Errorf("offline finding copied aggregate details: %+v; want %+v on %s", assessment.Findings, want, offline)
+					}
+					if assessment.Complete || assessment.Severity() != "critical" {
+						t.Errorf("offline finding lowered established incident: %+v", assessment)
+					}
+					if offline == "alpha" && (assessment.Retained == nil || assessment.Retained.Severity != "critical") {
+						t.Errorf("prior critical incident not retained separately: %+v", assessment)
+					}
+					if restart {
+						cp, err = DecodeCheckpoint(encoded(t, cp), b.Add(10*time.Minute))
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestMergeOfflineContributionDoesNotResurrectReplacedImage(t *testing.T) {
+	slot := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	now := slot.Add(10 * time.Minute)
+	w := mergeWorkload("prod", "web", "app")
+	r := makeReport("alpha", "node-a", slot, slot.Add(time.Minute), slot.Add(24*time.Hour), Succeeded, "", []Image{{ID: imageID(1), Owners: []Workload{w}, Findings: []Finding{critFinding("CVE-2026-5002")}}})
+	cp := mergeReportCheckpoint(t, Checkpoint{}, r, now)
+	ev := Evidence{Servers: []Observation{{Server: "alpha", NodeID: "node-a", Report: r, Inventory: makeInventory("alpha", "node-a", now, RunningPair{Workload: w, ImageID: imageID(2)})}}, Owners: []Owner{imageOwner(w, "svc-web", "shop-prod-web-app")}, OwnershipComplete: true}
+	var err error
+	cp, err = Merge(cp, ev, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if assessment := findAssessment(t, cp, w); len(assessment.Findings) != 0 || assessment.Retained == nil {
+		t.Fatalf("replacement not established: %+v", assessment)
+	}
+	cp, err = DecodeCheckpoint(encoded(t, cp), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev.Servers[0] = Observation{Server: "alpha", NodeID: "node-a", Reason: "disconnected"}
+	for range 2 {
+		cp, err = Merge(cp, ev, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assessment := findAssessment(t, cp, w)
+		if len(assessment.Findings) != 0 || assessment.Retained == nil || !slices.Equal(assessment.Retained.ImageIDs, []string{imageID(1)}) || !slices.Equal(assessment.PendingIDs, []string{imageID(2)}) || assessment.Complete {
+			t.Errorf("offline contribution resurrected replaced image: %+v", assessment)
+		}
+	}
+}
+
+func replacementBesideCurrentFinding(t *testing.T, severity string) (Checkpoint, Evidence, time.Time) {
+	t.Helper()
+	slot := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	now := slot.Add(10 * time.Minute)
+	w := mergeWorkload("prod", "web", "app")
+	old := critFinding("CVE-2026-6001")
+	if severity == "warning" {
+		old = highFinding(old.Advisory, "1.2")
+	}
+	r := makeReport("alpha", "node-a", slot, slot.Add(time.Minute), slot.Add(24*time.Hour), Succeeded, "", []Image{
+		{ID: imageID(10), Owners: []Workload{w}, Findings: []Finding{old}},
+		{ID: imageID(30), Owners: []Workload{w}, Findings: []Finding{critFinding("CVE-2026-6003")}},
+	})
+	ev := Evidence{Servers: []Observation{{Server: "alpha", NodeID: "node-a", Report: r, Inventory: makeInventory("alpha", "node-a", now, RunningPair{Workload: w, ImageID: imageID(10)}, RunningPair{Workload: w, ImageID: imageID(30)})}}, Owners: []Owner{imageOwner(w, "svc-web", "shop-prod-web-app")}, OwnershipComplete: true}
+	cp, err := Merge(Checkpoint{}, ev, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev.Servers[0].Inventory.Pairs = []RunningPair{{Workload: w, ImageID: imageID(20)}, {Workload: w, ImageID: imageID(30)}}
+	return cp, ev, now
+}
+
+func TestMergeRetainsReplacedImageBesideEqualSeverity(t *testing.T) {
+	cp, ev, now := replacementBesideCurrentFinding(t, "critical")
+	cp, err := Merge(cp, ev, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := findAssessment(t, cp, mergeWorkload("prod", "web", "app"))
+	if a.Retained == nil || a.Retained.Severity != "critical" || !slices.Equal(a.Retained.ImageIDs, []string{imageID(10)}) || !slices.Equal(a.PendingIDs, []string{imageID(20)}) || len(a.Findings) != 1 || a.Findings[0].ImageID != imageID(30) || a.Complete || a.Severity() != "critical" {
+		t.Fatalf("equal-severity replacement lost unresolved identity: %+v", a)
+	}
+}
+
+func TestMergeRetainedReplacementSurvivesRepeatedCollections(t *testing.T) {
+	cp, ev, now := replacementBesideCurrentFinding(t, "critical")
+	w := mergeWorkload("prod", "web", "app")
+	for attempt := range 3 {
+		var err error
+		cp, err = Merge(cp, ev, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cp, err = DecodeCheckpoint(encoded(t, cp), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := findAssessment(t, cp, w)
+		if a.Retained == nil || !slices.Equal(a.Retained.ImageIDs, []string{imageID(10)}) || !slices.Equal(a.PendingIDs, []string{imageID(20)}) || len(a.Findings) != 1 || a.Findings[0].ImageID != imageID(30) {
+			t.Fatalf("collection %d lost retained replacement: %+v", attempt, a)
+		}
+	}
+	slot := ev.Servers[0].Report.Next
+	ev.Servers[0].Report = makeReport("alpha", "node-a", slot, slot.Add(time.Minute), slot.Add(24*time.Hour), Succeeded, "", []Image{
+		{ID: imageID(20), Owners: []Workload{w}, Findings: []Finding{}},
+		{ID: imageID(30), Owners: []Workload{w}, Findings: []Finding{critFinding("CVE-2026-6003")}},
+	})
+	ev.Servers[0].Inventory.ObservedAt = slot.Add(10 * time.Minute)
+	cp, err := Merge(cp, ev, slot.Add(10*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := findAssessment(t, cp, w)
+	if !a.Complete || a.Retained != nil || len(a.PendingIDs) != 0 || len(a.Findings) != 1 || a.Findings[0].ImageID != imageID(30) || a.Severity() != "critical" {
+		t.Errorf("complete scan did not resolve only the replacement: %+v", a)
+	}
+}
+
+func TestMergeDisconnectedReplacementKeepsPredecessorBesideEqualSeverity(t *testing.T) {
+	slot := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	now := slot.Add(10 * time.Minute)
+	w := mergeWorkload("prod", "web", "app")
+	alpha := makeReport("alpha", "node-a", slot, slot.Add(time.Minute), slot.Add(24*time.Hour), Succeeded, "", []Image{{ID: imageID(30), Owners: []Workload{w}, Findings: []Finding{critFinding("CVE-2026-6003")}}})
+	beta := makeReport("beta", "node-b", slot, slot.Add(time.Minute), slot.Add(24*time.Hour), Succeeded, "", []Image{{ID: imageID(10), Owners: []Workload{w}, Findings: []Finding{critFinding("CVE-2026-6001")}}})
+	ev := Evidence{Servers: []Observation{
+		{Server: "alpha", NodeID: "node-a", Report: alpha, Inventory: makeInventory("alpha", "node-a", now, RunningPair{Workload: w, ImageID: imageID(30)})},
+		{Server: "beta", NodeID: "node-b", Report: beta, Inventory: makeInventory("beta", "node-b", now, RunningPair{Workload: w, ImageID: imageID(10)})},
+	}, Owners: []Owner{imageOwner(w, "svc-web", "shop-prod-web-app")}, OwnershipComplete: true}
+	cp, err := Merge(Checkpoint{}, ev, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if initial := findAssessment(t, cp, w); len(initial.Findings) != 2 || !initial.Complete {
+		t.Fatalf("initial assessment = %+v", initial)
+	}
+	ev.Servers[1] = Observation{Server: "beta", NodeID: "node-c", Reason: "disconnected"}
+	for attempt := range 2 {
+		cp, err = Merge(cp, ev, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cp, err = DecodeCheckpoint(encoded(t, cp), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := findAssessment(t, cp, w)
+		if a.Retained == nil || a.Retained.Severity != "critical" || !slices.Equal(a.Retained.ImageIDs, []string{imageID(10)}) || len(a.PendingIDs) != 0 || len(a.Findings) != 1 || a.Findings[0].ImageID != imageID(30) || a.Complete || a.Severity() != "critical" {
+			t.Fatalf("collection %d lost the disconnected predecessor's incident: %+v", attempt, a)
+		}
+	}
+}
+
+func TestMergeRetainedImageKeepsItsOwnSeverity(t *testing.T) {
+	cp, ev, now := replacementBesideCurrentFinding(t, "warning")
+	cp, err := Merge(cp, ev, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := findAssessment(t, cp, mergeWorkload("prod", "web", "app"))
+	if a.Retained == nil || a.Retained.Severity != "warning" || !slices.Equal(a.Retained.ImageIDs, []string{imageID(10)}) || a.Severity() != "critical" || len(a.Findings) != 1 || a.Findings[0].ImageID != imageID(30) {
+		t.Fatalf("replacement inherited another image's severity: retained=%+v; assessment=%+v", a.Retained, a)
+	}
+}
+
+func TestMergeRunningUnownedPairBlocksRetirement(t *testing.T) {
+	slot := time.Date(2026, 12, 16, 2, 0, 0, 0, time.UTC)
+	now := slot.Add(10 * time.Minute)
+	w := mergeWorkload("prod", "web", "app")
+	r := makeReport("alpha", "node-a", slot, slot.Add(time.Minute), slot.Add(24*time.Hour), Succeeded, "", []Image{{ID: imageID(1), Owners: []Workload{w}, Findings: []Finding{critFinding("CVE-2026-9001")}}})
+	cp := mergeReportCheckpoint(t, Checkpoint{}, r, now)
+	ev := Evidence{RetirementChecked: map[Workload]bool{w: true}, Servers: []Observation{{Server: "alpha", NodeID: "node-a", Report: r, Inventory: makeInventory("alpha", "node-a", now, RunningPair{Workload: w, ImageID: imageID(1)})}}, Owners: []Owner{}, OwnershipComplete: true}
+	var err error
+	cp, err = Merge(cp, ev, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasAssessment(cp, w) {
+		t.Error("retired an unowned running pair")
+	} else if a := findAssessment(t, cp, w); a.Complete || a.Severity() != "critical" || len(a.Findings) != 0 {
+		t.Errorf("unowned evidence granted coverage or lost incident: %+v", a)
+	}
+	ev.Servers[0].Inventory = makeInventory("alpha", "node-a", now)
+	cp, err = Merge(cp, ev, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasAssessment(cp, w) {
+		t.Errorf("confirmed empty inventory did not retire workload: %+v", cp.Assessments)
+	}
+}
+
+func TestCheckpointHistoricalOwnersRoundTrip(t *testing.T) {
+	slot := time.Date(2026, 12, 16, 2, 0, 0, 0, time.UTC)
+	now := slot.Add(10 * time.Minute)
+	w := mergeWorkload("prod", "web", "app")
+	r := makeReport("alpha", "node-a", slot, slot.Add(time.Minute), slot.Add(24*time.Hour), Succeeded, "", []Image{{ID: imageID(1), Owners: []Workload{w}, Findings: []Finding{critFinding("CVE-2026-9002")}}})
+	cp := mergeReportCheckpoint(t, Checkpoint{}, r, now)
+	var wire map[string]json.RawMessage
+	if err := json.Unmarshal(encoded(t, cp), &wire); err != nil {
+		t.Fatal(err)
+	}
+	var assessments []map[string]json.RawMessage
+	if err := json.Unmarshal(wire["assessments"], &assessments); err != nil {
+		t.Fatal(err)
+	}
+	delete(assessments[0], "last_owners")
+	wire["assessments"] = encoded(t, assessments)
+	if _, err := DecodeCheckpoint(encoded(t, wire), now); err != nil {
+		t.Fatalf("legacy checkpoint rejected: %v", err)
+	}
+	first, second := imageOwner(w, "service1", "service-one"), imageOwner(w, "service2", "service-two")
+	assessments[0]["last_owners"] = encoded(t, []Owner{second, first})
+	wire["assessments"] = encoded(t, assessments)
+	cp, err := DecodeCheckpoint(encoded(t, wire), now)
+	if err != nil {
+		t.Fatalf("historical owners rejected: %v", err)
+	}
+	cp.Assessments[0].LastOwners = []Owner{second, first}
+	before := encoded(t, cp.Assessments[0])
+	canonical := encoded(t, cp)
+	if !bytes.Equal(before, encoded(t, cp.Assessments[0])) {
+		t.Fatal("checkpoint serialization shared historical owner storage")
+	}
+	for range 2 {
+		cp, err = DecodeCheckpoint(canonical, now)
+		if err != nil || !bytes.Equal(canonical, encoded(t, cp)) {
+			t.Fatalf("unstable historical owners: %v", err)
+		}
+	}
+	for _, name := range []string{"wrong_scope", "wrong_role", "invalid_service", "duplicate_identity", "too_many", "wildcard_compose"} {
+		t.Run(name, func(t *testing.T) {
+			owners := []Owner{first}
+			valid := false
+			switch name {
+			case "wrong_scope":
+				owners[0].Workload.Environment = "other"
+			case "wrong_role":
+				owners[0].Workload.Role = "worker"
+			case "invalid_service":
+				owners[0].ServiceID = "../bad"
+			case "duplicate_identity":
+				owners = append(owners, first)
+			case "too_many":
+				owners = make([]Owner, MaxOwners+1)
+			case "wildcard_compose":
+				valid = true
+				cw := composeWorkload("prod", "db", "database")
+				owners = []Owner{composeOwner("prod", "db", "", "custom-project")}
+				assessments[0]["workload"] = encoded(t, cw)
+			}
+			assessments[0]["last_owners"] = encoded(t, owners)
+			wire["assessments"] = encoded(t, assessments)
+			_, err := DecodeCheckpoint(encoded(t, wire), now)
+			if (err == nil) != valid {
+				t.Errorf("historical owner %s: %v, want valid %t", name, err, valid)
+			}
+			assessments[0]["workload"] = encoded(t, w)
+		})
+	}
+}
+
+func TestMergeAwaitingFirstReportDistinguishesEvidenceFromSeeds(t *testing.T) {
+	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	for _, kind := range []string{"empty", "seed", "replacement", "pending_answer", "last_success", "observed_status", "hash", "contribution"} {
+		t.Run(kind, func(t *testing.T) {
+			previous := Checkpoint{Version: 1, Contributions: []Contribution{}, Assessments: []Assessment{}, Coverage: []Coverage{}}
+			cov := Coverage{Server: "worker", NodeID: "new-node", Status: Pending, RequireAfter: now.Add(-time.Hour)}
+			want := Pending
+			switch kind {
+			case "empty":
+			case "seed":
+				previous.Coverage = append(previous.Coverage, cov)
+			case "replacement":
+				cov.NodeID = "old-node"
+				cov.Status = Succeeded
+				cov.LastSuccess = now.Add(-2 * time.Hour)
+				cov.Slot = now.Add(-3 * time.Hour)
+				cov.Next = now.Add(time.Hour)
+				previous.Coverage = append(previous.Coverage, cov)
+			case "pending_answer":
+				want = Failed
+				cov.Next = now.Add(time.Hour)
+				previous.Coverage = append(previous.Coverage, cov)
+			case "last_success":
+				want = Failed
+				cov.LastSuccess = now.Add(-time.Hour)
+				previous.Coverage = append(previous.Coverage, cov)
+			case "observed_status":
+				want = Failed
+				cov.ObservedStatus = Pending
+				previous.Coverage = append(previous.Coverage, cov)
+			case "hash":
+				want = Failed
+				cov.ObservedStatus = Pending
+				cov.ReportHash = strings.Repeat("a", 64)
+				previous.Coverage = append(previous.Coverage, cov)
+			case "contribution":
+				want = Failed
+				r := makeReport("worker", "new-node", now.Add(-3*time.Hour), now.Add(-2*time.Hour), now.Add(time.Hour), Succeeded, "", []Image{})
+				previous.Contributions = append(previous.Contributions, Contribution{Server: "worker", NodeID: "new-node", Report: *r})
+			}
+			cp, err := Merge(previous, Evidence{Servers: []Observation{{Server: "worker", NodeID: "new-node", Reason: "disconnected", AwaitingFirstReport: true}}, Owners: []Owner{}, OwnershipComplete: true}, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(cp.Coverage) != 1 || cp.Coverage[0].Status != want {
+				t.Fatalf("%s coverage = %+v, want %s", kind, cp.Coverage, want)
+			}
+			got := cp.Coverage[0]
+			if want == Pending && (!got.Next.IsZero() || !got.Slot.IsZero() || !got.LastSuccess.IsZero() || got.ObservedStatus != "" || got.ReportHash != "" || got.Reason != "") {
+				t.Errorf("synthetic pending fabricated evidence: %+v", got)
+			}
+			if (kind == "seed" || kind == "replacement") && got.RequireAfter.IsZero() {
+				t.Error("pending dropped freshness barrier")
+			}
 		})
 	}
 }

@@ -3,6 +3,8 @@ package trivy
 import (
 	"bytes"
 	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -35,6 +37,7 @@ type RetainedIncident struct {
 }
 
 type Assessment struct {
+	LastOwners []Owner           `json:"last_owners,omitempty"`
 	Workload   Workload          `json:"workload"`
 	Findings   []Affected        `json:"findings"`
 	PendingIDs []string          `json:"pending_ids"`
@@ -49,10 +52,12 @@ type Coverage struct {
 	Status Status `json:"status"`
 	Reason string `json:"reason,omitempty"`
 	// Slot and Next describe the last valid report observed, including a running scan.
-	Slot         time.Time `json:"slot,omitzero"`
-	LastSuccess  time.Time `json:"last_success"`
-	Next         time.Time `json:"next"`
-	RequireAfter time.Time `json:"require_after"`
+	Slot           time.Time `json:"slot,omitzero"`
+	ObservedStatus Status    `json:"observed_status,omitempty"`
+	ReportHash     string    `json:"report_hash,omitempty"`
+	LastSuccess    time.Time `json:"last_success"`
+	Next           time.Time `json:"next"`
+	RequireAfter   time.Time `json:"require_after"`
 }
 
 type Contribution struct {
@@ -69,11 +74,12 @@ type Checkpoint struct {
 }
 
 type Observation struct {
-	Server    string
-	NodeID    string
-	Report    *Report
-	Inventory *InventorySnapshot
-	Reason    string
+	AwaitingFirstReport bool
+	Server              string
+	NodeID              string
+	Report              *Report
+	Inventory           *InventorySnapshot
+	Reason              string
 }
 
 type Gap struct {
@@ -83,6 +89,7 @@ type Gap struct {
 }
 
 type Evidence struct {
+	RetirementChecked map[Workload]bool
 	Servers           []Observation
 	Owners            []Owner
 	Gaps              []Gap
@@ -136,19 +143,20 @@ func (a Assessment) Severity() string {
 }
 
 type serverState struct {
-	server         string
-	nodeID         string
-	prevServerName string
-	hasContrib     bool
-	contrib        Contribution
-	retainedImages []Image
-	retainedAt     time.Time
-	evidenceAt     time.Time
-	coverage       Coverage
-	invValid       bool
-	healthy        bool
-	currentPairs   map[Workload]map[string]bool
-	assessedPairs  map[RunningPair][]Finding
+	observedWorkloads map[Workload]bool
+	server            string
+	nodeID            string
+	prevServerName    string
+	hasContrib        bool
+	contrib           Contribution
+	retainedImages    []Image
+	retainedAt        time.Time
+	evidenceAt        time.Time
+	coverage          Coverage
+	invValid          bool
+	healthy           bool
+	currentPairs      map[Workload]map[string]bool
+	assessedPairs     map[RunningPair][]Finding
 }
 
 // Merge reconciles server reports, fresh current inventories, ownership, and
@@ -265,20 +273,33 @@ func validateEvidenceInputs(ev Evidence) error {
 
 func evaluateServer(obs Observation, prevC Contribution, hasPrevC bool, prevV Coverage, hasPrevV bool, identityReqAfter time.Time, owners []Owner, now time.Time) serverState {
 	st := serverState{
-		server:         obs.Server,
-		nodeID:         obs.NodeID,
-		prevServerName: obs.Server,
-		hasContrib:     hasPrevC,
-		contrib:        cloneContribution(prevC),
-		currentPairs:   map[Workload]map[string]bool{},
-		assessedPairs:  map[RunningPair][]Finding{},
+		server:            obs.Server,
+		nodeID:            obs.NodeID,
+		hasContrib:        hasPrevC,
+		currentPairs:      map[Workload]map[string]bool{},
+		observedWorkloads: map[Workload]bool{},
+		assessedPairs:     map[RunningPair][]Finding{},
 	}
 	if hasPrevV {
 		st.prevServerName = prevV.Server
 	} else if hasPrevC {
 		st.prevServerName = prevC.Server
 	}
+	if hasPrevC {
+		st.contrib = renamedContribution(prevC, obs.Server)
+	}
 
+	comparison := prevV
+	if hasPrevC && prevC.Report.Slot.After(comparison.Slot) {
+		comparison.Slot = prevC.Report.Slot
+		comparison.ObservedStatus = Succeeded
+		comparison.ReportHash = ""
+	}
+	if hasPrevC && comparison.Slot.Equal(prevC.Report.Slot) && comparison.ReportHash == "" &&
+		(comparison.ObservedStatus == "" || comparison.ObservedStatus == Succeeded) {
+		comparison.ObservedStatus = Succeeded
+		comparison.ReportHash, _ = reportHash(prevC.Report) //nolint:errcheck // Checkpoint validation already marshaled this contribution successfully.
+	}
 	reqAfter := time.Time{}
 	lastSuccess := time.Time{}
 	nextSlot := time.Time{}
@@ -298,14 +319,11 @@ func evaluateServer(obs Observation, prevC Contribution, hasPrevC bool, prevV Co
 	if hasPrevC && nextSlot.IsZero() {
 		nextSlot = prevC.Report.Next
 	}
-	if observedSlot.IsZero() && hasPrevC {
+	if observedSlot.IsZero() && hasPrevC && (!hasPrevV || prevV.Status == Succeeded || prevV.ObservedStatus == Succeeded) {
 		observedSlot = prevC.Report.Slot
 	}
 	nextPassed := !nextSlot.IsZero() && !now.Before(nextSlot)
 	wasFailed := hasPrevV && prevV.Status == Failed
-	if wasFailed && (nextPassed || obs.Server != st.prevServerName) && observedSlot.After(reqAfter) {
-		reqAfter = observedSlot
-	}
 
 	if obs.Reason == "" && obs.Inventory != nil &&
 		obs.Inventory.NodeID == obs.NodeID && obs.Inventory.Server == obs.Server &&
@@ -313,6 +331,7 @@ func evaluateServer(obs Observation, prevC Contribution, hasPrevC bool, prevV Co
 		now.Sub(obs.Inventory.ObservedAt) <= MaxInventoryAge {
 		st.invValid = true
 		for _, pair := range obs.Inventory.Pairs {
+			st.observedWorkloads[pair.Workload] = true
 			if !admittedByOwners(pair.Workload, owners) {
 				continue
 			}
@@ -333,19 +352,24 @@ func evaluateServer(obs Observation, prevC Contribution, hasPrevC bool, prevV Co
 			next = nextSlot
 		}
 		st.coverage = Coverage{
-			Server:       obs.Server,
-			NodeID:       obs.NodeID,
-			Status:       Failed,
-			Reason:       safeReason(reason, "disconnected"),
-			Slot:         observedSlot,
-			LastSuccess:  lastSuccess,
-			Next:         next,
-			RequireAfter: reqAfter,
+			Server:         obs.Server,
+			NodeID:         obs.NodeID,
+			Status:         Failed,
+			Reason:         safeReason(reason, "disconnected"),
+			Slot:           observedSlot,
+			ObservedStatus: prevV.ObservedStatus,
+			ReportHash:     prevV.ReportHash,
+			LastSuccess:    lastSuccess,
+			Next:           next,
+			RequireAfter:   reqAfter,
 		}
 		st.healthy = false
 	}
 
 	switch {
+	case obs.AwaitingFirstReport && !hasPrevC && observedSlot.IsZero() && nextSlot.IsZero() && lastSuccess.IsZero() && prevV.ObservedStatus == "" && prevV.ReportHash == "":
+		st.coverage = Coverage{Server: obs.Server, NodeID: obs.NodeID, Status: Pending, RequireAfter: reqAfter}
+		st.healthy = false
 	case obs.Reason != "":
 		disconnect(obs.Reason, nextSlot)
 	case obs.Report == nil:
@@ -353,11 +377,26 @@ func evaluateServer(obs Observation, prevC Contribution, hasPrevC bool, prevV Co
 	case obs.Report.NodeID != obs.NodeID || obs.Report.Server != obs.Server || ValidateReport(*obs.Report, now.Add(ClockSkew)) != nil:
 		disconnect("invalid report", nextSlot)
 	case !st.invValid:
-		disconnect("stale inventory", obs.Report.Next)
-		st.coverage.Slot = obs.Report.Slot
+		disconnect("stale inventory", nextSlot)
 	default:
-		applyValidReport(&st, *obs.Report, hasPrevC, prevC, observedSlot, wasFailed, reqAfter, lastSuccess, now)
-		st.coverage.Slot = obs.Report.Slot
+		hash, reason := acceptReport(comparison, *obs.Report)
+		if reason != "" {
+			barrier := reqAfter
+			disconnect(reason, nextSlot)
+			st.coverage.RequireAfter = barrier
+			st.invValid = false
+			st.currentPairs = map[Workload]map[string]bool{}
+		} else {
+			if wasFailed && nextPassed && observedSlot.After(reqAfter) {
+				reqAfter = observedSlot
+			}
+			applyValidReport(&st, *obs.Report, hasPrevC, prevC, observedSlot, wasFailed, reqAfter, lastSuccess, now)
+			st.coverage.Slot = obs.Report.Slot.UTC()
+			st.coverage.Next = obs.Report.Next.UTC()
+			st.coverage.LastSuccess = st.coverage.LastSuccess.UTC()
+			st.coverage.ObservedStatus = obs.Report.Status
+			st.coverage.ReportHash = hash
+		}
 	}
 
 	var evidenceImages []Image
@@ -374,6 +413,46 @@ func evaluateServer(obs Observation, prevC Contribution, hasPrevC bool, prevV Co
 		}
 	}
 	return st
+}
+
+func reportHash(r Report) (string, error) {
+	r.Server = ""
+	r.Slot, r.Finished, r.Next, r.LastSuccess = r.Slot.UTC(), r.Finished.UTC(), r.Next.UTC(), r.LastSuccess.UTC()
+	data, err := json.Marshal(r)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func acceptReport(previous Coverage, r Report) (string, string) {
+	hash, err := reportHash(r)
+	if err != nil {
+		return "", "invalid report"
+	}
+	if r.Status == Pending {
+		if !previous.Slot.IsZero() {
+			return "", "stale report"
+		}
+		return hash, ""
+	}
+	if r.Slot.Before(previous.Slot) {
+		return "", "stale report"
+	}
+	if !r.Slot.Equal(previous.Slot) {
+		return hash, ""
+	}
+	if previous.ReportHash == hash {
+		return hash, ""
+	}
+	if previous.ObservedStatus == Running && (r.Status == Succeeded || r.Status == Failed) {
+		return hash, ""
+	}
+	if previous.ReportHash == "" && (previous.ObservedStatus == "" || previous.ObservedStatus == r.Status) {
+		return hash, ""
+	}
+	return "", "conflicting report"
 }
 
 func applyValidReport(st *serverState, r Report, hasPrevC bool, prevC Contribution, observedSlot time.Time, wasFailed bool, reqAfter, lastSuccess, now time.Time) {
@@ -407,7 +486,7 @@ func applyValidReport(st *serverState, r Report, hasPrevC bool, prevC Contributi
 	case Failed:
 		if !hasPrevC && !r.LastSuccess.IsZero() && len(r.Images) > 0 {
 			st.retainedImages = r.Images
-			st.retainedAt = r.LastSuccess
+			st.retainedAt = r.LastSuccess.UTC()
 		}
 		if r.LastSuccess.After(lastSuccess) {
 			lastSuccess = r.LastSuccess
@@ -426,7 +505,7 @@ func applyValidReport(st *serverState, r Report, hasPrevC bool, prevC Contributi
 	case Running:
 		if !hasPrevC && !r.LastSuccess.IsZero() && len(r.Images) > 0 {
 			st.retainedImages = r.Images
-			st.retainedAt = r.LastSuccess
+			st.retainedAt = r.LastSuccess.UTC()
 		}
 		if r.LastSuccess.After(lastSuccess) {
 			lastSuccess = r.LastSuccess
@@ -457,19 +536,6 @@ func applyValidReport(st *serverState, r Report, hasPrevC bool, prevC Contributi
 		st.healthy = hasSuccess && (reqAfter.IsZero() || prevC.Report.Slot.After(reqAfter))
 
 	case Succeeded:
-		if hasPrevC && r.Slot.Before(prevC.Report.Slot) {
-			st.coverage = Coverage{
-				Server:       st.server,
-				NodeID:       st.nodeID,
-				Status:       Failed,
-				Reason:       "stale report",
-				LastSuccess:  prevC.Report.LastSuccess,
-				Next:         prevC.Report.Next,
-				RequireAfter: reqAfter,
-			}
-			st.healthy = false
-			return
-		}
 		if !reqAfter.IsZero() && !r.Slot.After(reqAfter) {
 			if r.LastSuccess.After(lastSuccess) {
 				lastSuccess = r.LastSuccess
@@ -486,7 +552,9 @@ func applyValidReport(st *serverState, r Report, hasPrevC bool, prevC Contributi
 			st.healthy = false
 			return
 		}
-		st.contrib = Contribution{Server: st.server, NodeID: st.nodeID, Report: cloneReport(r)}
+		if !hasPrevC || !r.Slot.Equal(prevC.Report.Slot) {
+			st.contrib = Contribution{Server: st.server, NodeID: st.nodeID, Report: cloneReport(r)}
+		}
 		st.hasContrib = true
 		if now.After(r.Next.Add(RunBudget)) {
 			st.coverage = Coverage{
@@ -550,6 +618,7 @@ func assessWorkload(w Workload, prevAssess map[Workload]Assessment, servers []se
 	pendingSet := map[string]bool{}
 	assessedOnline := map[string]bool{}
 	runningCount := 0
+	observed := false
 	combineOverflow := false
 	anyInvUnavailable := false
 	assessedAt := time.Time{}
@@ -581,6 +650,7 @@ func assessWorkload(w Workload, prevAssess map[Workload]Assessment, servers []se
 	}
 
 	for _, srv := range servers {
+		observed = observed || srv.observedWorkloads[w]
 		if srv.invValid {
 			for imgID := range srv.currentPairs[w] {
 				runningCount++
@@ -601,20 +671,15 @@ func assessWorkload(w Workload, prevAssess map[Workload]Assessment, servers []se
 		}
 
 		anyInvUnavailable = true
-		if hasPrev {
-			for _, af := range prev.Findings {
-				if slices.Contains(af.Servers, srv.prevServerName) || slices.Contains(af.Servers, srv.server) {
-					addFinding(af.ImageID, af.Finding, srv.server)
-				}
+		for pair, repFindings := range srv.assessedPairs {
+			if pair.Workload != w {
+				continue
 			}
-		} else if srv.hasContrib {
-			for pair, repFindings := range srv.assessedPairs {
-				if pair.Workload != w {
+			for _, f := range repFindings {
+				if hasPrev && (!srv.hasContrib || !previousFindingOnServer(prev, srv.prevServerName, pair, f)) {
 					continue
 				}
-				for _, f := range repFindings {
-					addFinding(pair.ImageID, f, srv.server)
-				}
+				addFinding(pair.ImageID, f, srv.server)
 			}
 		}
 	}
@@ -627,7 +692,7 @@ func assessWorkload(w Workload, prevAssess map[Workload]Assessment, servers []se
 		}
 	}
 
-	if !owned && runningCount == 0 && !hasGap && allServersHealthy && ev.OwnershipComplete && !anyInvUnavailable {
+	if !owned && !observed && ev.RetirementChecked[w] && runningCount == 0 && !hasGap && allServersHealthy && ev.OwnershipComplete && !anyInvUnavailable {
 		return Assessment{}, false
 	}
 
@@ -645,25 +710,23 @@ func assessWorkload(w Workload, prevAssess map[Workload]Assessment, servers []se
 	}
 	slices.Sort(pendingIDs)
 
-	complete := allServersHealthy && ev.OwnershipComplete && !hasGap && len(pendingIDs) == 0 && !combineOverflow && runningCount > 0
+	complete := owned && allServersHealthy && ev.OwnershipComplete && !hasGap && len(pendingIDs) == 0 && !combineOverflow && runningCount > 0
 
 	if assessedAt.IsZero() && hasPrev {
 		assessedAt = prev.AssessedAt
 	}
 
 	var retained *RetainedIncident
-	if !complete && hasPrev {
-		prevSev := prev.Severity()
-		curSev := findingsSeverity(findings)
-		if checkSeverityRank(prevSev) > checkSeverityRank(curSev) {
-			retained = &RetainedIncident{
-				Severity: prevSev,
-				ImageIDs: retainedImageIDs(prev, findings),
-			}
-		}
+	if hasPrev {
+		retained = unresolvedIncident(prev, findings, complete)
 	}
 
+	lastOwners := workloadOwners(w, ev.Owners)
+	if !owned {
+		lastOwners = slices.Clone(prev.LastOwners)
+	}
 	return Assessment{
+		LastOwners: lastOwners,
 		Workload:   w,
 		Findings:   findings,
 		PendingIDs: pendingIDs,
@@ -671,6 +734,63 @@ func assessWorkload(w Workload, prevAssess map[Workload]Assessment, servers []se
 		Complete:   complete,
 		AssessedAt: assessedAt,
 	}, true
+}
+
+func previousFindingOnServer(prev Assessment, server string, pair RunningPair, f Finding) bool {
+	if server == "" || prev.Workload != pair.Workload {
+		return false
+	}
+	for _, af := range prev.Findings {
+		if af.ImageID == pair.ImageID && af.Finding.Advisory == f.Advisory &&
+			af.Finding.Package == f.Package && af.Finding.Installed == f.Installed &&
+			slices.Contains(af.Servers, server) {
+			return true
+		}
+	}
+	return false
+}
+
+func unresolvedIncident(prev Assessment, current []Affected, complete bool) *RetainedIncident {
+	if complete {
+		return nil
+	}
+	currentRank := checkSeverityRank(findingsSeverity(current))
+	lowered := checkSeverityRank(prev.Severity()) > currentRank
+	// A disappeared image stays unresolved during incomplete coverage even
+	// when no replacement ID is known yet, as for a disconnected new node.
+	ids := retainedImageIDs(prev, current)
+	if lowered {
+		// A still-current image can retain a more severe unresolved assessment.
+		for _, af := range prev.Findings {
+			if checkSeverityRank(findingsSeverity([]Affected{af})) > currentRank {
+				ids = append(ids, af.ImageID)
+			}
+		}
+		if prev.Retained != nil && checkSeverityRank(prev.Retained.Severity) > currentRank {
+			ids = append(ids, prev.Retained.ImageIDs...)
+		}
+	}
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
+	if len(ids) == 0 {
+		return nil
+	}
+	var unresolved []Affected
+	for _, af := range prev.Findings {
+		if slices.Contains(ids, af.ImageID) {
+			unresolved = append(unresolved, af)
+		}
+	}
+	severity := findingsSeverity(unresolved)
+	if prev.Retained != nil && checkSeverityRank(prev.Retained.Severity) > checkSeverityRank(severity) {
+		for _, id := range prev.Retained.ImageIDs {
+			if slices.Contains(ids, id) {
+				severity = prev.Retained.Severity
+				break
+			}
+		}
+	}
+	return &RetainedIncident{Severity: severity, ImageIDs: ids}
 }
 
 func retainedImageIDs(prev Assessment, current []Affected) []string {
@@ -693,16 +813,8 @@ func retainedImageIDs(prev Assessment, current []Affected) []string {
 			removed = append(removed, id)
 		}
 	}
-	if len(removed) > 0 {
-		slices.Sort(removed)
-		return removed
-	}
-	ids := make([]string, 0, len(all))
-	for id := range all {
-		ids = append(ids, id)
-	}
-	slices.Sort(ids)
-	return ids
+	slices.Sort(removed)
+	return removed
 }
 
 func matchesWorkloadScope(pattern, target Workload) bool {
@@ -776,6 +888,13 @@ func cloneContribution(c Contribution) Contribution {
 	return c
 }
 
+func renamedContribution(c Contribution, server string) Contribution {
+	c = cloneContribution(c)
+	c.Server = server
+	c.Report.Server = server
+	return c
+}
+
 func cloneAssessment(a Assessment) Assessment {
 	out := a
 	if a.Findings != nil {
@@ -786,6 +905,7 @@ func cloneAssessment(a Assessment) Assessment {
 		}
 	}
 	out.PendingIDs = slices.Clone(a.PendingIDs)
+	out.LastOwners = slices.Clone(a.LastOwners)
 	if a.Retained != nil {
 		out.Retained = &RetainedIncident{
 			Severity: a.Retained.Severity,
@@ -813,6 +933,7 @@ func (c Checkpoint) MarshalJSON() ([]byte, error) {
 	}
 	for i, assess := range c.Assessments {
 		cp := cloneAssessment(assess)
+		slices.SortFunc(cp.LastOwners, compareHistoricalOwner)
 		if cp.Findings == nil {
 			cp.Findings = []Affected{}
 		}
@@ -903,7 +1024,34 @@ func DecodeCheckpoint(data []byte, now time.Time) (Checkpoint, error) {
 	if err := validateCheckpoint(cp, now); err != nil {
 		return Checkpoint{}, err
 	}
+	restoreObservedSlots(&cp, now)
 	return cp, nil
+}
+
+func restoreObservedSlots(cp *Checkpoint, now time.Time) {
+	contributions := make(map[string]Contribution, len(cp.Contributions))
+	for _, c := range cp.Contributions {
+		contributions[c.NodeID] = c
+	}
+	for i := range cp.Coverage {
+		cov := &cp.Coverage[i]
+		c, hasContribution := contributions[cov.NodeID]
+		if cov.ObservedStatus == "" && cov.Status == Running {
+			cov.ObservedStatus = Running
+		}
+		// The successful report names the rescan occurrence; Next alone cannot
+		// reconstruct it across schedule changes or daylight saving.
+		if cov.Slot.IsZero() && cov.ObservedStatus == Running && hasContribution &&
+			c.Report.Next.After(c.Report.Slot) && !c.Report.Next.After(now) && cov.Next.After(c.Report.Next) {
+			cov.Slot = c.Report.Next
+		}
+		if cov.Slot.IsZero() && cov.Status == Succeeded && hasContribution {
+			cov.Slot = c.Report.Slot
+		}
+		if cov.ObservedStatus == "" && hasContribution && cov.Slot.Equal(c.Report.Slot) {
+			cov.ObservedStatus = Succeeded
+		}
+	}
 }
 
 func validateCheckpoint(cp Checkpoint, now time.Time) error {
@@ -919,7 +1067,7 @@ func validateCheckpoint(cp Checkpoint, now time.Time) error {
 	}
 	seenCov := make(map[string]bool, len(cp.Coverage))
 	for _, cov := range cp.Coverage {
-		if !validServer(cov.Server, cov.NodeID) || seenCov[cov.NodeID] || !validCoverageStatus(cov.Status) || !validText(cov.Reason, maxReasonBytes, true) || cov.Slot.After(now) || (!cov.Slot.IsZero() && !cov.Next.After(cov.Slot)) || cov.LastSuccess.After(now) || cov.RequireAfter.After(now) {
+		if !validServer(cov.Server, cov.NodeID) || seenCov[cov.NodeID] || !validCoverageStatus(cov.Status) || !validObservedIdentity(cov) || (cov.ObservedStatus != "" && !validCoverageStatus(cov.ObservedStatus)) || !validText(cov.Reason, maxReasonBytes, true) || cov.Slot.After(now) || (!cov.Slot.IsZero() && !cov.Next.After(cov.Slot)) || cov.LastSuccess.After(now) || cov.RequireAfter.After(now) {
 			return errCheckpoint
 		}
 		seenCov[cov.NodeID] = true
@@ -937,6 +1085,15 @@ func validateCheckpoint(cp Checkpoint, now time.Time) error {
 	return nil
 }
 
+func validObservedIdentity(cov Coverage) bool {
+	if cov.ReportHash == "" {
+		return true
+	}
+	hash, err := hex.DecodeString(cov.ReportHash)
+	return cov.ObservedStatus != "" && err == nil && len(hash) == sha256.Size &&
+		hex.EncodeToString(hash) == cov.ReportHash && (cov.ObservedStatus == Pending) == cov.Slot.IsZero()
+}
+
 func validCoverageStatus(s Status) bool {
 	switch s {
 	case Pending, Running, Succeeded, Failed:
@@ -947,6 +1104,17 @@ func validCoverageStatus(s Status) bool {
 }
 
 func validateAssessmentBody(a Assessment) error {
+	if len(a.LastOwners) > 0 {
+		if ValidateOwnership(Ownership{Server: "history", NodeID: "history", Owners: a.LastOwners}) != nil {
+			return errCheckpoint
+		}
+		for _, o := range a.LastOwners {
+			if !matchesWorkloadScope(o.Workload, a.Workload) {
+				return errCheckpoint
+			}
+		}
+	}
+
 	if a.Complete && (len(a.PendingIDs) > 0 || a.Retained != nil) {
 		return errCheckpoint
 	}
@@ -988,4 +1156,29 @@ func validateAssessmentBody(a Assessment) error {
 		}
 	}
 	return nil
+}
+
+// workloadOwners preserves physical identities, including wildcard Compose roles.
+func workloadOwners(w Workload, owners []Owner) []Owner {
+	var out []Owner
+	for _, o := range owners {
+		if matchesWorkloadScope(o.Workload, w) {
+			out = append(out, o)
+		}
+	}
+	slices.SortFunc(out, compareHistoricalOwner)
+	return slices.Compact(out)
+}
+
+func compareHistoricalOwner(a, b Owner) int {
+	if n := compareWorkload(a.Workload, b.Workload); n != 0 {
+		return n
+	}
+	if n := cmp.Compare(a.ServiceID, b.ServiceID); n != 0 {
+		return n
+	}
+	if n := cmp.Compare(a.ServiceName, b.ServiceName); n != 0 {
+		return n
+	}
+	return cmp.Compare(a.ComposeProject, b.ComposeProject)
 }

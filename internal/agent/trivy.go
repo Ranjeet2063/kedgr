@@ -81,16 +81,45 @@ func (h *Host) trivySnapshot() trivy.Checkpoint {
 	return h.trivyCol.snapshot()
 }
 
+func emptyTrivyCheckpoint() trivy.Checkpoint {
+	return trivy.Checkpoint{Version: 1, Contributions: []trivy.Contribution{}, Assessments: []trivy.Assessment{}, Coverage: []trivy.Coverage{}}
+}
+
 func (h *Host) clearDisabledTrivyCheckpoint(ctx context.Context) {
 	if h == nil || h.cluster == nil || h.cluster.store == nil {
 		return
 	}
-	dctx, cancel := context.WithTimeout(ctx, trivyStoreTimeout)
-	defer cancel()
-	if err := h.cluster.store.DeleteTrivyCheckpoint(dctx); err != nil {
-		if h.log != nil {
-			h.log.WarnContext(ctx, "cannot clear trivy checkpoint")
+	for range 2 {
+		if ctx.Err() != nil {
+			return
 		}
+		dctx, cancel := context.WithTimeout(ctx, trivyStoreTimeout)
+		var err error
+		if h.trivyDeleteCheck != nil {
+			err = h.trivyDeleteCheck(dctx)
+		}
+		if err == nil {
+			err = h.cluster.store.DeleteTrivyCheckpoint(dctx)
+		}
+		cancel()
+		if err == nil {
+			return
+		}
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	encoded, err := json.Marshal(emptyTrivyCheckpoint())
+	if err == nil {
+		_, err = trivy.DecodeCheckpoint(encoded, trivyValidationNow(trivy.Now()))
+	}
+	if err == nil {
+		wctx, cancel := context.WithTimeout(ctx, trivyStoreTimeout)
+		err = h.cluster.store.PutTrivyCheckpoint(wctx, encoded)
+		cancel()
+	}
+	if err != nil && h.log != nil {
+		h.log.WarnContext(ctx, "cannot clear trivy checkpoint")
 	}
 }
 
@@ -118,8 +147,12 @@ func (h *Host) initTrivy(ctx context.Context) {
 		case err == nil:
 			cp, decErr := trivy.DecodeCheckpoint(data, trivyValidationNow(now))
 			if decErr == nil {
-				col.current = cloneCheckpoint(cp)
-				col.hasCurrent = true
+				if len(cp.Coverage) == 0 && len(cp.Contributions) == 0 && len(cp.Assessments) == 0 {
+					col.requireAfter = now
+				} else {
+					col.current = cloneCheckpoint(cp)
+					col.hasCurrent = true
+				}
 			} else {
 				col.storageFail = true
 				col.requireAfter = now
@@ -264,11 +297,7 @@ func (c *trivyCollector) startLocal(ctx context.Context) {
 }
 
 func (h *Host) startTrivy(ctx context.Context) {
-	if h == nil {
-		return
-	}
-	if h.trivyCfg == nil {
-		h.clearDisabledTrivyCheckpoint(ctx)
+	if h == nil || h.trivyCfg == nil {
 		return
 	}
 	if h.trivyCollectorDone != nil {
@@ -456,7 +485,7 @@ func (c *trivyCollector) collect(ctx context.Context) {
 		return
 	}
 
-	read := c.host.trivyOwnership(colCtx)
+	before := c.host.trivyOwnership(colCtx)
 	if ctx.Err() != nil {
 		return
 	}
@@ -495,7 +524,7 @@ func (c *trivyCollector) collect(ctx context.Context) {
 		}
 	}
 	if localNodeID == "" && localServer != "" {
-		for id, entry := range read.Servers {
+		for id, entry := range before.Servers {
 			if entry.Ownership.Server == localServer {
 				localNodeID = id
 				break
@@ -515,7 +544,7 @@ func (c *trivyCollector) collect(ctx context.Context) {
 	if localNodeID != "" {
 		expectedSet[localNodeID] = true
 	}
-	for id := range read.Servers {
+	for id := range before.Servers {
 		expectedSet[id] = true
 	}
 	for id := range registeredSet {
@@ -552,7 +581,7 @@ func (c *trivyCollector) collect(ctx context.Context) {
 	var remotes []remoteTask
 
 	for _, nodeID := range expectedIDs {
-		entry, hasEntry := read.Servers[nodeID]
+		entry, hasEntry := before.Servers[nodeID]
 		srvName := serverNameFor(nodeID, entry)
 		if srvName == "" {
 			continue
@@ -622,9 +651,10 @@ func (c *trivyCollector) collect(ctx context.Context) {
 				var obs trivy.Observation
 				if err != nil {
 					obs = trivy.Observation{
-						Server: t.server,
-						NodeID: t.nodeID,
-						Reason: trivyRemoteReason(reqCtx, err),
+						Server:              t.server,
+						NodeID:              t.nodeID,
+						Reason:              trivyRemoteReason(reqCtx, err),
+						AwaitingFirstReport: awaitingFirstTrivyReport(prev, t.nodeID, err),
 					}
 				} else {
 					repCopy, invCopy := rep, inv
@@ -647,6 +677,17 @@ func (c *trivyCollector) collect(ctx context.Context) {
 		return
 	}
 
+	after := c.host.trivyOwnership(colCtx)
+	if ctx.Err() != nil {
+		return
+	}
+	complete := before.Complete && after.Complete
+	for nodeID := range after.Servers {
+		if _, observed := obsByNode[nodeID]; !observed {
+			complete = false
+		}
+	}
+
 	observations := make([]trivy.Observation, 0, len(obsByNode))
 	for _, nodeID := range expectedIDs {
 		if obs, ok := obsByNode[nodeID]; ok {
@@ -654,7 +695,12 @@ func (c *trivyCollector) collect(ctx context.Context) {
 		}
 	}
 
-	owners := mergeOwners(read.Servers)
+	owners := mergeOwners(after.Servers)
+	gaps := append(slices.Clone(before.Gaps), after.Gaps...)
+	gaps = append(gaps, changedTrivyOwnership(before, after)...)
+	gaps = append(gaps, trivyTaskGaps(colCtx, eng.Cluster(), owners, after.Servers)...)
+	retirementChecked, retirementGaps := c.retirementEvidence(colCtx, prev, owners, after)
+	gaps = append(gaps, retirementGaps...)
 	prevForMerge := prev
 	if !hasPrev {
 		prevForMerge = trivy.Checkpoint{}
@@ -668,8 +714,9 @@ func (c *trivyCollector) collect(ctx context.Context) {
 	next, err := trivy.Merge(prevForMerge, trivy.Evidence{
 		Servers:           observations,
 		Owners:            owners,
-		Gaps:              read.Gaps,
-		OwnershipComplete: read.Complete,
+		Gaps:              gaps,
+		OwnershipComplete: complete && colCtx.Err() == nil,
+		RetirementChecked: retirementChecked,
 	}, now)
 	if err != nil {
 		c.logWarn(ctx, "trivy merge failed")
@@ -913,6 +960,7 @@ func cloneCheckpoint(cp trivy.Checkpoint) trivy.Checkpoint {
 				}
 			}
 			cpA.PendingIDs = slices.Clone(a.PendingIDs)
+			cpA.LastOwners = slices.Clone(a.LastOwners)
 			if a.Retained != nil {
 				cpA.Retained = &trivy.RetainedIncident{
 					Severity: a.Retained.Severity,
@@ -937,4 +985,22 @@ func cloneTrivyReport(r trivy.Report) trivy.Report {
 		}
 	}
 	return out
+}
+
+func awaitingFirstTrivyReport(previous trivy.Checkpoint, nodeID string, err error) bool {
+	var noAnswer *engine.TrivyNoAnswerError
+	if !errors.As(err, &noAnswer) {
+		return false
+	}
+	for _, contribution := range previous.Contributions {
+		if contribution.NodeID == nodeID {
+			return false
+		}
+	}
+	for _, cov := range previous.Coverage {
+		if cov.NodeID == nodeID && (!cov.Next.IsZero() || !cov.Slot.IsZero() || !cov.LastSuccess.IsZero() || cov.ObservedStatus != "" || cov.ReportHash != "") {
+			return false
+		}
+	}
+	return true
 }
