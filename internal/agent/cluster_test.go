@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -189,7 +190,7 @@ func TestClusterStateSurvivesHostCloseAndReopen(t *testing.T) {
 	if _, got, err := s.Secret(ctx, "HOOK"); err != nil || !bytes.Equal(got, secret) {
 		t.Fatalf("cluster secret was not retained: %v", err)
 	}
-	if rows, err := s.Checks(ctx); err != nil || !slices.Equal(rows, []state.CheckState{check}) {
+	if rows, err := s.Checks(ctx); err != nil || !reflect.DeepEqual(rows, []state.CheckState{check}) {
 		t.Fatalf("cluster checks = %v, %v", rows, err)
 	}
 }

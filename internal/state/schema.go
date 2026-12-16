@@ -22,7 +22,7 @@ const bootstrapSchema = `
  CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, environment TEXT NOT NULL, operation_id TEXT NOT NULL, actor_id TEXT NOT NULL, actor_name TEXT NOT NULL, remote TEXT NOT NULL, action TEXT NOT NULL, outcome TEXT NOT NULL, created INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS ingress (environment TEXT PRIMARY KEY, account_id TEXT NOT NULL, api_token_secret TEXT NOT NULL, tunnel_id TEXT NOT NULL, tunnel_name TEXT NOT NULL, dns INTEGER NOT NULL, updated INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS ingress_routes (environment TEXT NOT NULL, hostname TEXT NOT NULL, app TEXT NOT NULL, role TEXT NOT NULL, service TEXT NOT NULL, zone_id TEXT NOT NULL, dns_record_id TEXT NOT NULL, route_created INTEGER NOT NULL DEFAULT 1, dns_created INTEGER NOT NULL DEFAULT 1, dns_prior_comment TEXT NOT NULL DEFAULT '', PRIMARY KEY(environment, hostname));
- CREATE TABLE IF NOT EXISTS checks (environment TEXT NOT NULL, name TEXT NOT NULL, state TEXT NOT NULL, detail TEXT NOT NULL, since INTEGER NOT NULL, notified_state TEXT NOT NULL, notified INTEGER NOT NULL, incident_state TEXT NOT NULL DEFAULT '', incident_started INTEGER NOT NULL DEFAULT 0, incident_delivered INTEGER NOT NULL DEFAULT 0, summary_state TEXT NOT NULL DEFAULT '', summary_started INTEGER NOT NULL DEFAULT 0, summary_ended INTEGER NOT NULL DEFAULT 0, summary_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(environment, name));
+ CREATE TABLE IF NOT EXISTS checks (environment TEXT NOT NULL, name TEXT NOT NULL, state TEXT NOT NULL, detail TEXT NOT NULL, since INTEGER NOT NULL, notified_state TEXT NOT NULL, notified INTEGER NOT NULL, incident_state TEXT NOT NULL DEFAULT '', incident_started INTEGER NOT NULL DEFAULT 0, incident_delivered INTEGER NOT NULL DEFAULT 0, summary_state TEXT NOT NULL DEFAULT '', summary_started INTEGER NOT NULL DEFAULT 0, summary_ended INTEGER NOT NULL DEFAULT 0, summary_count INTEGER NOT NULL DEFAULT 0, delivered_keys TEXT NOT NULL DEFAULT '[]', PRIMARY KEY(environment, name));
  CREATE TABLE IF NOT EXISTS job_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, environment TEXT NOT NULL, job TEXT NOT NULL, app TEXT NOT NULL, trigger TEXT NOT NULL, scheduled INTEGER NOT NULL, started INTEGER NOT NULL, finished INTEGER NOT NULL, status TEXT NOT NULL, exit_code INTEGER, detail TEXT NOT NULL, container TEXT NOT NULL, output_sealed BLOB);
  CREATE UNIQUE INDEX IF NOT EXISTS job_runs_occurrence ON job_runs(environment, job, scheduled) WHERE scheduled <> 0;
  CREATE TABLE IF NOT EXISTS backups (id INTEGER PRIMARY KEY AUTOINCREMENT, environment TEXT NOT NULL, backup TEXT NOT NULL, app TEXT NOT NULL, volume TEXT NOT NULL, destination TEXT NOT NULL, object_key TEXT NOT NULL, trigger TEXT NOT NULL, started INTEGER NOT NULL, finished INTEGER NOT NULL, status TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL, detail TEXT NOT NULL, scheduled INTEGER NOT NULL DEFAULT 0);
@@ -42,7 +42,8 @@ const bootstrapSchema = `
  CREATE TABLE IF NOT EXISTS handoff_exports (environment TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL, PRIMARY KEY(environment, kind, name, sha256));
  CREATE TABLE IF NOT EXISTS servers ` + serversTable + `;
  CREATE TABLE IF NOT EXISTS retained_data ` + retainedDataTable + `;
- CREATE TABLE IF NOT EXISTS trivy_checkpoint ` + trivyCheckpointTable + `;`
+ CREATE TABLE IF NOT EXISTS trivy_checkpoint ` + trivyCheckpointTable + `;
+ CREATE TABLE IF NOT EXISTS accepted_public_ports ` + acceptedPublicPortsTable + `;`
 
 // The handoff tables' columns and CHECK constraints, shared by the bootstrap DDL and the schema 27 rebuild. Each
 // constraint holds because only the transitions in handoff.go write these tables:
@@ -137,6 +138,11 @@ const trivyCheckpointTable = `(id TEXT PRIMARY KEY NOT NULL, payload BLOB NOT NU
 	` CHECK (typeof(id)='text' AND id='cluster' AND length(CAST(id AS BLOB))=7),` +
 	` CHECK (typeof(payload)='blob' AND length(payload)>0 AND length(payload)<=33554432))`
 
+// acceptedPublicPortsTable holds the exposure keys the operator accepted on this agent's server. Only the cluster store
+// reads and writes it, and it stays apart from the public_ports check so that replacing or deleting the check never
+// drops an acceptance.
+const acceptedPublicPortsTable = `(exposure TEXT PRIMARY KEY NOT NULL CHECK (length(exposure) > 0))`
+
 type schemaStep struct {
 	apply        func(*sql.Tx) error
 	existingOnly bool
@@ -165,6 +171,7 @@ var schemaSteps = [...]schemaStep{
 	30: {}, // The retained_data table is created by the unconditional bootstrap DDL.
 	31: {apply: schema31, existingOnly: true},
 	32: {}, // The trivy_checkpoint table is created by the unconditional bootstrap DDL.
+	33: {apply: schema33, existingOnly: true},
 }
 
 const schemaVersion = len(schemaSteps) - 1
@@ -383,6 +390,18 @@ func schema25(tx *sql.Tx) error {
 				WHERE state IN ('warning','critical') AND notified_state NOT IN ('warning','critical') AND since<>0;
 			UPDATE checks SET incident_state=state,incident_started=since,incident_delivered=1
 				WHERE state IN ('warning','critical') AND notified_state=state AND notified>=since;`)
+	}
+	return err
+}
+
+// schema33 gives each check the keys of the findings already delivered for it. An existing check has delivered none
+// it can name, so it starts with none; the accepted_public_ports table comes from the unconditional bootstrap DDL. A
+// state from before checks existed already got the column from bootstrapSchema.
+func schema33(tx *sql.Tx) error {
+	var has int
+	err := tx.QueryRow(`SELECT count(*) FROM pragma_table_info('checks') WHERE name='delivered_keys'`).Scan(&has)
+	if err == nil && has == 0 {
+		_, err = tx.Exec(`ALTER TABLE checks ADD COLUMN delivered_keys TEXT NOT NULL DEFAULT '[]'`)
 	}
 	return err
 }

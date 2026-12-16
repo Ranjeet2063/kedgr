@@ -3,7 +3,10 @@ package state
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -146,6 +149,186 @@ func TestSchema25PreservesExistingCheckStates(t *testing.T) {
 		if c.Name == "probe:site" && (c.State != "critical" || c.Detail != "HTTP 503" || c.Since.UnixMilli() != 5000 ||
 			c.NotifiedState != "critical" || c.Notified.UnixMilli() != 6000) {
 			t.Errorf("delivered check changed on upgrade: %+v", c)
+		}
+	}
+}
+
+// columnInfo is a table's columns as name,type,notnull,default,pk, in column order.
+func columnInfo(t *testing.T, db *sql.DB, table string) []string {
+	t.Helper()
+	rows, err := db.QueryContext(t.Context(), `SELECT name,type,"notnull",coalesce(dflt_value,''),pk FROM pragma_table_info(?) ORDER BY cid`, table)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var columns []string
+	for rows.Next() {
+		var name, typ, dflt string
+		var notNull, pk int
+		if err := rows.Scan(&name, &typ, &notNull, &dflt, &pk); err != nil {
+			t.Fatal(err)
+		}
+		columns = append(columns, fmt.Sprintf("%s,%s,%d,%s,%d", name, typ, notNull, dflt, pk))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return columns
+}
+
+// A v32 cluster store keeps every check and its notification history across the upgrade. Its checks start with no
+// delivered keys and it has accepted no public port.
+func TestSchema33PreservesCheckDelivery(t *testing.T) {
+	dir, keyFile := frozenState(t, "testdata/schema-v32.sql")
+	ctx := t.Context()
+	db, err := sql.Open("sqlite", filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var version int
+	if err = db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err == nil && version != 32 {
+		err = fmt.Errorf("fixture schema %d, want 32", version)
+	}
+	if err == nil {
+		_, err = db.ExecContext(ctx, `INSERT INTO metadata VALUES('project',?),('environment',?)`, []byte(ClusterProject), []byte(ClusterEnvironment))
+	}
+	if err == nil {
+		_, err = db.ExecContext(ctx, `INSERT INTO checks(environment,name,state,detail,since,notified_state,notified,incident_state,incident_started,incident_delivered,summary_state,summary_started,summary_ended,summary_count) VALUES
+			('cluster','public_ports','warning','6501 on 0.0.0.0',5000,'warning',6000,'warning',5000,1,'critical',1000,2000,3),
+			('cluster','memory','ok','50.0% available',7000,'',0,'',0,0,'',0,0,0)`)
+	}
+	if closeErr := db.Close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(dir, keyFile, ClusterEnvironment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if got, err := s.SchemaVersion(ctx); err != nil || got != schemaVersion {
+		t.Fatalf("schema = %d, error %v, want %d", got, err, schemaVersion)
+	}
+	ms := func(v int64) time.Time { return time.UnixMilli(v).UTC() }
+	want := []CheckState{
+		{Name: "memory", State: "ok", Detail: "50.0% available", Since: ms(7000)},
+		{Name: "public_ports", State: "warning", Detail: "6501 on 0.0.0.0", Since: ms(5000), NotifiedState: "warning", Notified: ms(6000),
+			Incident: CheckIncident{State: "warning", Started: ms(5000), Delivered: true},
+			Summary:  CheckSummary{State: "critical", Started: ms(1000), Ended: ms(2000), Count: 3}},
+	}
+	if checks, err := s.Checks(ctx); err != nil || !reflect.DeepEqual(checks, want) {
+		t.Fatalf("checks after the upgrade = %+v, error %v\nwant %+v", checks, err, want)
+	}
+	if accepted, err := s.AcceptedPublicPorts(ctx); err != nil || len(accepted) != 0 {
+		t.Fatalf("accepted public ports after the upgrade = %v, error %v, want none", accepted, err)
+	}
+	fresh, _, _ := testStoreWithSchema(t, ClusterEnvironment, true)
+	for _, table := range []string{"checks", "accepted_public_ports"} {
+		upgraded, created := columnInfo(t, s.db, table), columnInfo(t, fresh.db, table)
+		if !slices.Equal(upgraded, created) {
+			t.Errorf("%s columns: upgraded %q, fresh %q", table, upgraded, created)
+		}
+	}
+	if got := columnInfo(t, s.db, "checks"); len(got) == 0 || got[len(got)-1] != "delivered_keys,TEXT,1,'[]',0" {
+		t.Errorf("checks columns %q, want delivered_keys TEXT NOT NULL DEFAULT '[]' last", got)
+	}
+	if got, want := columnInfo(t, s.db, "accepted_public_ports"), []string{"exposure,TEXT,1,,1"}; !slices.Equal(got, want) {
+		t.Errorf("accepted_public_ports columns %q, want %q", got, want)
+	}
+}
+
+func TestCheckDeliveredKeysRoundTrip(t *testing.T) {
+	s, dir, key := testStore(t)
+	ctx := t.Context()
+	read := func(s *Store) []string {
+		t.Helper()
+		checks, err := s.Checks(ctx)
+		if err != nil || len(checks) != 1 {
+			t.Fatalf("checks = %+v, error %v", checks, err)
+		}
+		return checks[0].DeliveredKeys
+	}
+	c := CheckState{Name: "public_ports", State: "warning", Detail: "5432 on 0.0.0.0", DeliveredKeys: []string{"tcp/6501/0.0.0.0/host", "tcp/5432/0.0.0.0/host"}}
+	if err := s.PutCheck(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(s); !slices.Equal(got, c.DeliveredKeys) {
+		t.Fatalf("delivered keys = %q, want %q", got, c.DeliveredKeys)
+	}
+	c.DeliveredKeys = []string{"tcp/8080/0.0.0.0/published"}
+	if err := s.PutCheck(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(s); !slices.Equal(got, c.DeliveredKeys) {
+		t.Fatalf("replaced delivered keys = %q, want %q", got, c.DeliveredKeys)
+	}
+	s.Close()
+	reopened, err := Open(dir, key, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if got := read(reopened); !slices.Equal(got, c.DeliveredKeys) {
+		t.Fatalf("delivered keys after reopen = %q, want %q", got, c.DeliveredKeys)
+	}
+	for _, empty := range [][]string{{}, nil} {
+		c.DeliveredKeys = []string{"tcp/8080/0.0.0.0/published"}
+		if err := reopened.PutCheck(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+		c.DeliveredKeys = empty
+		if err := reopened.PutCheck(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+		if got := read(reopened); got != nil {
+			t.Fatalf("delivered keys after storing %#v = %#v, want nil", empty, got)
+		}
+		var stored string
+		if err := reopened.db.QueryRowContext(ctx, `SELECT delivered_keys FROM checks`).Scan(&stored); err != nil || stored != "[]" {
+			t.Fatalf("stored delivered keys for %#v = %q, error %v, want []", empty, stored, err)
+		}
+	}
+	for name, keys := range map[string][]string{"empty key": {"a", ""}, "repeated key": {"a", "a"}} {
+		c.DeliveredKeys = keys
+		if err := reopened.PutCheck(ctx, c); err == nil {
+			t.Errorf("%s: PutCheck accepted %q", name, keys)
+		}
+	}
+	if got := read(reopened); got != nil {
+		t.Fatalf("refused writes changed the delivered keys to %q", got)
+	}
+}
+
+// A stored delivered-key value that PutCheck would not write fails the whole read, and the error does not repeat it.
+func TestCheckDeliveredKeysRejectMalformedStorage(t *testing.T) {
+	s, _, _ := testStore(t)
+	ctx := t.Context()
+	if err := s.PutCheck(ctx, CheckState{Name: "public_ports", State: "warning"}); err != nil {
+		t.Fatal(err)
+	}
+	for name, stored := range map[string]string{
+		"not JSON":     `marker`,
+		"null":         `null`,
+		"object":       `{"marker":1}`,
+		"number entry": `["marker",1]`,
+		"null entry":   `["marker",null]`,
+		"empty entry":  `["marker",""]`,
+		"repeated":     `["marker","marker"]`,
+		"trailing":     `["marker"] marker`,
+		"empty text":   ``,
+	} {
+		if _, err := s.db.ExecContext(ctx, `UPDATE checks SET delivered_keys=?`, stored); err != nil {
+			t.Fatal(err)
+		}
+		checks, err := s.Checks(ctx)
+		if err == nil || checks != nil {
+			t.Errorf("%s: checks = %+v, error %v, want a read error", name, checks, err)
+			continue
+		}
+		if strings.Contains(err.Error(), "marker") {
+			t.Errorf("%s: error %q repeats the stored value", name, err)
 		}
 	}
 }
