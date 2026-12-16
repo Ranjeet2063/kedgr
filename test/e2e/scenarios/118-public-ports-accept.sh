@@ -96,7 +96,7 @@ persisted_matches() { # ROW A_MODE B_MODE
   jq -e --arg a "0.0.0.0:$port_a" --arg b "0.0.0.0:$port_b" --arg am "$2" --arg bm "$3" '
     def matches($key;$mode):
       if $mode=="accepted" then (.accepted_keys|index($key)!=null) and (.delivered_keys|index($key)==null)
-      elif $mode=="unaccepted" then (.accepted_keys|index($key)==null)
+      elif $mode=="unaccepted" then (.accepted_keys|index($key)==null) and (.delivered_keys|index($key)!=null)
       else (.delivered_keys|index($key)==null) end;
     matches($a;$am) and matches($b;$bm) and
     (if $am=="unaccepted" or $bm=="unaccepted" then .state=="warning" else true end)' <<< "$1" >/dev/null
@@ -108,18 +108,17 @@ view_matches() { # ROW A_MODE B_MODE [ALLOW_TRUNCATION]
       .detail | if startswith("listening on a public address: ") then
         ltrimstr("listening on a public address: ") | split(". A listening port")[0] | split(", ")
       else [] end;
-    def matches($line;$mode;$cut):
+    def matches($line;$mode;$cut;$acceptedAt):
       if $mode=="accepted" then (index($line+" (accepted)")!=null or $cut) and index($line)==null
-      elif $mode=="unaccepted" then (index($line)!=null or $cut) and index($line+" (accepted)")==null
+      elif $mode=="unaccepted" then
+        (if index($line)!=null then $acceptedAt==null or index($line)<$acceptedAt
+         else $cut and $acceptedAt==null end) and index($line+" (accepted)")==null
       else index($line)==null and index($line+" (accepted)")==null end;
     ($stored and (.detail|endswith("..."))) as $cut |
     entries as $entries |
-    ($entries | matches($a;$am;$cut) and matches($b;$bm;$cut)) and
-    (if $am=="unaccepted" and $bm=="accepted" then
-       if ($entries|index($a))!=null and ($entries|index($b+" (accepted)"))!=null then ($entries|index($a)) < ($entries|index($b+" (accepted)")) else $cut end
-     elif $bm=="unaccepted" and $am=="accepted" then
-       if ($entries|index($b))!=null and ($entries|index($a+" (accepted)"))!=null then ($entries|index($b)) < ($entries|index($a+" (accepted)")) else $cut end
-     else true end)' <<< "$1" >/dev/null
+    # A visible accepted entry proves all warning entries fit before truncation.
+    ([range(0; $entries|length) | select($entries[.]|contains(" (accepted)"))][0]) as $acceptedAt |
+    ($entries | matches($a;$am;$cut;$acceptedAt) and matches($b;$bm;$cut;$acceptedAt))' <<< "$1" >/dev/null
 }
 
 check_views() { # PHASE A_MODE B_MODE
