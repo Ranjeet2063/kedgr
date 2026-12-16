@@ -35,6 +35,61 @@ func (h *acceptanceHost) PublishedPorts(context.Context) ([]engine.PublishedPort
 	return h.ports, h.err
 }
 
+type stalledPortsHost struct{ doctorServerHost }
+
+func (stalledPortsHost) PublishedPorts(ctx context.Context) ([]engine.PublishedPort, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestPublicPortsPreservesListenerEvidenceAfterDockerTimeout(t *testing.T) {
+	for _, accepted := range []bool{false, true} {
+		name := "unaccepted"
+		if accepted {
+			name = "accepted"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				setHostFiles(t, map[string]string{"proc/net/tcp": acceptedListener})
+				sh, f, ids, readers := clusterRouteFile(t)
+				hs, err := engine.HostsOf("box", map[string]engine.Host{"box": stalledPortsHost{}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				sh.Engine = engine.Assemble(&serverCluster{}, hs)
+				h := openClusterRouteHost(t, sh, f)
+				if accepted {
+					acceptBindings(t, h.cluster, "0.0.0.0:5432")
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), hostDoctorTimeout)
+				defer cancel()
+				got := hostChecks(sh.Engine, f.Listen, h.cluster.store.AcceptedPublicPorts)[0].Run(ctx)
+				wantState, wantFindings := monitor.Warning, 1
+				if accepted {
+					wantState, wantFindings = monitor.Unknown, 0
+				}
+				if got.State != wantState || len(got.Findings) != wantFindings || !got.FindingsIncomplete {
+					t.Errorf("accepted=%t monitor after Docker timeout: %+v", accepted, got)
+				}
+				w := serve(h, "GET", ids[0].APIPath()+"doctor", readers[0], "")
+				var report api.DoctorReport
+				if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &report) != nil {
+					t.Fatalf("doctor: %d %s", w.Code, w.Body.String())
+				}
+				doctor, found := findCheck(report.Checks, "public_ports")
+				if !found || doctor.OK || doctor.Critical {
+					t.Errorf("accepted=%t doctor after Docker timeout: %+v", accepted, doctor)
+				}
+				for _, detail := range []string{got.Detail, doctor.Detail} {
+					if !strings.Contains(detail, "5432 PostgreSQL on 0.0.0.0") || !strings.Contains(detail, "Not checked: container ports.") || strings.Contains(detail, " (accepted)") != accepted {
+						t.Errorf("accepted=%t lost listener evidence after Docker timeout: %s", accepted, detail)
+					}
+				}
+			})
+		})
+	}
+}
+
 func acceptanceEngine(t *testing.T, host *acceptanceHost) *engine.Engine {
 	t.Helper()
 	hs, err := engine.HostsOf("box", map[string]engine.Host{"box": host})

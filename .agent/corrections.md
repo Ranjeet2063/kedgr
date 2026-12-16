@@ -741,3 +741,12 @@
 - Proven: On main, taken-first exited 125 with "Address already in use" and all-taken made one docker run instead of five. Two real `fakeserver.sh start` calls launched together in WSL with separate FS_HOME and owners failed the same way with main's script, and came up at .10 and .11 in four runs with the fix.
 - Existing violations: 1 check-then-act address choice fixed, 0 baselined. The second network's address reuses the first one's host part, which Docker keeps unique, so it needs no retry.
 - Follow-up: none.
+
+## 2026-12-17: Read port acceptance before bounded Docker evidence
+
+- Rule: In public_ports evaluations, read the accepted bindings before querying Docker within the same deadline, because Docker can consume the deadline and an expired acceptance read would discard valid listener evidence.
+- Level: 2. Deadline-dependent evidence ordering needs a behavioral regression rather than a new API shape or a syntax rule.
+- Enforced by: TestPublicPortsPreservesListenerEvidenceAfterDockerTimeout in internal/agent/cluster_public_ports_test.go, through the host check and hosted doctor with a real cluster-store reader.
+- Proven: The Docker-first order returns unknown with accepted public ports unavailable for both accepted and unaccepted listeners; swapping that order back reproduces the failure. The corrected order preserves the accepted marker, unaccepted warning and missing container-source diagnostic.
+- Existing violations: 1 shared evaluation path fixed, 0 baselined; the acceptance endpoint reads a fresh inventory without subsequently reading acceptance.
+- Follow-up: none.

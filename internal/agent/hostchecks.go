@@ -278,7 +278,6 @@ type acceptedPortsReader func(context.Context) (map[string]bool, error)
 // publicPorts is the public_ports check: the public listeners of the host and the ports that containers publish on a public
 // address. e is nil when Docker cannot be asked, and listen is the agent's listen address.
 func publicPorts(ctx context.Context, e *engine.Engine, listen string, accepted acceptedPortsReader) monitor.Result {
-	reading := readPublicPorts(ctx, e)
 	var keys map[string]bool
 	if accepted != nil {
 		var err error
@@ -287,6 +286,7 @@ func publicPorts(ctx context.Context, e *engine.Engine, listen string, accepted 
 			return monitor.Result{State: monitor.Unknown, Detail: "accepted public ports unavailable"}
 		}
 	}
+	reading := readPublicPorts(ctx, e)
 	return publicPortsResult(reading.ports, reading.missing, agentPortOf(listen), keys)
 }
 
