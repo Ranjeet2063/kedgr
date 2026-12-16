@@ -61,6 +61,18 @@ func TestPublicPortsReadingDistinguishesEmptyFromUnavailable(t *testing.T) {
 	}
 }
 
+func TestPublicPortsReadingIgnoresSCTPPublications(t *testing.T) {
+	setHostFiles(t, map[string]string{"proc/net/tcp": ""})
+	e, _ := doctorDockerContainers(t, nil, `[{"Ports":[
+		{"IP":"0.0.0.0","PublicPort":9899,"Type":"sctp"},
+		{"IP":"0.0.0.0","PublicPort":5432,"Type":"tcp"}]}]`)
+	got := readPublicPorts(context.Background(), e)
+	want := []exposedPort{{Port: 5432, Address: "0.0.0.0", Published: true}}
+	if len(got.missing) != 0 || !reflect.DeepEqual(got.ports, want) {
+		t.Fatalf("reading %+v, want ports %v with no missing sources", got, want)
+	}
+}
+
 func TestPublicPortsOrdersUnacceptedWarningsFirst(t *testing.T) {
 	var ex []exposedPort
 	accepted := map[string]bool{}
@@ -80,15 +92,39 @@ func TestPublicPortsFindingsExcludeAcceptedAndQuietPorts(t *testing.T) {
 	ex := exposures(nil, []engine.PublishedPort{
 		{IP: "0.0.0.0", PublicPort: 22, Type: "tcp"},
 		{IP: "0.0.0.0", PublicPort: 80, Type: "tcp"},
+		{IP: "::", PublicPort: 80, Type: "tcp"},
 		{IP: "0.0.0.0", PublicPort: 443, Type: "tcp"},
 		{IP: "0.0.0.0", PublicPort: 5432, Type: "tcp"},
+		{IP: "::", PublicPort: 5432, Type: "tcp"},
 		{IP: "0.0.0.0", PublicPort: 6379, Type: "tcp"},
 		{IP: "0.0.0.0", PublicPort: 6379, Type: "tcp"},
+		{IP: "::", PublicPort: 6379, Type: "tcp"},
+		{IP: "0.0.0.0", PublicPort: 7000, Type: "tcp"},
+		{IP: "0.0.0.0", PublicPort: 7946, Type: "tcp"},
 	})
-	got := publicPortsResult(ex, []string{"host sockets"}, 0, map[string]bool{"0.0.0.0:5432": true})
-	want := []monitor.Finding{{Key: "0.0.0.0:6379", Text: "6379 Redis on 0.0.0.0 (published by a container)"}}
+	got := publicPortsResult(ex, []string{"host sockets"}, 0, map[string]bool{"0.0.0.0:5432": true, "[::]:5432": true, "0.0.0.0:7000": true})
+	want := []monitor.Finding{
+		{Key: "0.0.0.0:6379", Text: "6379 Redis on 0.0.0.0 (published by a container)"},
+		{Key: "[::]:6379", Text: "6379 Redis on :: (published by a container)"},
+		{Key: "0.0.0.0:7946", Text: "7946 Swarm gossip on 0.0.0.0 (published by a container)"},
+	}
 	if got.State != monitor.Warning || !got.FindingsIncomplete || !reflect.DeepEqual(got.Findings, want) {
 		t.Fatalf("mixed findings: %+v", got)
+	}
+	wantLines := []string{
+		"6379 Redis on 0.0.0.0 (published by a container)",
+		"6379 Redis on :: (published by a container)",
+		"7946 Swarm gossip on 0.0.0.0 (published by a container)",
+		"22 SSH on 0.0.0.0 (published by a container)",
+		"80 HTTP on 0.0.0.0 (published by a container)",
+		"80 HTTP on :: (published by a container)",
+		"443 HTTPS on 0.0.0.0 (published by a container)",
+		"5432 PostgreSQL on 0.0.0.0 (published by a container) (accepted)",
+		"5432 PostgreSQL on :: (published by a container) (accepted)",
+		"7000 on 0.0.0.0 (published by a container) (accepted)",
+	}
+	if !strings.HasPrefix(got.Detail, "listening on a public address: "+strings.Join(wantLines, ", ")+". ") {
+		t.Fatalf("mixed display order: %s", got.Detail)
 	}
 	accepted := map[string]bool{}
 	for _, p := range ex {

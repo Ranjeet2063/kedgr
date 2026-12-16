@@ -293,7 +293,7 @@ func readPublicPorts(ctx context.Context, e *engine.Engine) publicPortReading {
 		published, err = host.PublishedPorts(ctx)
 		if err == nil {
 			for _, p := range published {
-				if p.Type != "tcp" && p.Type != "udp" || p.Type == "tcp" && net.ParseIP(p.IP) == nil {
+				if p.Type == "tcp" && net.ParseIP(p.IP) == nil {
 					err = errors.New("invalid container port inventory")
 					break
 				}
