@@ -151,8 +151,71 @@ worker_ready() {
   jq -e '[.[] | select(.name == "worker" and .node == "current")] | length == 1' <<<"$rows" >/dev/null
 }
 
+setup_config_hashes() {
+  local server file value
+  for server in "$server_a" "$server_b"; do
+    file=/etc/kedgr/agent.json
+    [ "$server" = "$server_a" ] || file=/etc/kedgr/node.json
+    value=$(inside "$server" sha256sum "$file") || return 1
+    [[ "${value%% *}" =~ ^[a-f0-9]{64}$ ]] || return 1
+    printf '%s %s\n' "$server" "${value%% *}"
+  done
+}
+refuse_incomplete_settings() {
+  local label=$1 before after downloads current_downloads rc=0
+  shift
+  before=$(setup_config_hashes) || die "cannot capture settings before incomplete setup"
+  [ -n "$before" ] || die "empty configuration hash evidence"
+  downloads=$(trivy_clock_state | jq -er .downloads) || die "cannot count downloads before incomplete setup"
+  [[ "$downloads" =~ ^[0-9]+$ ]] || die "invalid download evidence"
+  "$TRIVY_KEDGR" setup -e "$ENVN" --binary "$TRIVY_KEDGR" --no-install-docker \
+    --manifest-dir "$agent_only" --config "$TRIVY_CONFIG" --json "$@" </dev/null \
+    >"$LOG/trivy-incomplete-$label.json" 2>"$LOG/trivy-incomplete-$label.stderr" || rc=$?
+  [ "$rc" = 1 ] || die "incomplete manifest $label exited $rc instead of refusing"
+  jq -se 'length == 1 and (.[0] | .ok == false and .steps[-1].step == "check" and .steps[-1].status == "failed" and .steps[-1].detail == "the manifest does not cover every registered node; use a manifest that includes every registered node to change Trivy settings")' "$LOG/trivy-incomplete-$label.json" >/dev/null || die "incomplete manifest $label omitted the fixed coverage refusal"
+  after=$(setup_config_hashes) || die "cannot capture settings after incomplete setup"
+  current_downloads=$(trivy_clock_state | jq -er .downloads) || die "cannot count downloads after incomplete setup"
+  [ "$after" = "$before" ] && [ "$current_downloads" = "$downloads" ] || die "incomplete manifest $label changed configuration or downloads"
+}
+assert_cluster_hour() {
+  local hour=$1 server file config
+  for server in "$server_a" "$server_b"; do
+    file=/etc/kedgr/agent.json
+    [ "$server" = "$server_a" ] || file=/etc/kedgr/node.json
+    config=$(inside "$server" cat "$file") || die "cannot read saved scanner setting"
+    jq -e --argjson hour "$hour" '(.cluster.trivy // .trivy // null) as $cfg | if $hour == null then $cfg == null else $cfg.hour == $hour end' <<<"$config" >/dev/null || die "full manifest did not update both scanner settings"
+  done
+}
+
 # Both machines use the same pinned archive and controlled clock via real SSH setup.
 setup_cluster off || die "initial two-server setup failed"
+
+# Read registration identities independently of node readiness and without stopping the agent.
+worker_hostname=$(inside "$server_b" hostname) || die "cannot read worker hostname"
+[ -n "$worker_hostname" ] || die "empty worker hostname"
+worker_node_id=$(inside "$server_a" docker node inspect "$worker_hostname" --format '{{.ID}}') || die "cannot inspect worker Swarm node"
+[[ "$worker_node_id" =~ ^[a-z0-9]{25}$ ]] || die "expected exactly one worker Swarm node ID"
+printf '%s\n' "$worker_node_id" >"$LOG/trivy-registered-worker-id" || die "cannot save independent worker identity"
+agent_pid=$(inside "$server_a" systemctl show kedgr.service --property=MainPID --value) || die "cannot read running agent PID"
+[[ "$agent_pid" =~ ^[1-9][0-9]*$ ]] || die "agent is not running before registration reads"
+inside "$server_b" systemctl is-active --quiet kedgr-node.service || die "worker is not running before registration reads"
+for worker_state in running stopped; do
+  if [ "$worker_state" = stopped ]; then
+    inside "$server_b" systemctl stop kedgr-node.service || die "cannot stop worker for registration read"
+    active=$(inside "$server_b" systemctl show kedgr-node.service --property=ActiveState --value) || die "cannot inspect stopped worker service"
+    [ "$active" = inactive ] || die "worker service did not stop"
+  fi
+  ids=$(inside "$server_a" setpriv --reuid=kedgr --regid=kedgr --clear-groups /usr/local/bin/kedgr agent server-ids) || die "installed registration reader failed with worker $worker_state"
+  printf '%s\n' "$ids" >"$LOG/trivy-server-ids-$worker_state.json" || die "cannot save registration reply"
+  jq -se --arg id "$worker_node_id" 'length == 1 and .[0] == [$id]' <<<"$ids" >/dev/null || die "server-ids with worker $worker_state did not return exactly the independently captured worker ID"
+  current_pid=$(inside "$server_a" systemctl show kedgr.service --property=MainPID --value) || die "cannot inspect agent after registration read"
+  [ "$current_pid" = "$agent_pid" ] || die "registration read restarted or stopped the agent"
+  inside "$server_a" systemctl is-active --quiet kedgr.service || die "agent stopped during registration read"
+  pass "installed server-ids returns exactly the worker Swarm ID with worker $worker_state and the same live agent"
+done
+inside "$server_b" systemctl start kedgr-node.service || die "cannot restore worker after registration read"
+wait_trivy_state 'worker readiness after registration reads' worker_ready || die "worker did not recover after registration read"
+
 for server in "$server_a" "$server_b"; do
   install_trivy_fixture "$server" || die "cannot prepare scanner fixture"
   set_trivy_result "$server" clean || die "cannot initialize findings"
@@ -162,10 +225,114 @@ for server in "$server_a" "$server_b"; do
   hash=$(inside "$server" sha256sum /usr/local/lib/kedgr/trivy) || die "cannot hash installed scanner"
   [ "${hash%% *}" = "$TRIVY_BINARY_SHA" ] || die "wrong installed scanner"
 done
+# The worker follows the same metadata repair path during an unflagged node-only run.
+worker_hash=$(inside "$server_b" sha256sum /usr/local/lib/kedgr/trivy) || die "cannot capture worker scanner hash"
+[ "${worker_hash%% *}" = "$TRIVY_BINARY_SHA" ] || die "unexpected worker scanner hash"
+worker_metadata=$(inside "$server_b" stat -c '%u:%g %a' /usr/local/lib/kedgr /usr/local/lib/kedgr/trivy) || die "cannot capture worker metadata"
+[ "$worker_metadata" = $'0:0 755\n0:0 755' ] || die "unexpected worker scanner metadata"
+downloads=$(trivy_clock_state | jq -er .downloads) || die "cannot count worker baseline downloads"
+[[ "$downloads" =~ ^[0-9]+$ ]] || die "invalid worker baseline download count"
+inside "$server_b" systemctl stop kedgr-node.service || die "cannot stop worker before metadata fixture"
+inside "$server_b" chown 1000:1000 /usr/local/lib/kedgr || die "cannot change worker install owner"
+inside "$server_b" chmod 2777 /usr/local/lib/kedgr || die "cannot change worker install mode"
+inside "$server_b" chmod 0644 /usr/local/lib/kedgr/trivy || die "cannot restrict worker scanner"
+for phase in repaired current; do
+  "$TRIVY_KEDGR" setup -e "$ENVN" --server worker --binary "$TRIVY_KEDGR" --no-install-docker \
+    --manifest-dir "$TRIVY_MANIFEST" --config "$TRIVY_CONFIG" --json </dev/null \
+    >"$LOG/trivy-worker-metadata-$phase.json" 2>"$LOG/trivy-worker-metadata-$phase.stderr" || die "unflagged worker metadata setup failed"
+  want=changed
+  [ "$phase" != current ] || want=ok
+  jq -e --arg want "$want" '.ok and any(.steps[]; .step == "trivy" and .status == $want)' "$LOG/trivy-worker-metadata-$phase.json" >/dev/null || die "worker metadata repair did not converge"
+  observed=$(inside "$server_b" stat -c '%u:%g %a' /usr/local/lib/kedgr /usr/local/lib/kedgr/trivy) || die "cannot inspect worker repair metadata"
+  [ "$observed" = "$worker_metadata" ] || die "worker scanner metadata was not repaired"
+  observed_hash=$(inside "$server_b" sha256sum /usr/local/lib/kedgr/trivy) || die "cannot hash repaired worker scanner"
+  current_downloads=$(trivy_clock_state | jq -er .downloads) || die "cannot count worker repair downloads"
+  [ "$observed_hash" = "$worker_hash" ] && [ "$current_downloads" = "$downloads" ] || die "worker repair changed scanner bytes or downloads"
+done
+pass "worker metadata repair preserves scanner bytes and downloads and converges"
+
 "$TRIVY_KEDGR" setup -e "$other_env" --server scanner --binary "$TRIVY_KEDGR" --no-install-docker \
   --manifest-dir "$TRIVY_MANIFEST" --config "$TRIVY_CONFIG" --json </dev/null \
   >"$LOG/trivy-cluster-other-setup.json" 2>"$LOG/trivy-cluster-other-setup.stderr" || die "cannot create comparison environment"
 export_setup_token "$LOG/trivy-cluster-other-setup.json" "$other_env" || die "cannot read comparison credential"
+# A real foreign ELF comes last; selection must keep the native build on both hosts.
+machine=$(inside "$server_a" uname -m) || die "cannot read agent architecture"
+worker_machine=$(inside "$server_b" uname -m) || die "cannot read worker architecture"
+[ -n "$machine" ] && [ "$worker_machine" = "$machine" ] || die "this cross-build fallback requires matching native hosts"
+case "$machine" in
+  x86_64) other_arch=arm64 ;;
+  aarch64|arm64) other_arch=amd64 ;;
+  *) die "unsupported fixture architecture" ;;
+esac
+build_home=$(getent passwd "$(id -u)" | cut -d: -f6) || die "cannot find build home"
+[ -n "$build_home" ] || die "empty build home"
+foreign="$TRIVY_PRIVATE/kedgr-$other_arch"
+(
+  cd "$SRC" || exit 1
+  HOME="$build_home" GOOS=linux GOARCH="$other_arch" CGO_ENABLED=0 "$GO" build -buildvcs=false \
+    -overlay "$TRIVY_PRIVATE/overlay.json" -o "$foreign" ./cmd/kedgr
+) >"$LOG/trivy-cross-build.log" 2>&1 || die "cannot cross-build the other Linux architecture"
+HOME="$build_home" "$GO" version -m "$foreign" >"$LOG/trivy-cross-build-metadata.log" || die "cannot inspect cross-build metadata"
+native_hash=$(sha256sum "$TRIVY_KEDGR") || die "cannot capture native setup hash"
+[[ "${native_hash%% *}" =~ ^[a-f0-9]{64}$ ]] || die "invalid native setup hash"
+for phase in mixed mixed-repeat; do
+  setup_cluster "$phase" --binary "$foreign" || die "repeated --binary setup failed with non-native build last"
+  jq -se '[.[].steps[] | select(.step == "binary")] | length == 2 and all(.status == "ok")' "$LOG/trivy-cluster-setup-$phase.json" >/dev/null || die "repeated --binary setup uploaded an already-current build"
+  for server in "$server_a" "$server_b"; do
+    installed_hash=$(inside "$server" sha256sum /usr/local/bin/kedgr) || die "cannot hash selected native build"
+    [ "${installed_hash%% *}" = "${native_hash%% *}" ] || die "repeated --binary selected the non-native build"
+  done
+done
+pass "repeated --binary selects native ELF with foreign build last and avoids repeat uploads"
+
+# Keep the same agent/project/network, but omit its registered worker from a private manifest.
+agent_only="$TRIVY_PRIVATE/agent-only"
+mkdir -p "$agent_only" || die "cannot create agent-only manifest directory"
+cat >"$agent_only/kedgr.yml" <<YML
+project: $PROJECT
+servers:
+  scanner:
+    ssh: ops@$server_a
+    address: $ip_a
+    agent: true
+apps:
+  local:
+    kind: image
+    image: $REG/e2e/web
+    placement:
+      server: scanner
+    roles:
+      main:
+        health:
+          test: ["CMD", "true"]
+          interval: 2s
+          timeout: 2s
+          start_period: 1s
+          retries: 3
+YML
+hosted=$(inside "$server_a" cat /etc/kedgr/agent.json) || die "cannot inspect hosted environments"
+jq -e --arg other "$other_env" '.environments | length == 2 and any(.environment == $other)' <<<"$hosted" >/dev/null || die "coverage fixture needs both hosted environments"
+for mode in live dry; do
+  dry_args=()
+  [ "$mode" != dry ] || dry_args=(--dry-run)
+  refuse_incomplete_settings "enable-$mode" --enable-trivy "${dry_args[@]}"
+  refuse_incomplete_settings "hour-$mode" --enable-trivy --trivy-hour 4 "${dry_args[@]}"
+  refuse_incomplete_settings "disable-$mode" --disable-trivy "${dry_args[@]}"
+done
+setup_cluster coverage-disabled --disable-trivy || die "full manifest disable failed"
+assert_cluster_hour null
+for mode in live dry; do
+  dry_args=()
+  [ "$mode" != dry ] || dry_args=(--dry-run)
+  refuse_incomplete_settings "repeated-disable-$mode" --disable-trivy "${dry_args[@]}"
+  refuse_incomplete_settings "first-enable-$mode" --enable-trivy "${dry_args[@]}"
+done
+setup_cluster coverage-hour --enable-trivy --trivy-hour 4 || die "full manifest hour change failed"
+assert_cluster_hour 4
+setup_cluster coverage-restored --enable-trivy --trivy-hour 2 || die "cannot restore controlled daily slot"
+assert_cluster_hour 2
+pass "incomplete manifests refuse explicit and repeated settings live and dry without configuration changes or downloads"
+
 ssh -S "$private/$server_a.ssh" -O forward -R "$TG_LISTEN:$TG_LISTEN" -R "$HOOK_LISTEN:$HOOK_LISTEN" "$server_a" || die "cannot forward receivers"
 config=$(inside "$server_a" cat /etc/kedgr/agent.json) || die "cannot read agent settings"
 inside "$server_a" systemctl stop kedgr.service || die "cannot stop agent before receiver configuration"

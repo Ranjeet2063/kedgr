@@ -1,16 +1,21 @@
 package cli
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"go/build"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 	_ "time/tzdata"
 
 	"kedgr/internal/agent"
@@ -42,6 +47,8 @@ func TestSetupTrivyUsageBeforeResolution(t *testing.T) {
 		args []string
 		want string
 	}{
+		{"empty first binary before manifest", []string{"-e", "p5", "--manifest-dir", t.TempDir(), "--binary", "", "--binary", "valid"}, "--binary requires a non-empty path"},
+		{"empty last binary before credentials", []string{"-e", "p5", "--host", "ops@s1", "--manifest-dir", singleDir, "--binary", "valid", "--binary", "", "--config", filepath.Join(t.TempDir(), "unreadable.json")}, "--binary requires a non-empty path"},
 		{"hour without enable", []string{"-e", "p5", "--host", "ops@s1", "--manifest-dir", singleDir, "--trivy-hour", "2"}, "--trivy-hour requires --enable-trivy"},
 		{"hour with disable", []string{"-e", "p5", "--host", "ops@s1", "--manifest-dir", singleDir, "--disable-trivy", "--trivy-hour", "2"}, "--trivy-hour requires --enable-trivy"},
 		{"enable and disable", []string{"-e", "p5", "--host", "ops@s1", "--manifest-dir", singleDir, "--enable-trivy", "--disable-trivy"}, "cannot combine --enable-trivy and --disable-trivy"},
@@ -296,10 +303,14 @@ func TestSetupTrivyUsesEachServersClock(t *testing.T) {
 		mgr.base.probe = replaceProbeLine(mgr.base.probe, "clock", instant+" +1000 AEST")
 		mgr.base.probe = replaceProbeLine(mgr.base.probe, "zone_name", "Australia/Brisbane")
 		mgr.base.probe = replaceProbeLine(mgr.base.probe, "trivy_sha", asset.BinarySHA256)
+		mgr.base.probe = replaceProbeLine(mgr.base.probe, "trivy_lib_stat", "0:0 755")
+		mgr.base.probe = replaceProbeLine(mgr.base.probe, "trivy_bin_stat", "0:0 755")
 		mgr.base.probe = replaceProbeLine(mgr.base.probe, "trivy_dir_stat", "kedgr:kedgr 700")
 		box.base.probe = replaceProbeLine(box.base.probe, "clock", instant+" -0500 EST")
 		box.base.probe = replaceProbeLine(box.base.probe, "zone_name", "America/New_York")
 		box.base.probe = replaceProbeLine(box.base.probe, "trivy_sha", asset.BinarySHA256)
+		box.base.probe = replaceProbeLine(box.base.probe, "trivy_lib_stat", "0:0 755")
+		box.base.probe = replaceProbeLine(box.base.probe, "trivy_bin_stat", "0:0 755")
 		box.base.probe = replaceProbeLine(box.base.probe, "node_trivy_dir_stat", "kedgr:kedgr 700")
 		return dir
 	}
@@ -354,6 +365,48 @@ func TestSetupTrivyUsesEachServersClock(t *testing.T) {
 	if api1Trivy.Status != setup.StatusWouldChange || !strings.Contains(api1Trivy.Detail, "Australia/Brisbane (+1000)") || !strings.Contains(api1Trivy.Detail, "2026-12-16 02:00 +1000 AEST") {
 		t.Errorf("api1 dry-run trivy = %+v", api1Trivy)
 	}
+
+	// A copied /etc/localtime on the worker: its own rules decide the next run across the spring change, not the
+	// offset date printed before it or the workstation's zone.
+	dir, mgr, box, _ = twoServerTrivyFixture(t, nil, nil)
+	springInstant := fmt.Sprint(time.Date(2026, 3, 8, 5, 0, 0, 0, time.UTC).Unix())
+	mgr.base.probe = replaceProbeLine(mgr.base.probe, "clock", springInstant+" +0000 UTC")
+	box.base.probe = replaceProbeLine(box.base.probe, "clock", springInstant+" -0500 EST")
+	box.base.probe = replaceProbeLine(box.base.probe, "zone_name", "")
+	box.base.probe = replaceProbeLine(box.base.probe, "zone_tzif", newYorkTZif(t))
+	code, out, errout = runSetupCtx(t.Context(), "-e", "p5", "--manifest-dir", dir, "--enable-trivy", "--trivy-hour", "2", "--dry-run", "--json")
+	if code != 0 || errout != "" {
+		t.Fatalf("copied zone exit %d stderr %q\n%s", code, errout, out)
+	}
+	reports = decodeSetupReports(t, out)
+	if got, want := findTrivyReportStep(t, reports[1], "trivy").Detail, "daily at 02:00 localtime (-0400), next 2026-03-09 02:00 -0400 EDT"; !strings.Contains(got, want) {
+		t.Errorf("api1 copied zone trivy detail = %q, want %q", got, want)
+	}
+	if got, want := findTrivyReportStep(t, reports[0], "trivy").Detail, "daily at 02:00 UTC (+0000), next 2026-03-09 02:00 +0000 UTC"; !strings.Contains(got, want) {
+		t.Errorf("pg trivy detail = %q, want %q", got, want)
+	}
+}
+
+func TestNewYorkTZifDoesNotRunGo(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	if f := setup.ParseFacts("zone_tzif=" + newYorkTZif(t)); f.ZoneLocation == nil {
+		t.Fatal("zone fixture supplied no valid rules without the go command")
+	}
+}
+
+// newYorkTZif is the zone_tzif probe value for the Go distribution's America/New_York.
+func newYorkTZif(t *testing.T) string {
+	t.Helper()
+	zr, err := zip.OpenReader(filepath.Join(build.Default.GOROOT, "lib", "time", "zoneinfo.zip"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zr.Close()
+	data, err := fs.ReadFile(zr, "America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprintf("%d %s", len(data), base64.StdEncoding.EncodeToString(data))
 }
 
 func TestNewNodeInheritsEnabledScanner(t *testing.T) {
@@ -363,6 +416,7 @@ func TestNewNodeInheritsEnabledScanner(t *testing.T) {
 
 	pgBase := installedManagerBox(t, "ops@pg", "172.31.250.10")
 	pgBase.config = withAgentTrivy(t, pgBase.config, 5)
+	pgBase.serverIDsResult = &setup.Result{Code: 2, Stderr: []byte("agent requires --config\n")}
 	mgr := &nodeFakeHost{
 		joinFakeHost:   &joinFakeHost{base: pgBase, isManager: true, fake: fake, nodeID: "nodepg0000000000000000001"},
 		registerDigest: testNodeNewDigest,
@@ -409,6 +463,10 @@ func TestNewNodeInheritsEnabledScanner(t *testing.T) {
 	if cfg.Server != "api1" || cfg.Trivy == nil || cfg.Trivy.Hour != 5 {
 		t.Fatalf("node.json = %+v, want server=api1 trivy.hour=5", cfg)
 	}
+	if scriptIndex(rec["ops@pg"].scripts, " agent server-ids") >= 0 {
+		t.Error("node-only inheritance required registration inventory")
+	}
+
 }
 
 func TestNodeSettingsOnlyChangeRestartsWithoutRegistration(t *testing.T) {
@@ -420,6 +478,8 @@ func TestNodeSettingsOnlyChangeRestartsWithoutRegistration(t *testing.T) {
 	dir, mgr, box, rec := twoServerTrivyFixture(t, &trivy.Config{Hour: 3}, nil)
 	box.nodeConfig = fmt.Sprintf(`{"listen":"172.31.250.11:7711","docker_socket":"/run/custom-docker.sock","token_digest":%q,"compose_command":["podman","compose"],"server":"api1"}`+"\n", testNodeDigest)
 	box.base.probe = replaceProbeLine(box.base.probe, "trivy_sha", asset.BinarySHA256)
+	box.base.probe = replaceProbeLine(box.base.probe, "trivy_lib_stat", "0:0 755")
+	box.base.probe = replaceProbeLine(box.base.probe, "trivy_bin_stat", "0:0 755")
 	box.base.probe = replaceProbeLine(box.base.probe, "node_trivy_dir_stat", "kedgr:kedgr 700")
 
 	code, out, errout := runSetupCtx(t.Context(), "-e", "p5", "--server", "api1", "--manifest-dir", dir, "--json")
@@ -552,8 +612,12 @@ func TestSetupTrivyDryRunCarriesDesiredAgentSetting(t *testing.T) {
 		}
 		dir, mgr, box, rec := twoServerTrivyFixture(t, &trivy.Config{Hour: 4}, &trivy.Config{Hour: 4})
 		mgr.base.probe = replaceProbeLine(mgr.base.probe, "trivy_sha", asset.BinarySHA256)
+		mgr.base.probe = replaceProbeLine(mgr.base.probe, "trivy_lib_stat", "0:0 755")
+		mgr.base.probe = replaceProbeLine(mgr.base.probe, "trivy_bin_stat", "0:0 755")
 		mgr.base.probe = replaceProbeLine(mgr.base.probe, "trivy_dir_stat", "kedgr:kedgr 700")
 		box.base.probe = replaceProbeLine(box.base.probe, "trivy_sha", asset.BinarySHA256)
+		box.base.probe = replaceProbeLine(box.base.probe, "trivy_lib_stat", "0:0 755")
+		box.base.probe = replaceProbeLine(box.base.probe, "trivy_bin_stat", "0:0 755")
 		box.base.probe = replaceProbeLine(box.base.probe, "node_trivy_dir_stat", "kedgr:kedgr 700")
 		origAgentCfg := mgr.base.config
 		origNodeCfg := box.nodeConfig

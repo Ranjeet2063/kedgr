@@ -41,22 +41,24 @@ const requestedNetwork = "__requested_network__"
 
 // setupServer is a Runner for a server that is already set up, or lacks Docker or the agent.
 type setupServer struct {
-	key           []byte
-	keyAnswer     func(context.Context, []byte) (setup.Result, error)
-	labelAnswer   func(context.Context, []byte) (setup.Result, error)
-	probe         string
-	config        string // what reading the agent's configuration returns
-	onConfig      func()
-	handoffState  []byte // the installed moved state
-	stagedConfig  string // written to agent.json.new, promoted on activation
-	nodeConfig    string // what reading /etc/kedgr/node.json returns
-	nodeInstalled bool
-	nodes         []string
-	scripts       []string
-	stdins        [][]byte
-	target        string
-	waits         []int // exit codes of the restart-and-wait scripts
-	pendingRotate map[string]bool
+	serverIDsResult *setup.Result
+	serverIDsErr    error
+	key             []byte
+	keyAnswer       func(context.Context, []byte) (setup.Result, error)
+	labelAnswer     func(context.Context, []byte) (setup.Result, error)
+	probe           string
+	config          string // what reading the agent's configuration returns
+	onConfig        func()
+	handoffState    []byte // the installed moved state
+	stagedConfig    string // written to agent.json.new, promoted on activation
+	nodeConfig      string // what reading /etc/kedgr/node.json returns
+	nodeInstalled   bool
+	nodes           []string
+	scripts         []string
+	stdins          [][]byte
+	target          string
+	waits           []int // exit codes of the restart-and-wait scripts
+	pendingRotate   map[string]bool
 	// probes, when set, are the probe's answers in turn: the server changes as setup changes it. The last one repeats.
 	probes     []string
 	probeReads int
@@ -82,6 +84,11 @@ func (s *setupServer) Run(ctx context.Context, script string, stdin io.Reader) (
 	}
 	s.stdins = append(s.stdins, in)
 	switch {
+	case strings.Contains(script, " agent server-ids"):
+		if s.serverIDsResult != nil {
+			return *s.serverIDsResult, s.serverIDsErr
+		}
+		return setup.Result{Stdout: []byte("[]\n")}, s.serverIDsErr
 	case strings.Contains(script, "# record pending join token rotation"):
 		if s.pendingRotate == nil {
 			s.pendingRotate = map[string]bool{}
@@ -371,18 +378,23 @@ func TestSetupUsageErrors(t *testing.T) {
 	made := withSetupRunner(t, &setupServer{})
 	empty := t.TempDir()
 	tests := map[string][]string{
-		"no environment":         {"--host", "ops@s1", "--listen", "10.0.0.1:7710", "--network", "n"},
-		"bad environment":        {"-e", "Prod", "--host", "ops@s1", "--listen", "10.0.0.1:7710", "--network", "n"},
-		"neither host nor local": {"-e", "p5", "--listen", "10.0.0.1:7710", "--network", "n"},
-		"both host and local":    {"-e", "p5", "--host", "ops@s1", "--local", "--listen", "10.0.0.1:7710", "--network", "n"},
-		"host as an option":      {"-e", "p5", "--host", "-oProxyCommand=x", "--listen", "10.0.0.1:7710", "--network", "n"},
-		"host with a space":      {"-e", "p5", "--host", "ops@s1 id", "--listen", "10.0.0.1:7710", "--network", "n"},
-		"wildcard listen":        {"-e", "p5", "--host", "ops@s1", "--listen", "0.0.0.0:7710", "--network", "n"},
-		"listen without port":    {"-e", "p5", "--host", "ops@s1", "--listen", "10.0.0.1", "--network", "n"},
-		"no network":             {"-e", "p5", "--host", "ops@s1", "--listen", "10.0.0.1:7710"},
-		"bad network":            {"-e", "p5", "--project", "shop", "--host", "ops@s1", "--listen", "10.0.0.1:7710", "--network", "Bad Net"},
-		"unknown flag":           {"-e", "p5", "--host", "ops@s1", "--listen", "10.0.0.1:7710", "--network", "n", "--force"},
-		"positional":             {"-e", "p5", "--host", "ops@s1", "--listen", "10.0.0.1:7710", "--network", "n", "extra"},
+		"empty binary":                {"-e", "p5", "--project", "shop", "--host", "ops@s1", "--listen", "172.31.250.10:7710", "--binary", ""},
+		"empty first binary":          {"-e", "p5", "--project", "shop", "--host", "ops@s1", "--listen", "172.31.250.10:7710", "--binary", "", "--binary", "valid"},
+		"repeated binary with remove": {"-e", "p5", "--remove", "--binary", "one", "--binary", "two"},
+		"repeated binary with leave":  {"-e", "p5", "--leave", "--binary", "one", "--binary", "two"},
+		"repeated binary with secret": {"-e", "p5", "--cluster-secret", "HOOK", "--binary", "one", "--binary", "two"},
+		"no environment":              {"--host", "ops@s1", "--listen", "10.0.0.1:7710", "--network", "n"},
+		"bad environment":             {"-e", "Prod", "--host", "ops@s1", "--listen", "10.0.0.1:7710", "--network", "n"},
+		"neither host nor local":      {"-e", "p5", "--listen", "10.0.0.1:7710", "--network", "n"},
+		"both host and local":         {"-e", "p5", "--host", "ops@s1", "--local", "--listen", "10.0.0.1:7710", "--network", "n"},
+		"host as an option":           {"-e", "p5", "--host", "-oProxyCommand=x", "--listen", "10.0.0.1:7710", "--network", "n"},
+		"host with a space":           {"-e", "p5", "--host", "ops@s1 id", "--listen", "10.0.0.1:7710", "--network", "n"},
+		"wildcard listen":             {"-e", "p5", "--host", "ops@s1", "--listen", "0.0.0.0:7710", "--network", "n"},
+		"listen without port":         {"-e", "p5", "--host", "ops@s1", "--listen", "10.0.0.1", "--network", "n"},
+		"no network":                  {"-e", "p5", "--host", "ops@s1", "--listen", "10.0.0.1:7710"},
+		"bad network":                 {"-e", "p5", "--project", "shop", "--host", "ops@s1", "--listen", "10.0.0.1:7710", "--network", "Bad Net"},
+		"unknown flag":                {"-e", "p5", "--host", "ops@s1", "--listen", "10.0.0.1:7710", "--network", "n", "--force"},
+		"positional":                  {"-e", "p5", "--host", "ops@s1", "--listen", "10.0.0.1:7710", "--network", "n", "extra"},
 	}
 	for name, args := range tests {
 		t.Run(name, func(t *testing.T) {

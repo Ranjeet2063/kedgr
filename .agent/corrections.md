@@ -615,6 +615,13 @@
 - Enforced by: TestRecordRejectsImpossibleClaimOffsets and TestWorkerRejectsImpossibleClaimOffsetsAtAdmission in internal/trivyscan.
 - Proven: All four impossible-offset cases were accepted and suppressed the next legitimate slot before the fix. The skip-raw-claim-grammar-check mutation restores both failures; valid offsets and legitimate future claims remain accepted and excluded appropriately.
 - Existing violations: 1 record claim boundary fixed; 0 baselined. Report, inventory and checkpoint timestamps already use the checker.
+## 2026-12-16: Compare database content without WAL read marks
+
+- Rule: In live SQLite read-only tests, compare the database and WAL content and ownership evidence while excluding state.db-shm, because readers update the WAL index's read marks by design and SHM holds no database content.
+- Level: 2. SQLite's live file behavior needs a runtime assertion; the shared snapshot helper defines the compared evidence.
+- Enforced by: registrationStateContents and TestRegisteredNodeIDsWhileOwned.
+- Proven: The original full-directory assertion failed on state.db-shm. The corrected preflight passes while checking database, WAL and ownership bytes and the held owning lock.
+- Existing violations: 1 fixed, 0 baselined. Other all-file comparisons inspected use stopped/killed-writer fixtures and remain unchanged.
 - Follow-up: none.
 ## 2026-12-16: Fail before waiting on a held mutex in synctest
 - Rule: In a synctest fixture that deliberately overlaps operations, check a potentially held mutex with TryLock before entering a path that waits on it, because a mutex wait is not durably blocked and prevents the virtual watchdog from advancing.
@@ -623,3 +630,54 @@
 - Proven: Holding claimsMu across remote collection fails the precheck with "collector held ownership lock during remote exchange" instead of hanging the bubble. Slice 9 uses loaded scanner records and synchronous decoder requests rather than new worker gates.
 - Existing violations: The overlapping ownership fixture already contains the precheck; 0 new deliberately held mutex waits added. Other fixture locks only protect short state copies.
 - Follow-up: none within slices 9 and 10.
+
+## 2026-12-16: Accept unpadded octal stat modes
+
+- Rule: In setup metadata, accept one to four octal mode digits because GNU stat omits leading zeroes.
+- Level: 2. The observation format needs behavioral regression cases, not a new type.
+- Enforced by: TestTrivyRepairsMatchingInstallation restrictive file and directory cases for 0, 77 and 700, on agent/node and live/dry runs.
+- Proven: The new cases failed with unverifiable metadata; restoring the three-digit minimum reproduces those failures.
+- Existing violations: 1 fixed, 0 baselined; no other three-digit octal matchers in internal/setup.
+- Follow-up: none.
+## 2026-12-16: Exercise the production registration reader
+
+- Rule: Registration-reader invariants call RegisteredNodeIDs because a duplicate query can stay green when production stops reading.
+- Level: 1. Delete the duplicate implementation and colocate its shared snapshot helper with the production-reader test.
+- Enforced by: TestRegisteredNodeIDsWhileOwned database/WAL/ownership bytes and held-lock assertions.
+- Proven: An empty-result production mutation passed the duplicate preflight and failed the production-reader test; it still fails after removing the duplicate.
+- Existing violations: 1 duplicate query removed, 0 baselined; other read-only reader tests call their production readers.
+- Follow-up: none.
+
+## 2026-12-16: Verify scanner setup metadata through real SSH
+
+- Rule: Scanner setup repair scenarios check numeric metadata, unchanged bytes and download counts, convergence and symlink refusal because matching hashes alone hide unusable installations.
+- Level: 2. Real setup behavior needs runtime scenarios rather than a structural guard.
+- Enforced by: 116-trivy agent repair and symlink phases; 117-trivy-cluster worker node-only repair phase.
+- Proven: The skip-metadata-repair mutation fails the new agent and worker phases on lane c; the link-following probe mutation passes real repair, then fails the symlink refusal on lane c.
+- Existing violations: 2 scenario coverage gaps fixed, 0 baselined.
+- Follow-up: none.
+## 2026-12-16: Exercise complete Trivy setup target coverage
+
+- Rule: Cluster setup scenarios prove repeated ELF selection and authoritative registration coverage because agent-only success can leave an omitted worker unchanged.
+- Level: 2. The installed-binary and remote-state contracts need real setup runs.
+- Enforced by: 117-trivy-cluster repeated native/foreign ELF setup and live/dry incomplete-manifest checks with configuration hashes and download counters.
+- Proven: Restoring scalar --binary selection fails the foreign-last setup on lane c. Skipping registration coverage passes native ELF selection, then fails the agent-only enable refusal on lane c.
+- Existing violations: 2 scenario coverage gaps fixed, 0 baselined.
+- Follow-up: none.
+## 2026-12-16: Run Linux probe commands only on Linux
+
+- Rule: Tests executing Linux server probe fragments run only on Linux because BSD stat does not accept GNU stat's -c formatting option.
+- Level: 2. The runtime platform guard keeps the Linux assertions intact and avoids unsupported host-tool execution on macOS.
+- Enforced by: TestProbeCopiesBoundedLocaltime, matching the metadata probe test's platform boundary.
+- Proven: A BSD-compatible stat rejection reproduces the empty-rules failure; Linux runs every original assertion, and an emulated Darwin guard skips before executing the fragment.
+- Existing violations: 1 Linux-only probe execution test fixed, 0 baselined. Portable shell-fragment tests keep their existing host coverage.
+- Follow-up: macOS CI confirms the platform skip.
+
+## 2026-12-16: Read timezone fixtures without launching Go
+
+- Rule: TZif fixtures read the running toolchain's archive directly because go env can leave a telemetry sidecar writing into a test's isolated HOME after the parent command exits.
+- Level: 1. Remove both unnecessary Go command launches; no subprocess or descendant remains for these helpers to join.
+- Enforced by: TestNewYorkTZifDoesNotRunGo and TestGoZoneTZifDoesNotRunGo, with Go absent from PATH.
+- Proven: Both tests failed with the original launcher, pass with build.Default.GOROOT, and fail when the launcher is restored. A Linux strace records the parent exiting before the sidecar creates telemetry/upload under the isolated config directory.
+- Existing violations: 2 fixture launches removed, 0 baselined; these were the only go env GOROOT test-helper commands found under internal.
+- Follow-up: macOS CI confirms the cleanup failure is resolved.
