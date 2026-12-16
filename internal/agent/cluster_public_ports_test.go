@@ -35,13 +35,6 @@ func (h *acceptanceHost) PublishedPorts(context.Context) ([]engine.PublishedPort
 	return h.ports, h.err
 }
 
-type stalledPortsHost struct{ doctorServerHost }
-
-func (stalledPortsHost) PublishedPorts(ctx context.Context) ([]engine.PublishedPort, error) {
-	<-ctx.Done()
-	return nil, ctx.Err()
-}
-
 func TestPublicPortsPreservesListenerEvidenceAfterDockerTimeout(t *testing.T) {
 	for _, accepted := range []bool{false, true} {
 		name := "unaccepted"
@@ -52,7 +45,7 @@ func TestPublicPortsPreservesListenerEvidenceAfterDockerTimeout(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				setHostFiles(t, map[string]string{"proc/net/tcp": acceptedListener})
 				sh, f, ids, readers := clusterRouteFile(t)
-				hs, err := engine.HostsOf("box", map[string]engine.Host{"box": stalledPortsHost{}})
+				hs, err := engine.HostsOf("box", map[string]engine.Host{"box": doctorServerHost{portsDelay: 2 * hostDoctorTimeout}})
 				if err != nil {
 					t.Fatal(err)
 				}
