@@ -194,7 +194,9 @@ func TestMergeCriticalWinsAndFindingsChangeAtSameSeverity(t *testing.T) {
 
 	// Conflicting severity for the same finding key across two servers, plus a separate HIGH.
 	sameKeyHigh := Finding{Advisory: "CVE-2026-2001", Package: "lib", Installed: "1.0", Fixed: "1.2", Severity: "HIGH"}
-	sameKeyCrit := Finding{Advisory: "CVE-2026-2001", Package: "lib", Installed: "1.0", Fixed: "1.3", Severity: "CRITICAL"}
+	sameKeyCrit := Finding{Advisory: "CVE-2026-2001", Package: "lib", Installed: "1.0", Fixed: "1.2", Severity: "CRITICAL"}
+	differentFixCrit := sameKeyCrit
+	differentFixCrit.Fixed = "1.3"
 	otherHigh := highFinding("CVE-2026-2002", "8.2.0")
 
 	cp, err := Merge(Checkpoint{}, Evidence{
@@ -211,6 +213,7 @@ func TestMergeCriticalWinsAndFindingsChangeAtSameSeverity(t *testing.T) {
 				Report:    makeReport("beta", "node-b", t1, t1.Add(3*time.Minute), t2, Succeeded, "", []Image{{ID: img, Owners: []Workload{w}, Findings: []Finding{sameKeyCrit}}}),
 				Inventory: makeInventory("beta", "node-b", now1, RunningPair{Workload: w, ImageID: img}),
 			},
+			{Server: "gamma", NodeID: "node-c", Report: makeReport("gamma", "node-c", t1, t1.Add(3*time.Minute), t2, Succeeded, "", []Image{{ID: img, Owners: []Workload{w}, Findings: []Finding{differentFixCrit}}}), Inventory: makeInventory("gamma", "node-c", now1, RunningPair{Workload: w, ImageID: img})},
 		},
 		Owners:            owners,
 		OwnershipComplete: true,
@@ -223,7 +226,8 @@ func TestMergeCriticalWinsAndFindingsChangeAtSameSeverity(t *testing.T) {
 		t.Fatalf("a1 = %+v (sev=%q), want complete critical", a1, a1.Severity())
 	}
 	want1 := []Affected{
-		{ImageID: img, Finding: Finding{Advisory: "CVE-2026-2001", Package: "lib", Installed: "1.0", Fixed: "1.2, 1.3", Severity: "CRITICAL"}, Servers: []string{"alpha", "beta"}},
+		{ImageID: img, Finding: Finding{Advisory: "CVE-2026-2001", Package: "lib", Installed: "1.0", Fixed: "1.2", Severity: "CRITICAL"}, Servers: []string{"alpha", "beta"}},
+		{ImageID: img, Finding: differentFixCrit, Servers: []string{"gamma"}},
 		{ImageID: img, Finding: otherHigh, Servers: []string{"alpha"}},
 	}
 	if !reflect.DeepEqual(a1.Findings, want1) {
@@ -2898,5 +2902,121 @@ func TestMergeAwaitingFirstReportDistinguishesEvidenceFromSeeds(t *testing.T) {
 				t.Error("pending dropped freshness barrier")
 			}
 		})
+	}
+}
+
+func TestMergeScheduleChangeDoesNotRewriteScanIdentity(t *testing.T) {
+	w := mergeWorkload("prod", "web", "app")
+	r := makeReport("alpha", "node-a", testNow.Add(-time.Hour), testNow, testNow.Add(time.Hour), Succeeded, "", []Image{{ID: imageID(1), Owners: []Workload{w}, Findings: []Finding{critFinding("CVE-2026-1001")}}})
+	cp := mergeReportCheckpoint(t, Checkpoint{}, r, testNow)
+	original, assessment, hash := cp.Contributions[0].Report, cp.Assessments[0], cp.Coverage[0].ReportHash
+	r.ScheduledNext = testNow.Add(48 * time.Hour)
+	for i := 0; i < 2; i++ {
+		cp = mergeReportCheckpoint(t, cp, r, testNow.Add(2*time.Hour))
+		cov := cp.Coverage[0]
+		if cov.Status != Succeeded || !cov.Next.Equal(r.ScheduledNext) || cov.ReportHash != hash {
+			t.Fatalf("schedule refresh %d: %+v", i, cov)
+		}
+		saved := cp.Contributions[0].Report
+		if !saved.ScheduledNext.Equal(r.ScheduledNext) {
+			t.Fatalf("contribution lost revised schedule: %+v", saved)
+		}
+		saved.ScheduledNext = time.Time{}
+		if !reflect.DeepEqual(saved, original) || !reflect.DeepEqual(cp.Assessments[0], assessment) {
+			t.Fatalf("schedule rewrote scan evidence: %+v; %+v", saved, cp.Assessments[0])
+		}
+		var err error
+		cp, err = DecodeCheckpoint(encoded(t, cp), testNow.Add(2*time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Older checkpoints can retain only the successful contribution's schedule.
+	legacy := cp
+	legacy.Coverage = []Coverage{}
+	offline, err := Merge(legacy, Evidence{Servers: []Observation{{Server: r.Server, NodeID: r.NodeID, Reason: "disconnected"}}, Owners: []Owner{imageOwner(w, "svc-web", "shop-prod-web-app")}}, testNow.Add(2*time.Hour))
+	if err != nil || !offline.Coverage[0].Next.Equal(r.ScheduledNext) {
+		t.Fatalf("contribution schedule fallback: %+v, %v", offline.Coverage, err)
+	}
+	legacy = cp
+	legacy.Coverage = append([]Coverage(nil), cp.Coverage...)
+	legacy.Coverage[0].Slot, legacy.Coverage[0].Status, legacy.Coverage[0].ObservedStatus, legacy.Coverage[0].ReportHash = time.Time{}, Running, Running, ""
+	legacy.Coverage[0].Next = r.ScheduledNext.Add(24 * time.Hour)
+	restored, err := DecodeCheckpoint(encoded(t, legacy), r.ScheduledNext.Add(time.Minute))
+	if err != nil || !restored.Coverage[0].Slot.Equal(r.ScheduledNext) {
+		t.Fatalf("revised schedule upgrade: %+v, %v", restored.Coverage, err)
+	}
+	for _, change := range []string{"next", "findings"} {
+		changed := cloneReport(*r)
+		if change == "next" {
+			changed.Next = changed.Next.Add(time.Hour)
+		} else {
+			changed.Images[0].Findings[0].Fixed = "9.9"
+		}
+		rejected := mergeReportCheckpoint(t, cp, &changed, testNow.Add(2*time.Hour))
+		if rejected.Coverage[0].Reason != "conflicting report" {
+			t.Fatalf("accepted changed %s: %+v", change, rejected.Coverage[0])
+		}
+	}
+}
+
+func TestMergeDeduplicatedDetailPreservesImageCoverage(t *testing.T) {
+	w := mergeWorkload("prod", "web", "app")
+	now := testNow
+	slot := now.Add(-time.Hour)
+	f := critFinding("CVE-2026-1603")
+	a := makeReport("alpha", "node-a", slot, slot.Add(time.Minute), slot.Add(24*time.Hour), Succeeded, "", []Image{{ID: imageID(1), Owners: []Workload{w}, Findings: []Finding{f}}})
+	b := makeReport("beta", "node-b", slot, slot.Add(time.Minute), slot.Add(24*time.Hour), Succeeded, "", []Image{{ID: imageID(2), Owners: []Workload{w}, Findings: []Finding{f}}})
+	ev := Evidence{Servers: []Observation{{Server: a.Server, NodeID: a.NodeID, Report: a, Inventory: makeInventory(a.Server, a.NodeID, now, RunningPair{Workload: w, ImageID: imageID(1)})}, {Server: b.Server, NodeID: b.NodeID, Report: b, Inventory: makeInventory(b.Server, b.NodeID, now, RunningPair{Workload: w, ImageID: imageID(2)})}}, Owners: []Owner{imageOwner(w, "svc-web", "shop-prod-web-app")}, OwnershipComplete: true}
+	cp, err := Merge(Checkpoint{}, ev, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial := findAssessment(t, cp, w)
+	if len(initial.Findings) != 2 || initial.Findings[0].ImageID != imageID(1) || initial.Findings[1].ImageID != imageID(2) {
+		t.Fatalf("projection collapsed image coverage: %+v", initial)
+	}
+	if detail := Detail(initial.Findings, false); !strings.HasPrefix(detail, "1 critical, 0 high") || strings.Count(detail, f.Advisory) != 1 || !strings.Contains(detail, "alpha, beta") {
+		t.Fatalf("image-specific evidence rendered twice: %q", detail)
+	}
+	// Different fixes on one image are distinct assessment rows, including after decoding.
+	splitEv := ev
+	splitEv.Servers = slices.Clone(ev.Servers)
+	changed := cloneReport(*b)
+	changed.Images[0].ID = imageID(1)
+	changed.Images[0].Findings[0].Fixed = "9.9"
+	splitEv.Servers[1].Report = &changed
+	splitEv.Servers[1].Inventory = makeInventory(b.Server, b.NodeID, now, RunningPair{Workload: w, ImageID: imageID(1)})
+	split, err := Merge(Checkpoint{}, splitEv, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows := findAssessment(t, split, w).Findings; len(rows) != 2 || rows[0].Finding.Fixed == rows[1].Finding.Fixed {
+		t.Fatalf("different fixes were synthesized: %+v", rows)
+	}
+	if _, err := DecodeCheckpoint(encoded(t, split), now); err != nil {
+		t.Fatalf("checkpoint refused distinct fixes on one image: %v", err)
+	}
+	legacy := cp
+	legacy.Assessments = []Assessment{cloneAssessment(initial)}
+	legacy.Assessments[0].Findings = legacy.Assessments[0].Findings[:1]
+	legacy.Assessments[0].Findings[0].Finding.Fixed = "2, 3"
+	if _, err := DecodeCheckpoint(encoded(t, legacy), now); err != nil {
+		t.Fatalf("legacy combined fix rejected: %v", err)
+	}
+	ev.Servers[1].Inventory = makeInventory(b.Server, b.NodeID, now, RunningPair{Workload: w, ImageID: imageID(3)})
+	for i := 0; i < 2; i++ {
+		cp, err = Merge(cp, ev, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := findAssessment(t, cp, w)
+		if got.Complete || !slices.Equal(got.PendingIDs, []string{imageID(3)}) || got.Retained == nil || !slices.Equal(got.Retained.ImageIDs, []string{imageID(2)}) || len(got.Findings) != 1 || got.Findings[0].ImageID != imageID(1) {
+			t.Fatalf("replacement after restart %d lost image identity: %+v", i, got)
+		}
+		cp, err = DecodeCheckpoint(encoded(t, cp), now)
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 }

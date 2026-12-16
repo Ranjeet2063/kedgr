@@ -13,7 +13,49 @@ TWO_SERVERS_NAME=trivy-cluster
 export HOME="$FS_HOME"
 . "$REPO/test/e2e/trivy.sh"
 TRIVY_LABEL=117-trivy-cluster
-trivy_begin || die "cannot prepare scanner fixture"
+trivy_monitor_overlay() {
+  # Only this fixture records completed Trivy monitor runs; production stays unchanged.
+  python3 - "$@" <<'PYMONITOR' || return 1
+import json
+from pathlib import Path
+import sys
+src, dest = map(Path, sys.argv[1:])
+source = src / "internal/monitor/monitor.go"
+text = source.read_text(encoding="utf-8")
+changes = {
+    '"errors"': '"encoding/json"\n\t"errors"\n\t"os"\n\t"strings"',
+    '"kedgr/internal/state"': '"kedgr/internal/state"\n\t"kedgr/internal/trivy"',
+    '\tres := m.execute(ctx, check)': '''\tvar evaluatedAt time.Time
+\tif strings.HasPrefix(t.name, "trivy:") {
+\t\tevaluatedAt = trivy.Now()
+\t}
+\tres := m.execute(ctx, check)''',
+    '\t\tm.notify(ctx, t, now)\n': '''\t\tm.notify(ctx, t, now)
+\t\tif !evaluatedAt.IsZero() {
+\t\t\tf, err := os.OpenFile("/var/lib/kedgr-faketrivy/monitor.jsonl", os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
+\t\t\tif err != nil { panic(err) }
+\t\t\terr = json.NewEncoder(f).Encode(map[string]string{
+\t\t\t\t"name": t.name, "at": evaluatedAt.UTC().Format(time.RFC3339),
+\t\t\t\t"state": res.State, "detail": res.Detail,
+\t\t\t})
+\t\t\tcloseErr := f.Close()
+\t\t\tif err != nil { panic(err) }
+\t\t\tif closeErr != nil { panic(closeErr) }
+\t\t}
+''',
+}
+for before, after in changes.items():
+    assert text.count(before) == 1, before
+    text = text.replace(before, after)
+target = dest / "monitor.go"
+target.write_text(text, encoding="utf-8")
+path = dest / "overlay.json"
+overlay = json.loads(path.read_text(encoding="utf-8"))
+overlay["Replace"][str(source)] = str(target)
+path.write_text(json.dumps(overlay), encoding="utf-8")
+PYMONITOR
+}
+trivy_begin trivy_monitor_overlay || die "cannot prepare scanner fixture"
 TRIVY_STARTED=$scenario_started
 start_server "$server_b" || die "cannot start worker fixture"
 ip_a=$(bash "$fixture" ip "$server_a") || die "cannot read scanner address"
@@ -187,6 +229,34 @@ assert_cluster_hour() {
   done
 }
 
+trivy_health_deliveries() {
+  local requests messages web tg
+  requests=$(hook_requests) || return 1
+  messages=$(tg_messages) || return 1
+  web=$(jq -er --arg path "/trivy-server/$PROJECT/$ENVN" '[.[] | select(.method == "POST" and .path == $path) | .body | fromjson | select(.kind == "check" and (.name == "trivy:scanner" or .name == "trivy:worker"))] | length' <<<"$requests") || return 1
+  tg=$(jq -er '[.[] | select(.text | contains("trivy:scanner") or contains("trivy:worker"))] | length' <<<"$messages") || return 1
+  printf '%s %s\n' "$web" "$tg"
+}
+trivy_health_evaluated_after() {
+  local events completed
+  events=$(inside "$server_a" cat /var/lib/kedgr-faketrivy/monitor.jsonl) || return 1
+  completed=$(jq -sce --arg after "$1" '[.[] | select(.at > $after and (.name == "trivy:scanner" or .name == "trivy:worker"))] | group_by(.name) | map(last) | select(length == 2)' <<<"$events") || return 1
+  printf '%s\n' "$completed" >"$LOG/trivy-schedule-old-deadline-evaluations.json"
+}
+next_eleven_slot() {
+  local now
+  now=$(curl --noproxy '*' -fsS "$TRIVY_CLOCK_URL/now") || return 1
+  [ -n "$now" ] || return 1
+  python3 - "$now" <<'PYTIME'
+from datetime import datetime, timedelta
+import sys
+now = datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00"))
+at = now.replace(hour=11, minute=0, second=0, microsecond=0)
+if at <= now:
+    at += timedelta(days=1)
+print(at.isoformat().replace("+00:00", "Z"))
+PYTIME
+}
 # Both machines use the same pinned archive and controlled clock via real SSH setup.
 setup_cluster off || die "initial two-server setup failed"
 
@@ -342,6 +412,22 @@ inside "$server_a" systemctl start kedgr.service || die "cannot start agent"
 wait_trivy_state 'agent API' trivy_cli checks --json || die "agent did not start"
 trivy_cli secret set TELEGRAM_BOT_TOKEN <"$RUN/tg-token" >/dev/null || die "cannot set Telegram secret"
 printf '%s' "http://$HOOK_LISTEN/trivy/$PROJECT/$ENVN" | trivy_cli secret set ALERT_WEBHOOK_URL >/dev/null || die "cannot set webhook secret"
+# Use real cluster channels so the schedule phase can detect false scanner alerts.
+scanner_setup=("$TRIVY_KEDGR" setup -e "$ENVN" --server scanner --binary "$TRIVY_KEDGR" --no-install-docker --manifest-dir "$TRIVY_MANIFEST" --config "$TRIVY_CONFIG" --json)
+scanner_secret_setup=("$TRIVY_KEDGR" setup -e "$ENVN" --server scanner --manifest-dir "$TRIVY_MANIFEST" --json)
+printf '%s' "http://$HOOK_LISTEN/trivy-server/$PROJECT/$ENVN" | "${scanner_secret_setup[@]}" --cluster-secret TRIVY_SERVER_HOOK >"$LOG/trivy-server-hook.json" 2>"$LOG/trivy-server-hook.stderr" || die "cannot set cluster webhook secret"
+"${scanner_secret_setup[@]}" --cluster-secret TRIVY_SERVER_TG <"$RUN/tg-token" >"$LOG/trivy-server-tg.json" 2>"$LOG/trivy-server-tg.stderr" || die "cannot set cluster Telegram secret"
+for file in "$LOG/trivy-server-hook.json" "$LOG/trivy-server-tg.json"; do jq -e '.ok' "$file" >/dev/null || die "cluster secret setup did not finish"; done
+cat >"$private/trivy-cluster-alerts.yml" <<YML
+reminder: 0s
+telegram:
+  bot_token_secret: TRIVY_SERVER_TG
+  chat_id: "1"
+webhook:
+  url_secret: TRIVY_SERVER_HOOK
+YML
+"${scanner_setup[@]}" --cluster-alerts "$private/trivy-cluster-alerts.yml" </dev/null >"$LOG/trivy-server-alerts.json" 2>"$LOG/trivy-server-alerts.stderr" || die "cannot configure cluster scanner channels"
+jq -e '.ok' "$LOG/trivy-server-alerts.json" >/dev/null || die "cluster channel setup did not finish"
 pass "step 1: real SSH setup enabled verified scanners on agent and worker"
 
 trivy_deploy web "$WEB_V1_DIGEST" || die "global web deployment failed"
@@ -443,6 +529,148 @@ for name in web/main side/svc local/main; do
 done
 other_environment_isolated || die "clean scan changed another environment's scope"
 pass "step 5: newer vulnerable reports reconcile both hosts; complete clean reports recover each logical workload once"
+
+# Hold a real rollout between its two tasks so one bound workload has distinct IDs.
+mixed_images_distinct() {
+  local a b
+  a=$(running_image "$server_a" "com.docker.swarm.service.name=$PROJECT-$ENVN-web-main") || return 1
+  b=$(running_image "$server_b" "com.docker.swarm.service.name=$PROJECT-$ENVN-web-main") || return 1
+  [ "$a" != "$b" ] || return 1
+  { [ "$a" = "$image_a" ] && [ "$b" = "$image_b" ]; } || { [ "$a" = "$image_b" ] && [ "$b" = "$image_a" ]; }
+}
+mixed_counts() {
+  local want=$1 rows
+  rows=$(trivy_checks) || return 1
+  jq -e --arg prefix "$want critical, 107 high" '
+    [.[] | select(.name == "vulnerabilities:web/main" and .state == "critical")] |
+    length == 1 and all(.detail | startswith($prefix) and contains("scanner") and contains("worker") and
+      ([scan("CVE-2090-MIX-")] | length == 3))' <<<"$rows" >/dev/null
+}
+mixed_service=$(inside "$server_a" docker service inspect --format '{{.ID}}' "$PROJECT-$ENVN-web-main") || die "cannot read bound rollout service"
+[[ "$mixed_service" =~ ^[a-z0-9]{25}$ ]] || die "invalid bound rollout service ID"
+inside "$server_a" docker service update --detach --update-parallelism 1 --update-delay 24h \
+  --image "$REG/e2e/web@$WEB_V2_DIGEST" "$mixed_service" >"$LOG/trivy-cluster-mixed-update.log" 2>&1 || die "cannot begin controlled distinct-image rollout"
+wait_trivy_state 'different immutable web images on the two hosts' mixed_images_distinct || die "rollout did not establish distinct image IDs"
+mixed_image_a=$(running_image "$server_a" "com.docker.swarm.service.name=$PROJECT-$ENVN-web-main") || die "cannot capture scanner rollout image"
+mixed_image_b=$(running_image "$server_b" "com.docker.swarm.service.name=$PROJECT-$ENVN-web-main") || die "cannot capture worker rollout image"
+[ "$mixed_image_a" != "$mixed_image_b" ] || die "distinct-image capture lost rollout separation"
+after_service=$(inside "$server_a" docker service inspect --format '{{.ID}}' "$PROJECT-$ENVN-web-main") || die "cannot confirm rollout binding"
+[ "$after_service" = "$mixed_service" ] || die "rollout replaced the bound service"
+jq -cn --arg scanner "$mixed_image_a" --arg worker "$mixed_image_b" '{scanner:$scanner,worker:$worker}' >"$LOG/trivy-cluster-mixed-images.json" || die "cannot save distinct image evidence"
+mixed_findings=$(jq -cn '
+  [range(0;27) | {advisory:("CVE-2090-MIX-C-" + tostring),package:"lib",installed:"1",fixed:"2",severity:"CRITICAL"}] +
+  [range(0;107) | {advisory:("CVE-2090-MIX-H-" + tostring),package:"lib",installed:"1",fixed:"2",severity:"HIGH"}]') || die "cannot prepare mixed-image findings"
+image_result "$server_a" "$mixed_image_a" "$mixed_findings" || die "cannot seed scanner mixed-image findings"
+image_result "$server_b" "$mixed_image_b" "$mixed_findings" || die "cannot seed worker mixed-image findings"
+for server in "$server_a" "$server_b"; do set_trivy_result "$server" clean || die "cannot advance mixed-image generation"; done
+collect_cluster || die "cannot publish mixed-image inventory"
+advance_trivy_slot || die "cannot advance mixed-image scan"
+cluster_scanned || die "mixed-image cluster scan failed"
+wait_trivy_state 'one finding set across distinct images' mixed_counts 27 || die "finding counts still depend on image ID"
+trivy_checks >"$LOG/trivy-cluster-mixed-counts.json" || die "cannot save mixed-image count evidence"
+assert_delivery web/main critical 2
+other_environment_isolated || die "mixed-image findings crossed environments"
+mixed_changed=$(jq -c '.[0].fixed="3"' <<<"$mixed_findings") || die "cannot prepare a distinct fixed version"
+image_result "$server_b" "$mixed_image_b" "$mixed_changed" || die "cannot change worker fixed version"
+set_trivy_result "$server_b" clean || die "cannot advance distinct-fix generation"
+advance_trivy_slot || die "cannot advance distinct-fix scan"
+cluster_scanned || die "distinct-fix cluster scan failed"
+wait_trivy_state 'different fixes remain separate findings' mixed_counts 28 || die "different fixed versions collapsed"
+trivy_checks >"$LOG/trivy-cluster-distinct-fix-counts.json" || die "cannot save distinct-fix evidence"
+assert_delivery web/main critical 2
+other_environment_isolated || die "distinct-fix findings crossed environments"
+pass "distinct images count 27 critical and 107 high once; a changed fix adds one finding without another transition"
+
+# Change the saved hour through real setup after establishing an 11:00 report.
+for server in "$server_a" "$server_b"; do
+  zone=$(inside "$server" date +%Z) || die "cannot read schedule fixture zone"
+  [ "$zone" = UTC ] || die "schedule propagation fixture requires UTC servers"
+done
+setup_cluster hour11 --enable-trivy --trivy-hour 11 || die "cannot set hour 11 across both servers"
+assert_cluster_hour 11
+# Setup restarts both processes. Complete an authenticated collection before the
+# daily boundary, because node ownership starts empty after a restart.
+collect_cluster || die "cannot refresh ownership after hour 11 setup"
+now=$(curl --noproxy '*' -fsS "$TRIVY_CLOCK_URL/now") || die "cannot read ownership refresh time"
+collected_next=$(date -u -d "$now + 1 minute" +%Y-%m-%dT%H:%M:%SZ) || die "cannot calculate collector completion subscription"
+wait_trivy_state 'completed post-setup ownership exchange' trivy_clock_waiting "$server_a" "$collected_next" || die "collector did not complete post-setup ownership exchange"
+slot11=$(next_eleven_slot) || die "cannot calculate the next 11:00 slot"
+[ -n "$slot11" ] || die "empty 11:00 slot"
+for server in "$server_a" "$server_b"; do wait_trivy_state 'worker subscribed at hour 11' trivy_clock_waiting "$server" "$slot11" || die "worker did not use saved hour 11"; done
+TRIVY_SLOT=$slot11
+advance_trivy_slot "$slot11" || die "cannot advance both workers to hour 11"
+cluster_scanned || die "hour 11 coverage did not complete"
+before_a=$(trivy_report "$server_a") || die "cannot capture agent hour 11 evidence"
+before_b=$(trivy_report "$server_b" "$node_dir") || die "cannot capture worker hour 11 evidence"
+old_next=$(jq -er .next <<<"$before_a") || die "hour 11 report has no original next run"
+jq -e --arg next "$old_next" '.next == $next' <<<"$before_b" >/dev/null || die "workers disagree about the hour 11 occurrence"
+boundaries=$(python3 - "$old_next" <<'PYTIME'
+from datetime import datetime, timedelta
+import json, sys
+old = datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00"))
+fmt = lambda at: at.isoformat().replace("+00:00", "Z")
+print(json.dumps({"after23": fmt(old - timedelta(days=1) + timedelta(hours=12, minutes=30)),
+                  "expired": fmt(old + timedelta(hours=1, minutes=1)),
+                  "next23": fmt(old.replace(hour=23)),
+                  "following23": fmt(old.replace(hour=23) + timedelta(days=1))}))
+PYTIME
+) || die "cannot calculate schedule change boundaries"
+after23=$(jq -er .after23 <<<"$boundaries") || die "missing post-23:00 boundary"
+expired=$(jq -er .expired <<<"$boundaries") || die "missing old grace boundary"
+next23=$(jq -er .next23 <<<"$boundaries") || die "missing revised occurrence"
+following23=$(jq -er .following23 <<<"$boundaries") || die "missing following occurrence"
+calls_a=$(trivy_invocation_count "$server_a" all) || die "cannot count agent scans before schedule change"
+calls_b=$(trivy_invocation_count "$server_b" all) || die "cannot count worker scans before schedule change"
+[[ "$calls_a" =~ ^[0-9]+$ && "$calls_b" =~ ^[0-9]+$ ]] && [ "$calls_a" -gt 0 ] && [ "$calls_b" -gt 0 ] || die "missing established scanner invocation evidence"
+health_before=$(trivy_health_deliveries) || die "cannot capture scanner health notifications"
+read -r health_web health_tg <<<"$health_before"
+[[ "$health_web" =~ ^[0-9]+$ && "$health_tg" =~ ^[0-9]+$ ]] && [ "$health_web" -gt 0 ] && [ "$health_tg" -gt 0 ] || die "existing outage did not exercise both cluster receivers"
+advance_trivy_slot "$after23" || die "cannot move past today's 23:00"
+setup_cluster hour23 --enable-trivy --trivy-hour 23 || die "cannot change both saved hours to 23"
+assert_cluster_hour 23
+for server in "$server_a" "$server_b"; do
+  wait_trivy_state 'worker subscribed at hour 23' trivy_clock_waiting "$server" "$next23" || die "worker did not use saved hour 23"
+done
+advance_trivy_slot "$expired" || die "cannot cross the old 11:00 deadline and grace"
+collect_cluster || die "cannot collect after the old deadline"
+# Collection alone need not kick unchanged coverage. Require both completed runs.
+wait_trivy_state 'both monitor evaluations after the old deadline' trivy_health_evaluated_after "$expired" || die "no completed post-deadline scanner health evaluations"
+evaluations=$(cat "$LOG/trivy-schedule-old-deadline-evaluations.json") || die "cannot read completed scanner evaluations"
+jq -e --arg next "$next23" 'all(.state == "ok" and (.detail | contains($next)))' <<<"$evaluations" >/dev/null || die "post-deadline scanner health evaluation failed"
+if ! trivy_cluster_is ok "$next23" scanner; then
+  trivy_cluster_checks >"$LOG/trivy-schedule-old-deadline-checks.json" || die "cannot capture failed agent schedule check"
+  die "agent kept obsolete hour 11 coverage"
+fi
+if ! trivy_cluster_is ok "$next23" worker; then
+  trivy_cluster_checks >"$LOG/trivy-schedule-old-deadline-checks.json" || die "cannot capture failed worker schedule check"
+  die "worker kept obsolete hour 11 coverage"
+fi
+after_a=$(trivy_report "$server_a") || die "cannot read agent schedule override"
+after_b=$(trivy_report "$server_b" "$node_dir") || die "cannot read worker schedule override"
+for report in "$after_a" "$after_b"; do jq -e --arg next "$next23" '.scheduled_next == $next' <<<"$report" >/dev/null || die "revised occurrence did not survive the old deadline"; done
+jq -e --argjson before "$before_a" 'del(.scheduled_next) == $before' <<<"$after_a" >/dev/null || die "agent schedule change rewrote scan evidence"
+jq -e --argjson before "$before_b" 'del(.scheduled_next) == $before' <<<"$after_b" >/dev/null || die "worker schedule change rewrote scan evidence"
+after_calls_a=$(trivy_invocation_count "$server_a" all) || die "cannot count agent scans after old deadline"
+after_calls_b=$(trivy_invocation_count "$server_b" all) || die "cannot count worker scans after old deadline"
+[ "$after_calls_a" = "$calls_a" ] && [ "$after_calls_b" = "$calls_b" ] || die "changing the saved hour started an extra scan"
+health_after=$(trivy_health_deliveries) || die "cannot read post-deadline scanner notifications"
+[ "$health_after" = "$health_before" ] || die "changing the saved hour sent a scanner warning or recovery"
+printf '%s\n' "$boundaries" >"$LOG/trivy-schedule-boundaries.json" || die "cannot save schedule boundaries"
+printf '%s\n' "$after_a" >"$LOG/trivy-schedule-agent-override.json" || die "cannot save agent schedule evidence"
+printf '%s\n' "$after_b" >"$LOG/trivy-schedule-worker-override.json" || die "cannot save worker schedule evidence"
+for server in "$server_a" "$server_b"; do wait_trivy_state 'worker waiting for revised occurrence' trivy_clock_waiting "$server" "$next23" || die "worker lost revised subscription"; done
+TRIVY_SLOT=$next23
+advance_trivy_slot "$next23" || die "cannot reach the revised 23:00 occurrence"
+cluster_scanned || die "both workers did not scan at hour 23"
+for server in "$server_a" "$server_b"; do
+  report_dir=/var/lib/kedgr/trivy
+  [ "$server" = "$server_a" ] || report_dir=$node_dir
+  report=$(trivy_report "$server" "$report_dir") || die "cannot read revised-slot report"
+  jq -e --arg slot "$next23" --arg next "$following23" '.status == "succeeded" and .slot == $slot and .next == $next and .scheduled_next == null' <<<"$report" >/dev/null || die "new scan retained obsolete schedule metadata"
+done
+health_after=$(trivy_health_deliveries) || die "cannot read revised-slot scanner notifications"
+[ "$health_after" = "$health_before" ] || die "revised occurrence sent a false scanner transition"
+pass "schedule setup 11 to 23 preserves both reports past the old grace, sends no alert or extra scan, then scans both at 23"
 
 setup_cluster disabled --disable-trivy || die "cannot disable the cluster"
 wait_trivy_state 'removed cluster scanner checks' checks_absent || die "disabled checks remain"

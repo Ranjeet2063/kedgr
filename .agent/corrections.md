@@ -681,3 +681,54 @@
 - Proven: Both tests failed with the original launcher, pass with build.Default.GOROOT, and fail when the launcher is restored. A Linux strace records the parent exiting before the sidecar creates telemetry/upload under the isolated config directory.
 - Existing violations: 2 fixture launches removed, 0 baselined; these were the only go env GOROOT test-helper commands found under internal.
 - Follow-up: macOS CI confirms the cleanup failure is resolved.
+## 2026-12-16: Show Trivy collection failures before expired schedules
+- Rule: In Trivy scanner health, preserve an established collection failure reason ahead of an expired next occurrence, because a failed startup refresh must show the actual failure to the operator.
+- Level: 2. Coverage status and schedule are runtime facts; changing their public shape is unnecessary, and the persisted monitor and notifier regression detects incorrect precedence.
+- Enforced by: TestCollectorRestartDoesNotAlertBeforeScheduleRefresh in internal/agent/trivy_cluster_checks_test.go.
+- Proven: The failed-refresh case showed overdue in both the stored monitor detail and notification before the fix. Restoring deadline-first ordering fails both assertions; failure-first ordering shows disconnected and passes.
+- Existing violations: 1 shared health decision fixed, 0 baselined. All Trivy cluster checks use that decision.
+- Follow-up: none.
+
+## 2026-12-16: Exercise schedule changes through real setup
+- Rule: In Trivy schedule integration coverage, change saved hours through setup on both servers and cross the old deadline with active alert receivers, because worker-only tests do not prove setup, restart and exchange propagation.
+- Level: 2. Setup, timers and notifications are runtime behavior, enforced by an end-to-end phase rather than a type or text-only source guard.
+- Enforced by: The hour-11-to-23 phase in test/e2e/scenarios/117-trivy-cluster.sh, including both persisted configs, worker subscriptions, reports, scan counts and independent receiver counts.
+- Proven: On lane d, bypassing saved-report rescheduling reaches the new old-deadline assertion and fails with both hosts warning, retaining next run 11:00 despite saved hour 23 (run.sh exit 1). The production branch passes scenario 117, including no extra scans or health notifications and both new 23:00 reports (run.sh exit 0).
+- Existing violations: 1 missing scenario phase added, 0 baselined. Existing deterministic earlier-hour, timezone and overdue restart controls remain in the worker tests.
+- Follow-up: none. The phase completes an authenticated ownership exchange after setup restarts the node before crossing the first scan boundary.
+
+
+## 2026-12-16: Verify adopted task labels on a real Swarm
+- Rule: In Trivy adoption integration coverage, prove the service/task/container identity, scan a matching environment-only task, then exclude a conflicting task while an independently bound image still scans, because ordinary fully labelled services do not exercise partial-label admission.
+- Level: 2. Docker identity, labels, ownership collection and scan evidence are runtime facts; the end-to-end phase checks them directly without changing production types or adding a source-text guard.
+- Enforced by: The adopted-service phase in test/e2e/scenarios/116-trivy.sh, using distinct adopted and control image IDs and advisories, exact task labels, successful running-container listings, report ownership and scanner invocation evidence.
+- Proven: On lane d, restoring paired project/environment admission passes the real identity and independently scanned control checks, then fails with "matching environment-only adopted task was omitted despite a scanned control" (run.sh exit 1). The captured report contains the control advisory and omits the adopted image.
+- Existing violations: 1 missing scenario phase added, 0 baselined. The existing list/inspect tests retain matching and conflicting label-subset coverage.
+- Follow-up: none.
+
+
+## 2026-12-17: Wait for completed Trivy health evaluations
+- Rule: In the old-deadline schedule scenario, require completed monitor runs for both servers that started after the boundary before asserting health and receiver counts, because unchanged coverage need not kick the monitor and persisted OK rows can be stale.
+- Level: 2. This is a runtime ordering contract; a fixture-only completion overlay supplies event evidence without changing production APIs or health decisions.
+- Enforced by: trivy_health_evaluated_after and the completed-result assertions in test/e2e/scenarios/117-trivy-cluster.sh. Events are emitted after applying the result and completing notification delivery, with the scanner-clock time captured before execution.
+- Proven: On lane d, an overlay-only health regression leaves valid hour-23 reports and coverage unchanged but returns overdue only for post-old-deadline monitor runs. Both captured completion records show warning/overdue at 2090-01-07T12:03:00Z with next run 23:00. The new completed-result assertion fails with "post-deadline scanner health evaluation failed" and run.sh exit 1.
+- Existing violations: 1 old-deadline assertion site fixed, 0 baselined. Other scenario waits assert changed findings or states rather than treating unchanged persisted rows as a new evaluation.
+- Follow-up: none; the production-logic positive run is part of final verification.
+
+
+## 2026-12-17: Share scanner-hour assertions across schedule phases
+- Rule: In the cluster schedule scenario, use assert_cluster_hour for every added hour assertion because duplicating the two-host configuration reader lets setup and schedule coverage drift.
+- Level: 1. Delete saved_trivy_hour and route its two call sites through the existing helper; there is only one implementation to maintain.
+- Enforced by: assert_cluster_hour 11 and assert_cluster_hour 23 in test/e2e/scenarios/117-trivy-cluster.sh, alongside the existing disabled/hour-4/hour-2 calls.
+- Proven: The duplicate definition and all code references are removed. Windows go test ./... and WSL scenario metadata/Bash syntax checks pass; final lane d verification exercises the shared calls.
+- Existing violations: 1 duplicate helper removed and 2 call sites switched, 0 baselined.
+- Follow-up: none.
+
+
+## 2026-12-17: Apply fixture overlays before the shared build
+- Rule: In Trivy fixture setup, pass an optional overlay callback to the shared builder before its single native Kedgr build, because rebuilding in a scenario duplicates build selection and overwrites an unnecessary first binary.
+- Level: 1 with level-2 regression coverage. Delete 117's duplicate build/home lookup and keep the build decision in build_trivy_fixture; its optional callback is forwarded by trivy_begin.
+- Enforced by: TestFixtureBuildAppliesOptionalOverlayOnce in test/e2e/trivyfixture/fixture_test.go and the existing 116/117 scenarios. The test runs the actual shared shell builder with recorded compiler inputs, checks one native build in both modes, and requires the base-only overlay unless explicitly opted in.
+- Proven: Before the hook, extra-false passed and extra-true failed because the overlay callback never ran. Both modes now pass, including one callback before the opted-in build, preservation of pin/clock mappings, and no callback or extra mapping in the default build.
+- Existing violations: 1 duplicate native build removed, 0 baselined. G4's intentional foreign-architecture build remains separate.
+- Follow-up: none.
