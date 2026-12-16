@@ -26,14 +26,19 @@ var (
 	errStorage       = errors.New("trivy storage unavailable")
 )
 
+type futureClaim struct {
+	claimed   time.Time
+	visibleAt time.Time
+}
+
 type record struct {
 	Version int          `json:"version"`
 	Claimed time.Time    `json:"claimed"`
 	Report  trivy.Report `json:"report"`
 }
 
-func loadRecord(dir string, now time.Time) (record, error) {
-	if dir == "" || now.IsZero() {
+func readRecord(dir string) (record, error) {
+	if dir == "" {
 		return record{}, errInvalidRecord
 	}
 	path := filepath.Join(dir, stateFileName)
@@ -72,25 +77,26 @@ func loadRecord(dir string, now time.Time) (record, error) {
 
 	var wire struct {
 		Version *int            `json:"version"`
-		Claimed *time.Time      `json:"claimed"`
+		Claimed json.RawMessage `json:"claimed"`
 		Report  json.RawMessage `json:"report"`
 	}
 	if err := strictjson.Unmarshal(data, &wire); err != nil {
 		return record{}, errInvalidRecord
 	}
-	if wire.Version == nil || *wire.Version != 1 || wire.Claimed == nil || len(wire.Report) == 0 {
+	if wire.Version == nil || *wire.Version != 1 || !trivy.ValidTimestampSyntax(wire.Claimed) || len(wire.Report) == 0 {
+		return record{}, errInvalidRecord
+	}
+	var claimed time.Time
+	if err := json.Unmarshal(wire.Claimed, &claimed); err != nil {
 		return record{}, errInvalidRecord
 	}
 
-	report, err := trivy.DecodeReport(wire.Report, now)
-	if err != nil {
+	var report trivy.Report
+	if err := json.Unmarshal(wire.Report, &report); err != nil {
 		return record{}, errInvalidRecord
 	}
 
-	claimed := wire.Claimed.UTC()
-	if claimed.After(now) {
-		return record{}, errInvalidRecord
-	}
+	claimed = claimed.UTC()
 	if report.Status == trivy.Pending {
 		if !claimed.IsZero() {
 			return record{}, errInvalidRecord
@@ -99,11 +105,15 @@ func loadRecord(dir string, now time.Time) (record, error) {
 		return record{}, errInvalidRecord
 	}
 
-	return record{
-		Version: 1,
-		Claimed: claimed,
-		Report:  report,
-	}, nil
+	r := record{Version: 1, Claimed: claimed, Report: report}
+	at := recordVisibleAt(r)
+	if at.IsZero() {
+		at = report.Next
+	}
+	if err := trivy.ValidateReport(report, at); err != nil {
+		return record{}, errInvalidRecord
+	}
+	return r, nil
 }
 
 func saveRecord(dir string, r record) error {
@@ -177,4 +187,25 @@ func syncDir(dir string) error {
 		return syncErr
 	}
 	return closeErr
+}
+
+func loadRecord(dir string, now time.Time) (record, error) {
+	r, err := readRecord(dir)
+	if err != nil {
+		return record{}, err
+	}
+	if now.IsZero() || recordVisibleAt(r).After(now) {
+		return record{}, errInvalidRecord
+	}
+	return r, nil
+}
+
+func recordVisibleAt(r record) time.Time {
+	at := r.Claimed
+	for _, candidate := range []time.Time{r.Report.Slot, r.Report.Finished, r.Report.LastSuccess} {
+		if candidate.After(at) {
+			at = candidate
+		}
+	}
+	return at
 }

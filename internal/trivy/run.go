@@ -57,14 +57,15 @@ type Runner struct {
 	Dir    string
 
 	// Test-only seams; zero values select production defaults.
-	extraEnv      []string
-	updateTimeout time.Duration
-	scanTimeout   time.Duration
-	maxStdout     int
-	maxStderr     int
-	waitDelay     time.Duration
-	onGateWait    func()
-	runProc       func(ctx context.Context, spec procSpec) procResult
+	extraEnv        []string
+	updateTimeout   time.Duration
+	scanTimeout     time.Duration
+	maxStdout       int
+	maxStderr       int
+	waitDelay       time.Duration
+	onGateWait      func()
+	runProc         func(ctx context.Context, spec procSpec) procResult
+	availableBlocks func(string) (uint64, error)
 }
 
 type procSpec struct {
@@ -150,13 +151,14 @@ func (r Runner) Update(ctx context.Context) error {
 	invCtx, cancel, flagDur := deriveTimeout(ctx, budget)
 	defer cancel()
 
+	paths := scannerPaths(root)
 	args := []string{
 		"image",
 		"--download-db-only",
-		"--cache-dir", filepath.Join(root, "cache"),
+		"--cache-dir", paths.cache,
 		"--docker-host", dockerHost,
-		"--config", filepath.Join(root, "trivy.yaml"),
-		"--ignorefile", filepath.Join(root, ".trivyignore"),
+		"--config", paths.config,
+		"--ignorefile", paths.ignore,
 		"--parallel", "1",
 		"--skip-version-check",
 		"--disable-telemetry",
@@ -199,6 +201,7 @@ func (r Runner) Scan(ctx context.Context, id string) ([]Finding, error) {
 	invCtx, cancel, flagDur := deriveTimeout(ctx, budget)
 	defer cancel()
 
+	paths := scannerPaths(root)
 	args := []string{
 		"image",
 		"--image-src", "docker",
@@ -207,10 +210,10 @@ func (r Runner) Scan(ctx context.Context, id string) ([]Finding, error) {
 		"--exit-code", "0",
 		"--skip-db-update",
 		"--list-all-pkgs=false",
-		"--cache-dir", filepath.Join(root, "cache"),
+		"--cache-dir", paths.cache,
 		"--docker-host", dockerHost,
-		"--config", filepath.Join(root, "trivy.yaml"),
-		"--ignorefile", filepath.Join(root, ".trivyignore"),
+		"--config", paths.config,
+		"--ignorefile", paths.ignore,
 		"--parallel", "1",
 		"--skip-version-check",
 		"--disable-telemetry",
@@ -235,8 +238,15 @@ func (r Runner) CleanTemp() error {
 	if err != nil {
 		return err
 	}
+	info, err := os.Lstat(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil || !info.IsDir() {
+		return ErrStorage
+	}
 	tmpRoot := filepath.Join(root, "tmp")
-	info, err := os.Lstat(tmpRoot)
+	info, err = os.Lstat(tmpRoot)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -281,13 +291,7 @@ func (r Runner) invoke(ctx context.Context, args []string) ([]byte, error) {
 		return nil, ErrStorage
 	}
 
-	env := []string{
-		"PATH=" + scannerPath,
-		"HOME=" + paths.home,
-		"TMPDIR=" + invTmp,
-		"DOCKER_CONFIG=" + paths.dockerConfig,
-		"XDG_CONFIG_HOME=" + paths.xdg,
-	}
+	env := scannerEnv(paths, invTmp)
 	if len(r.extraEnv) > 0 {
 		env = append(env, r.extraEnv...)
 	}
@@ -319,33 +323,50 @@ func (r Runner) invoke(ctx context.Context, args []string) ([]byte, error) {
 	}
 	res := run(ctx, spec)
 
+	resultErr := scannerProcessError(ctx, res)
+	if errors.Is(resultErr, errScannerExit) {
+		available := r.availableBlocks
+		if available == nil {
+			available = scannerAvailableBlocks
+		}
+		if blocks, err := available(root); err == nil && blocks == 0 {
+			resultErr = ErrStorage
+		}
+	}
 	cleanupErr := fsretry.RemoveAll(invTmp)
 	if cleanupErr != nil {
 		return nil, ErrStorage
 	}
+	if resultErr != nil {
+		return nil, resultErr
+	}
+	return res.stdout, nil
+}
+
+func scannerProcessError(ctx context.Context, res procResult) error {
 	if res.childStatus == statusPriorityFailed {
-		return nil, ErrPriority
+		return ErrPriority
 	}
 	if res.childStatus == statusInvalidArgs {
-		return nil, ErrInvocation
+		return ErrInvocation
 	}
 	if res.overflow {
-		return nil, ErrOutputLimit
+		return ErrOutputLimit
 	}
 	if ctx.Err() != nil {
-		return nil, classifyContextError(ctx)
+		return classifyContextError(ctx)
 	}
 	if res.pipeTimeout || res.childStatus == statusExecFailed {
-		return nil, ErrInvocation
+		return ErrInvocation
 	}
 	if res.waitErr != nil {
 		var exitErr *exec.ExitError
 		if res.childStatus == 0 && errors.As(res.waitErr, &exitErr) {
-			return nil, errScannerExit
+			return errScannerExit
 		}
-		return nil, ErrInvocation
+		return ErrInvocation
 	}
-	return res.stdout, nil
+	return nil
 }
 
 type privatePaths struct {
@@ -354,19 +375,37 @@ type privatePaths struct {
 	home         string
 	dockerConfig string
 	xdg          string
+	config       string
+	ignore       string
+}
+
+func scannerPaths(root string) privatePaths {
+	return privatePaths{
+		cache:        filepath.Join(root, "cache"),
+		tmp:          filepath.Join(root, "tmp"),
+		home:         filepath.Join(root, "home"),
+		dockerConfig: filepath.Join(root, "docker-config"),
+		xdg:          filepath.Join(root, "xdg"),
+		config:       filepath.Join(root, "trivy.yaml"),
+		ignore:       filepath.Join(root, ".trivyignore"),
+	}
+}
+
+func scannerEnv(paths privatePaths, invTmp string) []string {
+	return []string{
+		"PATH=" + scannerPath,
+		"HOME=" + paths.home,
+		"TMPDIR=" + invTmp,
+		"DOCKER_CONFIG=" + paths.dockerConfig,
+		"XDG_CONFIG_HOME=" + paths.xdg,
+	}
 }
 
 func prepareInvocationStorage(root string) (privatePaths, string, error) {
 	if err := ensurePrivateDir(root, true); err != nil {
 		return privatePaths{}, "", err
 	}
-	paths := privatePaths{
-		cache:        filepath.Join(root, "cache"),
-		tmp:          filepath.Join(root, "tmp"),
-		home:         filepath.Join(root, "home"),
-		dockerConfig: filepath.Join(root, "docker-config"),
-		xdg:          filepath.Join(root, "xdg"),
-	}
+	paths := scannerPaths(root)
 	for _, d := range []string{paths.cache, paths.tmp, paths.home, paths.dockerConfig, paths.xdg} {
 		if err := ensurePrivateDir(d, false); err != nil {
 			return privatePaths{}, "", err
@@ -377,8 +416,8 @@ func prepareInvocationStorage(root string) (privatePaths, string, error) {
 	if err != nil || len(entries) > 0 {
 		return privatePaths{}, "", ErrStorage
 	}
-	for _, name := range []string{"trivy.yaml", ".trivyignore"} {
-		if err := writeEmptyPrivateFile(filepath.Join(root, name)); err != nil {
+	for _, path := range []string{paths.config, paths.ignore} {
+		if err := writeEmptyPrivateFile(path); err != nil {
 			return privatePaths{}, "", err
 		}
 	}

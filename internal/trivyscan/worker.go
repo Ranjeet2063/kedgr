@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"reflect"
 	"slices"
 	"sync"
 	"time"
@@ -69,11 +70,13 @@ type Worker struct {
 	Dir        string
 	OnComplete func()
 
-	initMu      sync.Mutex
-	mu          sync.RWMutex
-	initialized bool
-	claimed     time.Time
-	snapshot    trivy.Report
+	initMu        sync.Mutex
+	mu            sync.RWMutex
+	initialized   bool
+	committed     record
+	storageHealth *trivy.Report
+	ahead         *futureClaim
+	save          func(string, record) error
 }
 
 // Load synchronously reclaims abandoned scanner temporary files, loads any
@@ -99,14 +102,36 @@ func (w *Worker) Run(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	w.ensureLoaded(daily, trivy.Now())
+	w.initMu.Lock()
+	owner, err := lockScannerDir(w.Dir)
+	if err != nil {
+		w.publishStorageFailure(daily, time.Time{}, trivy.Now())
+		w.initMu.Unlock()
+		return
+	}
+	if owner != nil {
+		defer func() {
+			_ = owner.Close() //nolint:errcheck // The worker's final published outcome determines the result; close releases ownership.
+		}()
+	}
+	if w.isInitialized() {
+		w.loadOwned(daily, trivy.Now(), false)
+	} else {
+		w.init(daily, trivy.Now())
+	}
+	w.initMu.Unlock()
+	w.runDaily(ctx, daily, trivy.WaitUntil)
+}
 
+// runDaily takes waitUntil as a parameter only so tests can wake it early or
+// late; production passes trivy.WaitUntil.
+func (w *Worker) runDaily(ctx context.Context, daily schedule.Schedule, waitUntil func(context.Context, time.Time) error) {
 	for {
 		next := daily.Next(trivy.Now())
 		if next.IsZero() {
 			return
 		}
-		if err := trivy.WaitUntil(ctx, next); err != nil {
+		if err := waitUntil(ctx, next); err != nil {
 			return
 		}
 		now := trivy.Now()
@@ -115,7 +140,7 @@ func (w *Worker) Run(ctx context.Context) {
 		if now.Before(next) || !now.Before(next.Add(time.Minute)) {
 			continue
 		}
-		if !next.After(w.lastClaimed()) {
+		if !w.canClaim(daily, next, now) {
 			continue
 		}
 		_ = w.runSlot(ctx, next) //nolint:errcheck // runSlot persists and publishes the slot's failure report.
@@ -125,33 +150,94 @@ func (w *Worker) Run(ctx context.Context) {
 	}
 }
 
-// Snapshot returns a deep copy of the worker's latest committed report.
+// Snapshot returns a deep copy of the latest health or committed assessment.
 func (w *Worker) Snapshot() trivy.Report {
 	w.mu.RLock()
-	snap := cloneReport(w.snapshot)
-	w.mu.RUnlock()
-	return snap
+	defer w.mu.RUnlock()
+	r := w.committed.Report
+	if w.storageHealth != nil {
+		r = *w.storageHealth
+	}
+	return cloneReport(r)
 }
 
 func (w *Worker) isInitialized() bool {
 	w.mu.RLock()
-	ok := w.initialized
-	w.mu.RUnlock()
-	return ok
+	defer w.mu.RUnlock()
+	return w.initialized
 }
 
 func (w *Worker) lastClaimed() time.Time {
 	w.mu.RLock()
-	c := w.claimed
-	w.mu.RUnlock()
-	return c
+	defer w.mu.RUnlock()
+	return w.committed.Claimed
 }
 
-func (w *Worker) setState(claimed time.Time, report trivy.Report) {
+func (w *Worker) committedState() record {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	r := w.committed
+	r.Report = cloneReport(r.Report)
+	return r
+}
+
+func (w *Worker) publishCommitted(r record) {
+	r.Claimed = r.Claimed.UTC()
+	r.Report = cloneReport(r.Report)
 	w.mu.Lock()
+	defer w.mu.Unlock()
 	w.initialized = true
-	w.claimed = claimed.UTC()
-	w.snapshot = cloneReport(report)
+	w.committed = r
+	w.storageHealth = nil
+	if w.ahead != nil && !r.Claimed.Before(w.ahead.claimed) && !recordVisibleAt(r).Before(w.ahead.visibleAt) {
+		w.ahead = nil
+	}
+}
+
+func (w *Worker) commit(r record) error {
+	save := w.save
+	if save == nil {
+		save = saveRecord
+	}
+	if err := save(w.Dir, r); err != nil {
+		return err
+	}
+	w.publishCommitted(r)
+	return nil
+}
+
+func (w *Worker) failedReport(daily schedule.Schedule, slot, finished time.Time, previous trivy.Report, reason string) trivy.Report {
+	slot, finished = slot.UTC(), finished.UTC()
+	if finished.Before(slot) {
+		finished = slot
+	}
+	r := trivy.Report{
+		Version: 1, Server: w.Server, NodeID: w.NodeID,
+		Slot: slot, Finished: finished, Next: daily.Next(finished),
+		Status: trivy.Failed, Reason: reason, Images: []trivy.Image{},
+	}
+	if !previous.LastSuccess.IsZero() && previous.LastSuccess.Before(slot) {
+		r.LastSuccess = previous.LastSuccess
+		r.Images = cloneImages(previous.Images)
+	}
+	return r
+}
+
+func (w *Worker) publishStorageFailure(daily schedule.Schedule, slot, finished time.Time) {
+	previous := w.committedState().Report
+	// An empty slot selects startup health rather than a scheduled attempt.
+	if slot.IsZero() {
+		slot = finished.UTC().Truncate(time.Minute)
+		if !previous.LastSuccess.IsZero() && !previous.LastSuccess.Before(slot) && previous.LastSuccess.Before(finished) {
+			slot = finished
+		}
+	}
+	r := w.failedReport(daily, slot, finished, previous, ReasonUnavailableStorage)
+	if err := trivy.ValidateReport(r, finished); err != nil {
+		r = w.failedReport(daily, slot, finished, trivy.Report{}, ReasonUnavailableStorage)
+	}
+	w.mu.Lock()
+	w.storageHealth = &r
 	w.mu.Unlock()
 }
 
@@ -160,6 +246,16 @@ func (w *Worker) ensureLoaded(daily schedule.Schedule, now time.Time) {
 	defer w.initMu.Unlock()
 	if w.isInitialized() {
 		return
+	}
+	owner, err := lockScannerDir(w.Dir)
+	if err != nil {
+		w.publishStorageFailure(daily, time.Time{}, now)
+		return
+	}
+	if owner != nil {
+		defer func() {
+			_ = owner.Close() //nolint:errcheck // Initialization has published its result; close releases directory ownership.
+		}()
 	}
 	w.init(daily, now)
 }
@@ -173,102 +269,78 @@ func (w *Worker) cleanScannerTemp() error {
 }
 
 func (w *Worker) init(daily schedule.Schedule, now time.Time) {
+	w.loadOwned(daily, now, true)
+}
+
+func (w *Worker) loadOwned(daily schedule.Schedule, now time.Time, reclaim bool) {
 	now = now.UTC()
-	next := daily.Next(now)
-	reclaimErr := w.cleanScannerTemp()
-	rec, loadErr := loadRecord(w.Dir, now)
-
-	switch {
-	case errors.Is(loadErr, fs.ErrNotExist):
-		if reclaimErr != nil {
-			slot := now.Truncate(time.Minute)
-			w.setState(slot, trivy.Report{
-				Version:  1,
-				Server:   w.Server,
-				NodeID:   w.NodeID,
-				Slot:     slot,
-				Finished: now,
-				Next:     next,
-				Status:   trivy.Failed,
-				Reason:   ReasonUnavailableStorage,
-				Images:   []trivy.Image{},
-			})
-			return
-		}
-		w.setState(time.Time{}, trivy.Report{
-			Version: 1,
-			Server:  w.Server,
-			NodeID:  w.NodeID,
-			Next:    next,
-			Status:  trivy.Pending,
-			Images:  []trivy.Image{},
-		})
-
-	case loadErr == nil && rec.Report.Server == w.Server && rec.Report.NodeID == w.NodeID:
-		if rec.Report.Status == trivy.Running {
-			finished := now
-			if finished.Before(rec.Report.Slot) {
-				finished = rec.Report.Slot
-			}
-			reason := ReasonInterruptedRun
-			if reclaimErr != nil {
-				reason = ReasonUnavailableStorage
-			}
-			report := trivy.Report{
-				Version:     1,
-				Server:      w.Server,
-				NodeID:      w.NodeID,
-				Slot:        rec.Report.Slot,
-				Finished:    finished,
-				Next:        daily.Next(finished),
-				LastSuccess: rec.Report.LastSuccess,
-				Status:      trivy.Failed,
-				Reason:      reason,
-				Images:      cloneImages(rec.Report.Images),
-			}
-			if err := saveRecord(w.Dir, record{Version: 1, Claimed: rec.Claimed, Report: report}); err != nil {
-				report.Reason = ReasonUnavailableStorage
-			}
-			w.setState(rec.Claimed, report)
-			return
-		}
-		if reclaimErr != nil {
-			slot := now.Truncate(time.Minute)
-			if !rec.Report.LastSuccess.IsZero() && !rec.Report.LastSuccess.Before(slot) {
-				slot = now
-			}
-			w.setState(rec.Claimed, trivy.Report{
-				Version:     1,
-				Server:      w.Server,
-				NodeID:      w.NodeID,
-				Slot:        slot,
-				Finished:    now,
-				Next:        next,
-				LastSuccess: rec.Report.LastSuccess,
-				Status:      trivy.Failed,
-				Reason:      ReasonUnavailableStorage,
-				Images:      cloneImages(rec.Report.Images),
-			})
-			return
-		}
-		w.setState(rec.Claimed, rec.Report)
-
-	default:
-		// An unreadable or mismatched record is never treated as clean and
-		// never authorizes replay of the current slot.
-		slot := now.Truncate(time.Minute)
-		w.setState(slot, trivy.Report{
-			Version:  1,
-			Server:   w.Server,
-			NodeID:   w.NodeID,
-			Slot:     slot,
-			Finished: now,
-			Next:     next,
-			Status:   trivy.Failed,
-			Reason:   ReasonUnavailableStorage,
-			Images:   []trivy.Image{},
-		})
+	if !w.isInitialized() {
+		w.publishCommitted(record{Version: 1, Report: trivy.Report{
+			Version: 1, Server: w.Server, NodeID: w.NodeID,
+			Next: daily.Next(now), Status: trivy.Pending, Images: []trivy.Image{},
+		}})
 	}
+	var reclaimErr error
+	if reclaim {
+		reclaimErr = w.cleanScannerTemp()
+	}
+	rec, loadErr := readRecord(w.Dir)
+	matching := loadErr == nil && rec.Report.Server == w.Server && rec.Report.NodeID == w.NodeID
+	w.mu.Lock()
+	w.ahead = nil
+	if matching && recordVisibleAt(rec).After(now) {
+		w.ahead = &futureClaim{claimed: rec.Claimed, visibleAt: recordVisibleAt(rec)}
+	}
+	future := w.ahead != nil
+	w.mu.Unlock()
+
+	if matching && !future {
+		w.mu.RLock()
+		unchangedFailure := !reclaim && w.storageHealth != nil && reflect.DeepEqual(rec, w.committed)
+		w.mu.RUnlock()
+		if unchangedFailure {
+			return
+		}
+		w.publishCommitted(rec)
+		if reclaimErr == nil && rec.Report.Status == trivy.Running {
+			recovered := w.failedReport(daily, rec.Report.Slot, now, rec.Report, ReasonInterruptedRun)
+			if err := w.commit(record{Version: 1, Claimed: rec.Claimed, Report: recovered}); err != nil {
+				w.publishStorageFailure(daily, rec.Report.Slot, now)
+			}
+			return
+		}
+		if reclaimErr == nil {
+			return
+		}
+	} else if errors.Is(loadErr, fs.ErrNotExist) && reclaimErr == nil {
+		return
+	}
+
+	w.publishStorageFailure(daily, time.Time{}, now)
+}
+
+func (w *Worker) canClaim(daily schedule.Schedule, slot, now time.Time) bool {
+	w.mu.RLock()
+	claimed := w.committed.Claimed
+	var exclusion futureClaim
+	hasExclusion := w.ahead != nil
+	if hasExclusion {
+		exclusion = *w.ahead
+	}
+	w.mu.RUnlock()
+	if !slot.After(claimed) {
+		return false
+	}
+	if hasExclusion {
+		if !slot.After(exclusion.claimed) || now.Before(exclusion.visibleAt) {
+			return false
+		}
+		w.loadOwned(daily, now, false)
+		w.mu.RLock()
+		defer w.mu.RUnlock()
+		return w.ahead == nil && slot.After(w.committed.Claimed)
+	}
+	return true
 }
 
 func (w *Worker) runSlot(ctx context.Context, slot time.Time) error {
@@ -278,11 +350,11 @@ func (w *Worker) runSlot(ctx context.Context, slot time.Time) error {
 	}
 	slot = slot.UTC().Truncate(time.Minute)
 	w.ensureLoaded(daily, trivy.Now())
-	if !slot.After(w.lastClaimed()) {
+	if !w.canClaim(daily, slot, trivy.Now()) {
 		return nil
 	}
 
-	prev := w.Snapshot()
+	prev := w.committedState().Report
 	prevSuccess := prev.LastSuccess
 	prevImages := []trivy.Image{}
 	if !prevSuccess.IsZero() {
@@ -294,27 +366,43 @@ func (w *Worker) runSlot(ctx context.Context, slot time.Time) error {
 		if finished.Before(slot) {
 			finished = slot
 		}
-		failedReport := trivy.Report{
-			Version:     1,
-			Server:      w.Server,
-			NodeID:      w.NodeID,
-			Slot:        slot,
-			Finished:    finished,
-			Next:        daily.Next(finished),
-			LastSuccess: prevSuccess,
-			Status:      trivy.Failed,
-			Reason:      reason,
-			Images:      cloneImages(prevImages),
+		failedReport := w.failedReport(daily, slot, finished, prev, reason)
+		if saveErr := w.commit(record{Version: 1, Claimed: slot, Report: failedReport}); saveErr != nil {
+			w.publishStorageFailure(daily, slot, finished)
+			cause = saveErr
 		}
-		if saveErr := saveRecord(w.Dir, record{Version: 1, Claimed: slot, Report: failedReport}); saveErr != nil {
-			failedReport.Reason = ReasonUnavailableStorage
-		}
-		w.setState(slot, failedReport)
 		if w.OnComplete != nil {
 			w.OnComplete()
 		}
 		return cause
 	}
+
+	// Claim and persist the running attempt before invoking inventory or scanner.
+	now := trivy.Now().UTC()
+	runningNext := daily.Next(now)
+	if !runningNext.After(slot) {
+		runningNext = daily.Next(slot)
+	}
+	runningReport := trivy.Report{
+		Version:     1,
+		Server:      w.Server,
+		NodeID:      w.NodeID,
+		Slot:        slot,
+		Next:        runningNext,
+		LastSuccess: prevSuccess,
+		Status:      trivy.Running,
+		Images:      cloneImages(prevImages),
+	}
+	if err := w.commit(record{Version: 1, Claimed: slot, Report: runningReport}); err != nil {
+		w.publishStorageFailure(daily, slot, now)
+		if w.OnComplete != nil {
+			w.OnComplete()
+		}
+		return err
+	}
+
+	slotCtx, cancelSlot := context.WithTimeout(ctx, trivy.RunBudget)
+	defer cancelSlot()
 
 	finishSuccess := func(images []trivy.Image) error {
 		finished := trivy.Now().UTC()
@@ -338,39 +426,21 @@ func (w *Worker) runSlot(ctx context.Context, slot time.Time) error {
 		if valErr := trivy.ValidateReport(succeededReport, finished); valErr != nil {
 			return finishFailure(ReasonInvalidReport, valErr)
 		}
-		if saveErr := saveRecord(w.Dir, record{Version: 1, Claimed: slot, Report: succeededReport}); saveErr != nil {
-			return finishFailure(ReasonUnavailableStorage, saveErr)
+		if err := slotCtx.Err(); err != nil {
+			return finishFailure(classifyContextError(err), err)
 		}
-		w.setState(slot, succeededReport)
+		if saveErr := w.commit(record{Version: 1, Claimed: slot, Report: succeededReport}); saveErr != nil {
+			w.publishStorageFailure(daily, slot, finished)
+			if w.OnComplete != nil {
+				w.OnComplete()
+			}
+			return saveErr
+		}
 		if w.OnComplete != nil {
 			w.OnComplete()
 		}
 		return nil
 	}
-
-	// Claim and persist the running attempt before invoking inventory or scanner.
-	now := trivy.Now().UTC()
-	runningNext := daily.Next(now)
-	if !runningNext.After(slot) {
-		runningNext = daily.Next(slot)
-	}
-	runningReport := trivy.Report{
-		Version:     1,
-		Server:      w.Server,
-		NodeID:      w.NodeID,
-		Slot:        slot,
-		Next:        runningNext,
-		LastSuccess: prevSuccess,
-		Status:      trivy.Running,
-		Images:      cloneImages(prevImages),
-	}
-	if err := saveRecord(w.Dir, record{Version: 1, Claimed: slot, Report: runningReport}); err != nil {
-		return finishFailure(ReasonUnavailableStorage, err)
-	}
-	w.setState(slot, runningReport)
-
-	slotCtx, cancelSlot := context.WithTimeout(ctx, trivy.RunBudget)
-	defer cancelSlot()
 
 	before, err := w.Inventory.Current(slotCtx)
 	if err != nil {

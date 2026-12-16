@@ -1,8 +1,11 @@
 package trivyscan
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -443,6 +446,272 @@ func TestWorkerSkipsMissedAndRepeatedSlots(t *testing.T) {
 			}
 		})
 	})
+}
+
+// scriptedWake replaces trivy.WaitUntil in runDaily. It reports each instant
+// the worker asks to wait for, then returns at the virtual instant the test
+// chooses, which can be before or after the requested one.
+type scriptedWake struct {
+	requests chan time.Time
+	wakes    chan time.Time
+}
+
+func newScriptedWake() *scriptedWake {
+	return &scriptedWake{requests: make(chan time.Time, 1), wakes: make(chan time.Time, 1)}
+}
+
+func (s *scriptedWake) wait(ctx context.Context, at time.Time) error {
+	select {
+	case s.requests <- at:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case wake := <-s.wakes:
+		return trivy.WaitUntil(ctx, wake)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestWorkerRejectsWakeOutsideScheduledMinute(t *testing.T) {
+	cases := []struct {
+		name     string
+		offset   time.Duration
+		wantRun  bool
+		wantNext time.Duration
+	}{
+		{name: "just_before_slot", offset: -time.Second, wantRun: false, wantNext: 0},
+		{name: "exactly_at_slot", offset: 0, wantRun: true, wantNext: 24 * time.Hour},
+		{name: "just_before_minute_end", offset: time.Minute - time.Millisecond, wantRun: true, wantNext: 24 * time.Hour},
+		{name: "at_minute_end", offset: time.Minute, wantRun: false, wantNext: 24 * time.Hour},
+		{name: "several_days_late", offset: 3*24*time.Hour + 5*time.Hour, wantRun: false, wantNext: 4 * 24 * time.Hour},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			synctest.Test(t, func(t *testing.T) {
+				scanner := newFakeScanner()
+				w, _ := defaultWorkerFixture(dir, 2, time.UTC, scanner)
+				if err := w.Load(trivy.Now()); err != nil {
+					t.Fatalf("Load() error = %v", err)
+				}
+				daily, err := trivy.Daily(2, time.UTC)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantSlot := daily.Next(trivy.Now())
+
+				wake := newScriptedWake()
+				ctx, cancel := context.WithCancel(context.Background())
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					w.runDaily(ctx, daily, wake.wait)
+				}()
+				defer func() {
+					cancel()
+					awaitDone(t, done, time.Hour, "runDaily exit")
+				}()
+
+				slot := awaitSignal(t, wake.requests, time.Hour, "first wait request")
+				if !slot.Equal(wantSlot) {
+					t.Fatalf("first requested instant = %s, want %s", slot, wantSlot)
+				}
+				wake.wakes <- slot.Add(tc.offset)
+				next := awaitSignal(t, wake.requests, 8*24*time.Hour, "wait request after wake")
+				if want := slot.Add(tc.wantNext); !next.Equal(want) {
+					t.Fatalf("requested instant after waking at %s = %s, want %s", slot.Add(tc.offset), next, want)
+				}
+
+				_, scans := scanner.counts()
+				rec, loadErr := loadRecord(dir, trivy.Now())
+				if !tc.wantRun {
+					if scans != 0 || !errors.Is(loadErr, fs.ErrNotExist) {
+						t.Fatalf("wake at %s ran a scan: scans=%d record=%+v err=%v", slot.Add(tc.offset), scans, rec, loadErr)
+					}
+				} else if scans != 1 || loadErr != nil || !rec.Claimed.Equal(slot) || rec.Report.Status != trivy.Succeeded {
+					t.Fatalf("wake at %s: scans=%d record=%+v err=%v, want one succeeded scan claimed at %s", slot.Add(tc.offset), scans, rec, loadErr, slot)
+				}
+				if tc.offset >= 0 {
+					return
+				}
+
+				// The early wake waited again for the same slot; a legitimate
+				// wake now runs it.
+				wake.wakes <- slot
+				after := awaitSignal(t, wake.requests, 8*24*time.Hour, "wait request after legitimate wake")
+				if want := slot.Add(24 * time.Hour); !after.Equal(want) {
+					t.Fatalf("requested instant after legitimate wake = %s, want %s", after, want)
+				}
+				rec, loadErr = loadRecord(dir, trivy.Now())
+				if _, scans := scanner.counts(); scans != 1 || loadErr != nil || !rec.Claimed.Equal(slot) {
+					t.Fatalf("after legitimate wake: scans=%d record=%+v err=%v, want one scan claimed at %s", scans, rec, loadErr, slot)
+				}
+			})
+		})
+	}
+}
+
+func TestWorkerHonorsDSTAtWake(t *testing.T) {
+	ny, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name  string
+		hour  trivy.Hour
+		start string
+		want  []string
+	}{
+		// 2026-03-08 local 02:00 does not exist, so March 8 has no scan.
+		{name: "march_gap", hour: 2, start: "2026-03-07T05:00:00Z", want: []string{"2026-03-07T07:00:00Z", "2026-03-09T06:00:00Z", "2026-03-10T06:00:00Z"}},
+		// 2026-11-01 local 01:00 happens at 05:00Z and again at 06:00Z; only
+		// the first occurrence runs.
+		{name: "november_fold", hour: 1, start: "2026-11-01T04:00:00Z", want: []string{"2026-11-01T05:00:00Z", "2026-11-02T06:00:00Z", "2026-11-03T06:00:00Z"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			synctest.Test(t, func(t *testing.T) {
+				start, err := time.Parse(time.RFC3339, tc.start)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := trivy.WaitUntil(context.Background(), start); err != nil {
+					t.Fatal(err)
+				}
+				scanCh := make(chan time.Time, len(tc.want)+1)
+				scanner := newFakeScanner()
+				scanner.setHooks(nil, func(context.Context, string) ([]trivy.Finding, error) {
+					select {
+					case scanCh <- trivy.Now():
+					default:
+					}
+					return []trivy.Finding{}, nil
+				})
+				w, _ := defaultWorkerFixture(dir, tc.hour, ny, scanner)
+				ctx, cancel := context.WithCancel(context.Background())
+				done := startWorker(ctx, w)
+				defer func() {
+					cancel()
+					awaitDone(t, done, time.Hour, "worker exit")
+					if updates, scans := scanner.counts(); updates != len(tc.want) || scans != len(tc.want) {
+						t.Errorf("final calls: updates=%d scans=%d, want %d each", updates, scans, len(tc.want))
+					}
+				}()
+
+				for i, want := range tc.want {
+					got := awaitSignal(t, scanCh, 72*time.Hour, "scan "+want)
+					if got.UTC().Format(time.RFC3339) != want {
+						t.Fatalf("scan %d ran at %s, want %s", i+1, got.UTC().Format(time.RFC3339), want)
+					}
+					synctest.Wait()
+					rec, err := loadRecord(dir, trivy.Now())
+					if err != nil || !rec.Claimed.Equal(got) || rec.Report.Status != trivy.Succeeded {
+						t.Fatalf("record after scan %d = %+v, %v; want succeeded claim at %s", i+1, rec, err, want)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestWorkerRejectsIncompletePersistedEvidence(t *testing.T) {
+	cases := []struct {
+		name   string
+		damage func(t *testing.T, r record) []byte
+	}{
+		{name: "oversized", damage: func(t *testing.T, r record) []byte { return paddedRecord(t, r, maxRecordBytes+1) }},
+		{name: "cut_inside_claimed", damage: func(t *testing.T, r record) []byte { return cutRecord(t, r, `"claimed":"`, 15) }},
+		{name: "partially_written_nested_report", damage: func(t *testing.T, r record) []byte { return cutRecord(t, r, `"CVE-2026-0001"`, 6) }},
+		{name: "cut_before_outer_closing_brace", damage: func(t *testing.T, r record) []byte {
+			data, err := json.Marshal(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return data[:len(data)-1]
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			synctest.Test(t, func(t *testing.T) {
+				slot, err := trivy.Next(2, time.UTC, trivy.Now())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := trivy.WaitUntil(context.Background(), slot.Add(15*time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				yesterday := slot.Add(-24 * time.Hour)
+				damaged := tc.damage(t, successRecord(yesterday, yesterday.Add(5*time.Minute), slot))
+				statePath := filepath.Join(dir, stateFileName)
+				if err := os.WriteFile(statePath, damaged, 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				scanCh := make(chan time.Time, 2)
+				scanner := newFakeScanner()
+				scanner.setHooks(nil, func(context.Context, string) ([]trivy.Finding, error) {
+					select {
+					case scanCh <- trivy.Now():
+					default:
+					}
+					return []trivy.Finding{}, nil
+				})
+				w, _ := defaultWorkerFixture(dir, 2, time.UTC, scanner)
+				if err := w.Load(trivy.Now()); err != nil {
+					t.Fatalf("Load() error = %v", err)
+				}
+				ctx, cancel := context.WithCancel(context.Background())
+				done := startWorker(ctx, w)
+				defer func() {
+					cancel()
+					awaitDone(t, done, time.Hour, "worker exit")
+				}()
+
+				synctest.Wait()
+				snap := w.Snapshot()
+				if snap.Status != trivy.Failed || snap.Reason != ReasonUnavailableStorage {
+					t.Fatalf("Snapshot = (status=%q reason=%q), want (failed %q)", snap.Status, snap.Reason, ReasonUnavailableStorage)
+				}
+				if !snap.LastSuccess.IsZero() || snap.Images == nil || len(snap.Images) != 0 {
+					t.Fatalf("damaged record produced evidence: last=%s images=%+v", snap.LastSuccess, snap.Images)
+				}
+				if err := trivy.ValidateReport(snap, trivy.Now()); err != nil {
+					t.Fatalf("ValidateReport() = %v", err)
+				}
+
+				if err := trivy.WaitUntil(context.Background(), slot.Add(59*time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				if updates, scans := scanner.counts(); updates != 0 || scans != 0 {
+					t.Fatalf("damaged record replayed the current slot: updates=%d scans=%d", updates, scans)
+				}
+				if got, err := os.ReadFile(statePath); err != nil || !bytes.Equal(got, damaged) {
+					t.Fatalf("damaged record changed before the next slot (err=%v)", err)
+				}
+
+				tomorrow := slot.Add(24 * time.Hour)
+				if got := awaitSignal(t, scanCh, 48*time.Hour, "next day's scan"); !got.Equal(tomorrow) {
+					t.Fatalf("next scan ran at %s, want %s", got, tomorrow)
+				}
+				synctest.Wait()
+				rec, err := loadRecord(dir, trivy.Now())
+				if err != nil || !rec.Claimed.Equal(tomorrow) || rec.Report.Status != trivy.Succeeded {
+					t.Fatalf("record after next scan = %+v, %v; want succeeded claim at %s", rec, err, tomorrow)
+				}
+				if updates, scans := scanner.counts(); updates != 1 || scans != 1 {
+					t.Fatalf("next slot calls: updates=%d scans=%d, want 1 each", updates, scans)
+				}
+				if snap := w.Snapshot(); snap.Status != trivy.Succeeded || !snap.Slot.Equal(tomorrow) {
+					t.Fatalf("Snapshot after next scan = (status=%q slot=%s), want (succeeded %s)", snap.Status, snap.Slot, tomorrow)
+				}
+			})
+		})
+	}
 }
 
 func TestWorkerClaimsBeforeStartingScanner(t *testing.T) {
@@ -916,7 +1185,9 @@ func TestWorkerPreservesSuccessOnEveryFailure(t *testing.T) {
 				if err != nil {
 					t.Fatalf("loadRecord() = %v", err)
 				}
-				if !rec.Report.LastSuccess.Equal(priorSuccess) || rec.Report.Reason != tc.wantReason || len(rec.Report.Images) != 1 {
+				if rec.Report.Status != trivy.Failed || !rec.Claimed.Equal(day2) || !rec.Report.Slot.Equal(day2) ||
+					!rec.Report.LastSuccess.Equal(priorSuccess) || rec.Report.Reason != tc.wantReason || len(rec.Report.Images) != 1 ||
+					rec.Report.Images[0].ID != priorImages[0].ID || !slices.Equal(rec.Report.Images[0].Findings, priorImages[0].Findings) {
 					t.Fatalf("persisted record = %+v, want preserved success and reason %q", rec.Report, tc.wantReason)
 				}
 			})
@@ -1261,6 +1532,20 @@ func TestWorkerScansUnchangedImageAgainTomorrow(t *testing.T) {
 }
 
 func TestWorkerReclaimsOnlyAbandonedScannerTemporaryFiles(t *testing.T) {
+	t.Run("missing_scanner_root_is_not_created", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "missing")
+		w, _ := defaultWorkerFixture(t.TempDir(), 2, time.UTC, trivy.Runner{Dir: root})
+		if err := w.Load(time.Date(2026, 12, 16, 1, 0, 0, 0, time.UTC)); err != nil {
+			t.Fatal(err)
+		}
+		if got := w.Snapshot(); got.Status != trivy.Pending {
+			t.Fatalf("missing scanner root health = %s/%s, want pending", got.Status, got.Reason)
+		}
+		if _, err := os.Lstat(root); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("cleanup created missing root: %v", err)
+		}
+	})
+
 	t.Run("reclaims_only_private_tmp_root", func(t *testing.T) {
 		workerDir := t.TempDir()
 		runnerDir := t.TempDir()
@@ -1906,7 +2191,7 @@ func TestWorkerLoadPublishesPersistedSnapshotBeforeRun(t *testing.T) {
 		Advisory: "CVE-2026-0001", Package: "openssl", Installed: "3.0.0", Fixed: "3.0.1", Severity: "CRITICAL",
 	}
 
-	t.Run("persisted_success_visible_before_run_and_not_reloaded", func(t *testing.T) {
+	t.Run("persisted_success_visible_before_run_without_repeated_cleanup", func(t *testing.T) {
 		dir := t.TempDir()
 		synctest.Test(t, func(t *testing.T) {
 			day1, err := trivy.Next(2, time.UTC, trivy.Now())
@@ -1955,7 +2240,7 @@ func TestWorkerLoadPublishesPersistedSnapshotBeforeRun(t *testing.T) {
 				t.Fatalf("CleanTemp calls after Load = %d, want 1", gotCalls)
 			}
 
-			// Starting Run on an already-loaded worker must not reload or clean again.
+			// Starting Run rechecks the saved record without repeating cleanup.
 			ctx, cancel := context.WithCancel(context.Background())
 			done := startWorker(ctx, w2)
 			synctest.Wait()
@@ -1963,7 +2248,7 @@ func TestWorkerLoadPublishesPersistedSnapshotBeforeRun(t *testing.T) {
 			awaitDone(t, done, time.Hour, "worker exit")
 
 			if gotCalls := cleanCalls.Load(); gotCalls != 1 {
-				t.Fatalf("CleanTemp calls after Run = %d, want 1 (Run must not reload)", gotCalls)
+				t.Fatalf("CleanTemp calls after Run = %d, want 1 (Run must not clean again)", gotCalls)
 			}
 		})
 	})
