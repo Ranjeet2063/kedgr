@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -98,7 +99,7 @@ func TestServerCheckStates(t *testing.T) {
 			t.Errorf("%s interval=%s failures=%d, want 30s and 2", name, ch.Interval(), ch.Failures())
 		}
 		got := ch.Run(context.Background())
-		if got != wantRes {
+		if !reflect.DeepEqual(got, wantRes) {
 			t.Errorf("%s = %+v, want %+v", name, got, wantRes)
 		}
 	}

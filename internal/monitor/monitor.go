@@ -48,7 +48,13 @@ const (
 )
 
 // Result is one run of a check.
-type Result struct{ State, Detail string }
+type Result struct {
+	State, Detail string
+	// Nil Findings means no inventory; an empty non-nil slice establishes absence.
+	Findings []Finding
+	// FindingsIncomplete prevents missing evidence from establishing absence.
+	FindingsIncomplete bool
+}
 
 // Check is one scheduled condition.
 type Check interface {
