@@ -29,7 +29,7 @@ func TestProbeRecognizesWildcardSwarmManagement(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir, _ := shellFixture(t)
-			script := fmt.Sprintf(probeScript, shellQuote("p5net"))
+			script := probeCommand("p5net")
 			start := strings.Index(script, "for table in /proc/net/tcp /proc/net/tcp6; do")
 			if start < 0 {
 				t.Fatal("wildcard socket probe missing")
