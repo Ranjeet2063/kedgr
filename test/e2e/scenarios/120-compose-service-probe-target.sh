@@ -63,7 +63,7 @@ YML
       cat >>"$mdir/kedgr.yml" <<YML
   $probe:
     service: {app: $app$role, port: 80}
-    interval: 2s
+    interval: 5s
     timeout: 2s
     failures: 1
 YML
