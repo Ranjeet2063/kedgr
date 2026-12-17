@@ -26,10 +26,8 @@ cfg="$private/cli.json"
 mdir="$private/manifest"
 mkdir -p "$mdir" || die "cannot make the manifest directory"
 cli() { local cmd=$1; shift; "$BIN" "$cmd" -e "$ENVN" --config "$cfg" "$@"; }
-probes=()
-write_probe_manifest() {
-  local probe app role
-  cat >"$mdir/kedgr.yml" <<YML
+# Service probes belong to app releases; apply alone does not install them.
+cat >"$mdir/kedgr.yml" <<YML
 project: $PROJECT
 network: $NETWORK
 servers:
@@ -53,23 +51,28 @@ apps:
     kind: compose
     file: gamma.yml
     placement: {server: a}
-YML
-  if [ "${#probes[@]}" -gt 0 ]; then
-    echo 'probes:' >>"$mdir/kedgr.yml"
-    for probe in "${probes[@]}"; do
-      app=${probe%%_*}
-      role=', role: web'
-      [ "$probe" != alpha_only ] || role=
-      cat >>"$mdir/kedgr.yml" <<YML
-  $probe:
-    service: {app: $app$role, port: 80}
+probes:
+  alpha_named:
+    service: {app: alpha, role: web, port: 80}
+    interval: 5s
+    timeout: 2s
+    failures: 1
+  alpha_only:
+    service: {app: alpha, port: 80}
+    interval: 5s
+    timeout: 2s
+    failures: 1
+  beta_web:
+    service: {app: beta, role: web, port: 80}
+    interval: 5s
+    timeout: 2s
+    failures: 1
+  gamma_web:
+    service: {app: gamma, role: web, port: 80, path: /}
     interval: 5s
     timeout: 2s
     failures: 1
 YML
-    done
-  fi
-}
 for app in alpha beta gamma; do
   cat >"$mdir/$app.yml" <<YML
 services:
@@ -89,7 +92,6 @@ networks:
     name: ${KEDGR_NETWORK}
 YML
 done
-write_probe_manifest
 
 "$BIN" setup -e "$ENVN" --server a --binary "$BIN" --no-install-docker \
   --manifest-dir "$mdir" --config "$cfg" --json </dev/null >"$private/setup.json" 2>"$LOG/compose-probe-setup.stderr" ||
@@ -122,16 +124,18 @@ check_state() {
   checks=$(cli checks --json </dev/null) || return 1
   jq -e --arg n "probe:$1" --arg s "$2" '[.[] | select(.name == $n)] | length == 1 and .[0].state == $s' <<<"$checks" >/dev/null
 }
-wait_check() {
-  local attempt
-  for attempt in $(seq 1 8); do
-    wait_for "probe:$1=$2" check_state "$1" "$2" 2>/dev/null && return 0
+# Extend lib.sh's polling helper to the monitor's rebuild window, with an elapsed-time deadline.
+poll_until() {
+  local deadline=$((SECONDS + $1))
+  shift
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    wait_for "$@" 2>/dev/null && return 0
   done
   return 1
 }
 assert_probe() {
-  local name=$1 want=$2
-  if wait_check "$name" "$want"; then
+  local name=$1 want=$2 got
+  if poll_until 180 "probe:$name=$want" check_state "$name" "$want"; then
     pass "$name reaches $want"
   else
     printf '%s\n' "$checks" >"$LOG/compose-probe-$name.json"
@@ -139,13 +143,12 @@ assert_probe() {
     fail "$name reaches $want" "want '$want', got '$got'"
   fi
 }
-add_probes() {
-  probes+=("$@")
-  write_probe_manifest
-  cli apply --manifest-dir "$mdir" >"$LOG/compose-probe-apply-${probes[-1]}.out" 2>&1 || die "cannot apply probes"
+probes_installed() {
+  checks=$(cli checks --json </dev/null) || return 1
+  jq -e '[.[] | .name | select(startswith("probe:"))] | sort ==
+    ["probe:alpha_named", "probe:alpha_only", "probe:beta_web", "probe:gamma_web"]' <<<"$checks" >/dev/null
 }
-
-add_probes alpha_named alpha_only beta_web
+poll_until 180 "all deployed service probes" probes_installed || die "deploys did not install all four service probes"
 assert_probe alpha_named ok
 assert_probe alpha_only ok
 assert_probe beta_web critical
@@ -153,38 +156,55 @@ assert_probe beta_web critical
 # A single complete listing proves both replica identities and states before any stop or start.
 gamma_project="$PROJECT-$ENVN-gamma"
 gamma=$(complete_listing inside "$server_a" docker ps -a --filter "label=com.docker.compose.project=$gamma_project" \
-  --format '{{.Label "com.docker.compose.container-number"}} {{.Names}} {{.State}}') || die "cannot list gamma's containers"
-expect_eq "gamma starts with two running replicas" \
-  "$(printf '1 %s-web-1 running\n2 %s-web-2 running' "$gamma_project" "$gamma_project")" "$(sort <<<"$gamma")"
+  --filter label=com.docker.compose.service=web \
+  --format '{{.Label "com.docker.compose.container-number"}} {{.ID}} {{.State}}') || die "cannot list gamma's containers"
 [ "$(wc -l <<<"$gamma")" -eq 2 ] || die "gamma does not have two replicas"
-replica1="$gamma_project-web-1"
-replica2="$gamma_project-web-2"
-web_ready() { inside "$server_a" docker exec "$1" wget -q -O /dev/null http://127.0.0.1/ </dev/null; }
-wait_for "gamma replica 1's listener" web_ready "$replica1" || die "replica 1 did not listen"
-wait_for "gamma replica 2's listener" web_ready "$replica2" || die "replica 2 did not listen"
+replica1=$(awk '$1 == "1" && $3 == "running" {print $2}' <<<"$gamma")
+replica2=$(awk '$1 == "2" && $3 == "running" {print $2}' <<<"$gamma")
+[[ "$replica1" =~ ^[0-9a-f]+$ && "$replica2" =~ ^[0-9a-f]+$ ]] || die "gamma does not have running replicas 1 and 2: $gamma"
+pass "gamma starts with two running replicas"
 assert_gamma_states() {
   local listing
   listing=$(complete_listing inside "$server_a" docker ps -a --filter "label=com.docker.compose.project=$gamma_project" \
-    --format '{{.Names}} {{.State}}') || die "cannot list gamma's states"
+    --format '{{.ID}} {{.State}}') || die "cannot list gamma's states"
   expect_eq "gamma replicas are $1 and $2" \
-    "$(printf '%s %s\n%s %s' "$replica1" "$1" "$replica2" "$2")" "$(sort <<<"$listing")"
+    "$(printf '%s %s\n%s %s' "$replica1" "$1" "$replica2" "$2" | sort)" "$(sort <<<"$listing")"
+}
+replica_running() {
+  local listing
+  listing=$(complete_listing inside "$server_a" docker ps --format '{{.ID}}') || return 1
+  grep -Fxq -- "$1" <<<"$listing"
+}
+# No readiness client sends HTTP here: a request in this window must come from gamma_web's helper.
+has_request() {
+  requests=$(inside "$server_a" docker logs --since "$2" "$1" </dev/null 2>&1) || return 1
+  grep -Eq '"GET / HTTP/1\.[01]" 200 ' <<<"$requests"
+}
+assert_gamma_request() {
+  local replica=$1 since=$2 label=$3
+  if poll_until 180 "$label's HTTP request" has_request "$replica" "$since"; then
+    assert_probe gamma_web ok
+    pass "$label receives the gamma_web request"
+  else
+    printf '%s\n' "$requests" >"$LOG/compose-probe-$label.log"
+    fail "$label receives the gamma_web request" "no GET / after the replica change within 180s"
+  fi
 }
 
+t1=$(inside "$server_a" date -u +%Y-%m-%dT%H:%M:%S.%NZ </dev/null) || die "cannot read A's clock"
 inside "$server_a" docker stop "$replica2" >/dev/null </dev/null || die "cannot stop replica 2"
 assert_gamma_states running exited
-add_probes gamma_r1_running
-assert_probe gamma_r1_running ok
+assert_gamma_request "$replica1" "$t1" gamma_r1_running
 
 inside "$server_a" docker start "$replica2" >/dev/null </dev/null || die "cannot start replica 2"
-wait_for "gamma replica 2's listener" web_ready "$replica2" || die "replica 2 did not listen after starting"
+wait_for "gamma replica 2 running" replica_running "$replica2" || die "replica 2 did not start"
+t2=$(inside "$server_a" date -u +%Y-%m-%dT%H:%M:%S.%NZ </dev/null) || die "cannot read A's clock again"
 inside "$server_a" docker stop "$replica1" >/dev/null </dev/null || die "cannot stop replica 1"
 assert_gamma_states exited running
-add_probes gamma_r2_running
-assert_probe gamma_r2_running ok
+assert_gamma_request "$replica2" "$t2" gamma_r2_running
 
 inside "$server_a" docker stop "$replica2" >/dev/null </dev/null || die "cannot stop replica 2 again"
 assert_gamma_states exited exited
-add_probes gamma_down
-assert_probe gamma_down critical
+assert_probe gamma_web critical
 
 finish
