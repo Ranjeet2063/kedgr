@@ -103,8 +103,8 @@ func TestServiceProbeTargetsNameTheOverlayService(t *testing.T) {
 		"bound image role":      {manifest.ServiceProbe{App: "api", Port: 8080}, "lab-api-web", ""},
 		"role named":            {manifest.ServiceProbe{App: "api", Role: "web", Port: 8080}, "lab-api-web", ""},
 		"not deployed yet":      {manifest.ServiceProbe{App: "worker", Role: "job", Port: 9000}, "demo-lab-worker-job", ""},
-		"compose, only service": {manifest.ServiceProbe{App: "db", Port: 5432}, "postgres", ""},
-		"compose, role named":   {manifest.ServiceProbe{App: "db", Role: "postgres", Port: 5432}, "postgres", ""},
+		"compose, only service": {manifest.ServiceProbe{App: "db", Port: 5432}, "demo-lab-db-postgres-1", ""},
+		"compose, role named":   {manifest.ServiceProbe{App: "db", Role: "postgres", Port: 5432}, "demo-lab-db-postgres-1", ""},
 		"unknown app":           {manifest.ServiceProbe{App: "ghost", Port: 1}, "", "probe target unknown: app not in the manifest"},
 	}
 	for name, tc := range cases {
@@ -121,6 +121,34 @@ func TestServiceProbeTargetsNameTheOverlayService(t *testing.T) {
 	}
 	if !reflect.DeepEqual(asked, []string{"demo-lab-db"}) {
 		t.Errorf("Compose project asked for %v", asked)
+	}
+}
+
+func TestComposeServiceProbeTargetsOwnProjectContainer(t *testing.T) {
+	s := openIngressStore(t)
+	ctx := context.Background()
+	twoAppsManifest := `{"project":"demo","network":"demo",
+		"apps":{
+			"alpha":{"kind":"compose","file":"alpha/compose.yml"},
+			"beta":{"kind":"compose","file":"beta/compose.yml"}},
+		"probes":{
+			"alpha_web":{"service":{"app":"alpha","role":"web","port":8080},"interval":"10s","timeout":"2s"},
+			"beta_web":{"service":{"app":"beta","role":"web","port":8080},"interval":"10s","timeout":"2s"}}}`
+	m, err := manifest.DecodeJSON([]byte(twoAppsManifest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := NewMonitoring(monitoringConfig(""), nil, &deploy.Controller{Store: s, Environment: "lab"}, func(string) {})
+	gotAlpha, err := w.serviceTarget(ctx, *m, manifest.ServiceProbe{App: "alpha", Role: "web", Port: 8080})
+	if err != nil || gotAlpha != "demo-lab-alpha-web-1" {
+		t.Fatalf("alpha serviceTarget = %q, %v; want %q", gotAlpha, err, "demo-lab-alpha-web-1")
+	}
+	gotBeta, err := w.serviceTarget(ctx, *m, manifest.ServiceProbe{App: "beta", Role: "web", Port: 8080})
+	if err != nil || gotBeta != "demo-lab-beta-web-1" {
+		t.Fatalf("beta serviceTarget = %q, %v; want %q", gotBeta, err, "demo-lab-beta-web-1")
+	}
+	if gotAlpha == gotBeta || gotAlpha == "web" || gotBeta == "web" {
+		t.Fatalf("expected distinct project container names, got alpha=%q beta=%q", gotAlpha, gotBeta)
 	}
 }
 
@@ -185,7 +213,7 @@ func TestServiceProbeChecksSendTheirProbeToTheHelper(t *testing.T) {
 	}
 	want := []monitor.HelperProbe{
 		{Kind: monitor.KindHTTP, Target: "lab-api-web:8080", Path: "/health", TimeoutMS: 2000, Expect: []int{200}},
-		{Kind: monitor.KindTCP, Target: "postgres:5432", TimeoutMS: 2000},
+		{Kind: monitor.KindTCP, Target: "demo-lab-db-postgres-1:5432", TimeoutMS: 2000},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("probes sent:\n got %+v\nwant %+v", got, want)

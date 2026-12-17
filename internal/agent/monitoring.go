@@ -351,7 +351,7 @@ func (w *Monitoring) serviceCheck(ctx context.Context, name string, m manifest.M
 }
 
 // serviceTarget returns the name a service probe reaches on the overlay network: the Swarm service of an image app's role,
-// or the Compose service of a Compose app. The error is the check's detail when no name is known.
+// or the app's own Compose container name for a Compose app. The error is the check's detail when no name is known.
 func (w *Monitoring) serviceTarget(ctx context.Context, m manifest.Manifest, s manifest.ServiceProbe) (string, error) {
 	app, ok := m.Apps[s.App]
 	if !ok {
@@ -383,19 +383,42 @@ func (w *Monitoring) serviceTarget(ctx context.Context, m manifest.Manifest, s m
 		// Not deployed yet (or unit 1 unbound): the name the deploy gives unit 1's Swarm service.
 		return m.ServiceName(w.cfg.Environment, s.App, role), nil
 	case "compose":
+		project := m.ComposeProject(w.cfg.Environment, s.App)
 		if s.Role != "" {
-			return s.Role, nil
+			return w.composeServiceTarget(ctx, project, s.Role), nil
 		}
-		services, err := w.composeServices(ctx, m.ComposeProject(w.cfg.Environment, s.App))
+		services, err := w.composeServices(ctx, project)
 		if err != nil {
 			return "", errors.New("probe target unknown: Compose services unavailable")
 		}
 		if len(services) != 1 {
 			return "", errors.New("probe target unknown: name the Compose service as role")
 		}
-		return services[0], nil
+		return w.composeServiceTarget(ctx, project, services[0]), nil
 	}
 	return "", errors.New("probe target unknown")
+}
+
+// composeServiceTarget returns the container name a probe or route should reach for a Compose service on the shared
+// network, preferring the deployed container's name (which honours custom container_name) and falling back to
+// "<project>-<service>-1".
+func (w *Monitoring) composeServiceTarget(ctx context.Context, project, service string) string {
+	if h, err := agentHost(w.engine); err == nil {
+		if containers, err := h.InventoryContainers(ctx); err == nil {
+			for _, c := range containers {
+				oneOff := c.Labels["com.docker.compose.oneoff"]
+				if c.Labels["com.docker.compose.project"] != project || oneOff == "True" || oneOff == "true" {
+					continue
+				}
+				if c.Labels["com.docker.compose.service"] == service && len(c.Names) > 0 {
+					if name := strings.TrimPrefix(c.Names[0], "/"); name != "" {
+						return name
+					}
+				}
+			}
+		}
+	}
+	return project + "-" + service + "-1"
 }
 
 // projectServices returns the sorted names of the services of a Compose project that have containers, one-off runs
