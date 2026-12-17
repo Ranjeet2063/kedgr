@@ -85,7 +85,7 @@ func goldenSetupServers(t *testing.T) string {
 
 func goldenChecksAccept(t *testing.T) string {
 	t.Setenv("NO_COLOR", "1")
-	result := api.AcceptedPublicPorts{Server: "vmi2947089", Accepted: []string{
+	result := api.AcceptedPublicPorts{Server: "vps-12345", Accepted: []string{
 		"2377 Swarm management on ::",
 		"6501 on 0.0.0.0",
 		"7946 Swarm gossip on ::",

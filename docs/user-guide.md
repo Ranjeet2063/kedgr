@@ -2215,7 +2215,7 @@ kedgr checks accept public_ports -e prod
 
 <!-- kedgr-output: checks-accept.golden -->
 ```text
-accepted public ports on server vmi2947089:
+accepted public ports on server vps-12345:
   2377 Swarm management on ::
   6501 on 0.0.0.0
   7946 Swarm gossip on ::
@@ -2225,7 +2225,7 @@ Run `kedgr doctor -e prod` again to verify the live result. Acceptance wakes the
 
 The command needs a person's `admin` token for the selected environment. Every agent token is refused, even on an unprotected environment, without an approval. Use `--project PROJECT` and `--config FILE` to select the same agent as `checks --cluster`; `--json` returns `server` and the full `accepted` array. The server is the control agent's own server. Acceptance applies to every environment that agent hosts, and another agent keeps its own set. It grants no access to server alert credentials.
 
-Each call takes a fresh reading and replaces the entire accepted set. Repeating it with unchanged bindings gives the same result. A complete empty reading clears it and prints `no public ports on server vmi2947089; accepted set cleared` for the example server. If a source cannot be read, acceptance stays unchanged. There is no individual-port selection or dry run. An older agent without this endpoint is refused with `this agent does not support accepting public ports; upgrade it with kedgr setup`.
+Each call takes a fresh reading and replaces the entire accepted set. Repeating it with unchanged bindings gives the same result. A complete empty reading clears it and prints `no public ports on server vps-12345; accepted set cleared` for the example server. If a source cannot be read, acceptance stays unchanged. There is no individual-port selection or dry run. An older agent without this endpoint is refused with `this agent does not support accepting public ports; upgrade it with kedgr setup`.
 
 Acceptance changes monitoring only. It never checks or changes UFW, proves outside reachability, or changes Docker's publications.
 
