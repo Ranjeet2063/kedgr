@@ -4753,6 +4753,7 @@ If you rely on any of these scenarios, test them in a non-production environment
 - **SSH and server addresses** — SSH through jump hosts, a reboot that preserves the server's address and the v1.0.0 agent's error message and recovery procedure after an address change (see "The server's address changed").
 - **S3** — Providers other than Cloudflare R2, interruption by `kill -9` during a snapshot and large state databases.
 - **Scheduled backups** — Automatic backups and state snapshots on a rebuilt server.
+- **Public ports** — Finding alerts through Telegram (only a webhook was used), and setup's notice for an existing Swarm manager that listens on every address.
 - **Trivy** — Scans on production servers and Trivy alerts delivered through Telegram.
 - **OpenTelemetry** — Sending data to a collector over HTTPS, backend authorization and whether the agent meets its 30 MB memory target with telemetry enabled.
 - **Approvals** — Expiry after the default 15 minutes and an agent restart while an approval is pending.
