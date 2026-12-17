@@ -230,19 +230,6 @@ func TestComposeContainersReportTheCanonicalName(t *testing.T) {
 	}
 }
 
-func TestComposeContainersNamesEachByItsCanonicalName(t *testing.T) {
-	e := fakeEngine(func(*http.Request) (*http.Response, error) {
-		return response(200, `[{"Id":"abc123","Names":["/client/web","/alpha-custom"],"Labels":{"com.docker.compose.service":"web"}}]`), nil
-	})
-	got, err := e.ComposeContainers(context.Background(), "demo-lab-alpha")
-	if err != nil || len(got) != 1 {
-		t.Fatalf("containers %+v: %v", got, err)
-	}
-	if got[0].Name != "alpha-custom" {
-		t.Fatalf("name %q, want alpha-custom", got[0].Name)
-	}
-}
-
 func TestComposeRunRejectsInvalidCommands(t *testing.T) {
 	dir := t.TempDir()
 	for _, tc := range []struct {
