@@ -30,7 +30,7 @@ changes = {
 \t\tevaluatedAt = trivy.Now()
 \t}
 \tres := m.execute(ctx, check)''',
-    '\t\tm.notify(ctx, t, now)\n': '''\t\tm.notify(ctx, t, now)
+    '\t\tm.notify(ctx, t, now, changes)\n': '''\t\tm.notify(ctx, t, now, changes)
 \t\tif !evaluatedAt.IsZero() {
 \t\t\tf, err := os.OpenFile("/var/lib/kedgr-faketrivy/monitor.jsonl", os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0600)
 \t\t\tif err != nil { panic(err) }
