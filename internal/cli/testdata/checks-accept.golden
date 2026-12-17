@@ -1,0 +1,4 @@
+accepted public ports on server vps-12345:
+  2377 Swarm management on ::
+  6501 on 0.0.0.0
+  7946 Swarm gossip on ::

@@ -142,6 +142,15 @@ type exposedPort struct {
 	Published bool
 }
 
+func (p exposedPort) key() string {
+	return net.JoinHostPort(p.Address, strconv.Itoa(int(p.Port)))
+}
+
+type publicPortReading struct {
+	ports   []exposedPort
+	missing []string
+}
+
 // exposures returns the public exposures: the public listeners and the TCP ports that containers publish on a public address.
 // A listener and a published port on the same address and port are one exposure, which is marked published. The result is
 // sorted by port, then address.
@@ -212,17 +221,25 @@ func portLine(p exposedPort, agentPort uint16) string {
 }
 
 // publicPortsResult is the public_ports check's result for the exposures ex, the sources that could not be read in missing,
-// and the agent's own port. It warns about every exposure but the quiet ports, which are listed. It is unknown when nothing
+// and the agent's own port. It warns about unaccepted exposures except quiet ports, which are listed. It is unknown when nothing
 // warns and a source is missing, so a source that cannot be read is never taken for no exposure.
-func publicPortsResult(ex []exposedPort, missing []string, agentPort uint16) monitor.Result {
-	warn := false
-	lines := make([]string, 0, len(ex))
+func publicPortsResult(ex []exposedPort, missing []string, agentPort uint16, accepted map[string]bool) monitor.Result {
+	findings := make([]monitor.Finding, 0)
+	var warningLines, quietLines, acceptedLines []string
 	for _, p := range ex {
-		if !slices.Contains(quietPorts, p.Port) {
-			warn = true
+		line := portLine(p, agentPort)
+		switch {
+		case accepted[p.key()]:
+			acceptedLines = append(acceptedLines, line+" (accepted)")
+		case slices.Contains(quietPorts, p.Port):
+			quietLines = append(quietLines, line)
+		default:
+			warningLines = append(warningLines, line)
+			findings = append(findings, monitor.Finding{Key: p.key(), Text: line})
 		}
-		lines = append(lines, portLine(p, agentPort))
 	}
+	lines := append(warningLines, quietLines...)
+	lines = append(lines, acceptedLines...)
 	var parts []string
 	if len(lines) > 0 {
 		parts = append(parts, "listening on a public address: "+strings.Join(lines, ", ")+". A listening port is not proof that it is reachable, since a firewall may sit in front.")
@@ -235,12 +252,12 @@ func publicPortsResult(ex []exposedPort, missing []string, agentPort uint16) mon
 	}
 	state := monitor.OK
 	switch {
-	case warn:
+	case len(findings) > 0:
 		state = monitor.Warning
 	case len(missing) > 0:
 		state = monitor.Unknown
 	}
-	return monitor.Result{State: state, Detail: strings.Join(parts, " ")}
+	return monitor.Result{State: state, Detail: strings.Join(parts, " "), Findings: findings, FindingsIncomplete: len(missing) > 0}
 }
 
 // agentPortOf returns the port of the agent's listen address, or 0 when it has none.
@@ -256,9 +273,24 @@ func agentPortOf(listen string) uint16 {
 	return uint16(n)
 }
 
+type acceptedPortsReader func(context.Context) (map[string]bool, error)
+
 // publicPorts is the public_ports check: the public listeners of the host and the ports that containers publish on a public
 // address. e is nil when Docker cannot be asked, and listen is the agent's listen address.
-func publicPorts(ctx context.Context, e *engine.Engine, listen string) monitor.Result {
+func publicPorts(ctx context.Context, e *engine.Engine, listen string, accepted acceptedPortsReader) monitor.Result {
+	var keys map[string]bool
+	if accepted != nil {
+		var err error
+		keys, err = accepted(ctx)
+		if err != nil {
+			return monitor.Result{State: monitor.Unknown, Detail: "accepted public ports unavailable"}
+		}
+	}
+	reading := readPublicPorts(ctx, e)
+	return publicPortsResult(reading.ports, reading.missing, agentPortOf(listen), keys)
+}
+
+func readPublicPorts(ctx context.Context, e *engine.Engine) publicPortReading {
 	var missing []string
 	listeners, err := readListeners(hostFiles)
 	if err != nil {
@@ -269,11 +301,20 @@ func publicPorts(ctx context.Context, e *engine.Engine, listen string) monitor.R
 		missing = append(missing, "container ports")
 	} else {
 		published, err = host.PublishedPorts(ctx)
+		if err == nil {
+			for _, p := range published {
+				if p.Type == "tcp" && net.ParseIP(p.IP) == nil {
+					err = errors.New("invalid container port inventory")
+					break
+				}
+			}
+		}
 		if err != nil {
 			missing = append(missing, "container ports")
+			published = nil
 		}
 	}
-	return publicPortsResult(exposures(listeners, published), missing, agentPortOf(listen))
+	return publicPortReading{ports: exposures(listeners, published), missing: missing}
 }
 
 // rebootMechanism reports whether the host provides the reboot-required file. The update notifier writes it, so a host without
@@ -311,9 +352,9 @@ func packageNames(b []byte) []string {
 
 // hostChecks returns the monitor's host checks: the public ports, and the reboot check when the host provides the mechanism.
 // Neither is critical; both warn and change nothing on the host.
-func hostChecks(e *engine.Engine, listen string) []monitor.Check {
+func hostChecks(e *engine.Engine, listen string, accepted acceptedPortsReader) []monitor.Check {
 	out := []monitor.Check{monitor.NewFunc("public_ports", hostCheckInterval, 1, func(ctx context.Context) monitor.Result {
-		return publicPorts(ctx, e, listen)
+		return publicPorts(ctx, e, listen, accepted)
 	})}
 	if rebootMechanism(hostFiles) {
 		out = append(out, monitor.NewFunc("reboot_required", hostCheckInterval, 1, func(context.Context) monitor.Result {
@@ -325,10 +366,10 @@ func hostChecks(e *engine.Engine, listen string) []monitor.Check {
 
 // hostDoctorChecks is the doctor's view of hostChecks: the same results, each as a check that is never critical, so the
 // doctor still exits 0 with them.
-func hostDoctorChecks(parent context.Context, e *engine.Engine, listen string) []api.Check {
+func hostDoctorChecks(parent context.Context, e *engine.Engine, listen string, accepted acceptedPortsReader) []api.Check {
 	ctx, cancel := context.WithTimeout(parent, hostDoctorTimeout)
 	defer cancel()
-	ports := publicPorts(ctx, e, listen)
+	ports := publicPorts(ctx, e, listen, accepted)
 	out := []api.Check{{Name: "public_ports", OK: ports.State == monitor.OK, Detail: ports.Detail}}
 	if rebootMechanism(hostFiles) {
 		reboot := rebootResult(hostFiles)

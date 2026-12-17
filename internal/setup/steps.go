@@ -691,6 +691,8 @@ func swarmInitScript(ip string) string {
 	return "docker swarm init --advertise-addr " + shellQuote(ip) + " --listen-addr " + shellQuote(listen) + " >/dev/null"
 }
 
+const swarmWildcardDetail = "manager. Swarm was created without a listen address, so ports 2377 and 7946 listen on every address. Block them with a firewall or re-create the Swarm with --listen-addr."
+
 func swarmStep(ctx context.Context, s *Session) (string, string, error) {
 	ip := s.swarmAddr()
 	advertise := fmt.Sprintf("would turn on Swarm advertising %s", ip)
@@ -709,6 +711,9 @@ func swarmStep(ctx context.Context, s *Session) (string, string, error) {
 	switch f.SwarmState {
 	case "active":
 		if f.SwarmManager {
+			if f.SwarmWildcard {
+				return StatusOK, swarmWildcardDetail, nil
+			}
 			return StatusOK, "manager", nil
 		}
 		return "", "", errors.New("this server is a worker in another Swarm")

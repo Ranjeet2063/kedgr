@@ -78,6 +78,8 @@ func Open(sh Shared, f File) (*Host, error) {
 		id := c.ID()
 		c.hostedNames = names
 		c.startupChecks = h.startupChecks
+		c.acceptedPublicPorts = cluster.store.AcceptedPublicPorts
+		c.acceptPublicPorts = cluster.acceptPublicPorts
 		c.clusterChecks = cluster.ChannelChecks
 		c.clusterCheckRows = cluster.CheckRows
 		r, err := OpenRuntime(sh, c)

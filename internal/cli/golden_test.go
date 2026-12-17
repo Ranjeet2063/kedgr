@@ -95,6 +95,7 @@ func TestCLIOutput(t *testing.T) {
 		"setup-summary.golden":          goldenSetup,
 		"setup-servers.golden":          goldenSetupServers,
 		"doctor.golden":                 goldenDoctor,
+		"checks-accept.golden":          goldenChecksAccept,
 		"held-deploy.golden":            goldenHeldDeploy,
 		"skill-install.golden":          func(t *testing.T) string { return goldenSkillInstall(t, false) },
 		"skill-install-refusal.golden":  func(t *testing.T) string { return goldenSkillInstall(t, true) },

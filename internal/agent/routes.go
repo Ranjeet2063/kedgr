@@ -157,6 +157,7 @@ func declaredRoutes() []envRoute {
 		{pattern: "ingress/status", method: "GET", scope: "read", handle: (*routeRuntime).handleIngressStatus},
 		{pattern: "checks", method: "GET", scope: "read", handle: (*routeRuntime).handleChecks},
 		{pattern: "cluster/checks", method: "GET", scope: "read", handle: (*routeRuntime).handleClusterChecks},
+		jsonRoute[api.AcceptPublicPortsRequest](envRoute{pattern: "cluster/checks/public_ports/accept", method: "POST", scope: "admin"}, (*routeRuntime).handleAcceptPublicPorts),
 		{pattern: "jobs", method: "GET", scope: "read", handle: (*routeRuntime).handleJobs},
 		{pattern: "jobs/{name}/runs", method: "GET", scope: "read", handle: (*routeRuntime).handleJobRuns},
 		{pattern: "jobs/{name}/run", method: "POST", scope: "deploy", kind: "job run", summary: summarizeTarget, describeTarget: true, handle: (*routeRuntime).handleJobRun},

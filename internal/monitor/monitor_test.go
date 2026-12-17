@@ -110,6 +110,11 @@ func (c *scripted) set(st, detail string) {
 	defer c.mu.Unlock()
 	c.res = Result{State: st, Detail: detail}
 }
+func (c *scripted) setResult(res Result) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.res = res
+}
 func (c *scripted) Run(context.Context) Result {
 	c.mu.Lock()
 	defer c.mu.Unlock()

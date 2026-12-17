@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -48,7 +49,13 @@ const (
 )
 
 // Result is one run of a check.
-type Result struct{ State, Detail string }
+type Result struct {
+	State, Detail string
+	// Nil Findings means no inventory; an empty non-nil slice establishes absence.
+	Findings []Finding
+	// FindingsIncomplete prevents missing evidence from establishing absence.
+	FindingsIncomplete bool
+}
 
 // Check is one scheduled condition.
 type Check interface {
@@ -390,8 +397,8 @@ func (m *Monitor) runCheck(ctx context.Context, t *tracker) {
 	m.mu.Unlock()
 	res := m.execute(ctx, check)
 	now := m.now()
-	if m.apply(ctx, t, res, now) {
-		m.notify(ctx, t, now)
+	if changes, ok := m.apply(ctx, t, res, now); ok {
+		m.notify(ctx, t, now, changes)
 	}
 }
 
@@ -408,16 +415,21 @@ func (m *Monitor) execute(ctx context.Context, c Check) (res Result) {
 	return c.Run(runCtx)
 }
 
-// apply moves the stored state of t toward the result. It reports false when t was removed while its check ran.
+// apply moves the stored state of t toward the result, and returns how its findings differ from the delivered ones. It
+// reports false when t was removed while its check ran.
 //
 // A warning or critical state recovers after the check's success limit; other states become ok at once. Any non-ok
 // result, unknown included, counts toward the failure limit. Before either limit the state stays as it was.
-func (m *Monitor) apply(ctx context.Context, t *tracker, res Result, now time.Time) bool {
+//
+// apply alone forgets delivered findings: those a complete inventory no longer shows, and all of them on recovery.
+// Only a result that reports the stored warning or critical state is compared, so an observation below a limit or an
+// unknown one neither adds findings nor establishes that one is gone.
+func (m *Monitor) apply(ctx context.Context, t *tracker, res Result, now time.Time) (findingChange, bool) {
 	res = normalize(res)
 	m.mu.Lock()
 	if m.trackers[t.name] != t {
 		m.mu.Unlock()
-		return false
+		return findingChange{}, false
 	}
 	prev := t.cur
 	next := prev
@@ -464,7 +476,16 @@ func (m *Monitor) apply(ctx context.Context, t *tracker, res Result, now time.Ti
 		}
 		next.Incident = state.CheckIncident{}
 	}
-	changed := next.State != prev.State || next.Detail != prev.Detail || !next.Since.Equal(prev.Since) || next.Incident != prev.Incident || next.Summary != prev.Summary
+	var changes findingChange
+	switch {
+	case next.State == OK:
+		next.DeliveredKeys = nil
+	case next.State == res.State && (next.State == Warning || next.State == Critical) && res.Findings != nil:
+		changes = compareFindings(prev.DeliveredKeys, res)
+		next.DeliveredKeys = changes.retained
+	}
+	changed := next.State != prev.State || next.Detail != prev.Detail || !next.Since.Equal(prev.Since) || next.Incident != prev.Incident ||
+		next.Summary != prev.Summary || !slices.Equal(next.DeliveredKeys, prev.DeliveredKeys)
 	t.cur = next
 	var storeErr error
 	if changed || t.dirty {
@@ -474,13 +495,14 @@ func (m *Monitor) apply(ctx context.Context, t *tracker, res Result, now time.Ti
 	if storeErr != nil {
 		m.logOnce(t, "check state not stored for "+t.name)
 	}
-	return true
+	return changes, true
 }
 
-// notify sends the alert that the stored state calls for, or a reminder while a notified check keeps failing. A failed
-// send is retried on a later run, but no sooner than retryAfter after the failure. The notified state is recorded only
-// once the send succeeds.
-func (m *Monitor) notify(ctx context.Context, t *tracker, now time.Time) {
+// notify sends the alert that the stored state calls for, or a reminder while a notified check keeps failing. Findings
+// that apply found new during a delivered incident get their own alert at once, whatever the reminder setting, and a
+// reminder due on the same run follows it. A failed send is retried on a later run, but no sooner than retryAfter after
+// the failure. The notified state is recorded only once the send succeeds.
+func (m *Monitor) notify(ctx context.Context, t *tracker, now time.Time, changes findingChange) {
 	if m.Notifier == nil {
 		m.discardSummary(ctx, t)
 		return
@@ -491,6 +513,7 @@ func (m *Monitor) notify(ctx context.Context, t *tracker, now time.Time) {
 	m.mu.Unlock()
 	failing := cur.State == Warning || cur.State == Critical
 	liveFailure := failing && (!cur.Incident.Delivered || cur.State != cur.NotifiedState)
+	newFindings := failing && cur.Incident.Delivered && !liveFailure && len(changes.added) > 0
 	pendingSummary := cur.Summary.Count > 0
 	sendSummary := pendingSummary && cur.State == OK
 	// A failure notified after the summarized incident still needs its own recovery.
@@ -505,7 +528,12 @@ func (m *Monitor) notify(ctx context.Context, t *tracker, now time.Time) {
 		return
 	}
 	nctx, cancel := context.WithTimeout(ctx, notifyTimeout)
-	defer cancel()
+	defer func() { cancel() }()
+	// renew gives the second alert of a run its own deadline, as the first one had.
+	renew := func() {
+		cancel()
+		nctx, cancel = context.WithTimeout(ctx, notifyTimeout)
+	}
 	n, reminder, err := m.Notifier(nctx)
 	if err == nil && n == nil {
 		m.discardSummary(ctx, t)
@@ -519,25 +547,57 @@ func (m *Monitor) notify(ctx context.Context, t *tracker, now time.Time) {
 		return
 	}
 	reminding := !alert
-	if reminding && (reminder <= 0 || now.Sub(cur.Notified) < reminder) {
+	// The reminder clock runs from the incident's alert or last reminder; a finding alert does not move it.
+	reminderDue := reminding && reminder > 0 && now.Sub(cur.Notified) >= reminder
+	if reminding && !newFindings && !reminderDue {
 		return
 	}
 	if sendSummary {
-		if !m.sendAlert(nctx, t, n, m.alertOf(t.name, cur, true, false), true, now) || !recovery {
+		if !m.sendAlert(nctx, t, n, delivery{alert: m.alertOf(t.name, cur, true, false), kind: summaryDelivery}, now) || !recovery {
 			return
 		}
-		cancel()
-		var cancelRecovery context.CancelFunc
-		nctx, cancelRecovery = context.WithTimeout(ctx, notifyTimeout)
-		defer cancelRecovery()
+		renew()
 	}
-	m.sendAlert(nctx, t, n, m.alertOf(t.name, cur, false, reminding), false, now)
+	if newFindings {
+		found := delivery{alert: m.findingAlert(t.name, cur, changes.added), kind: findingDelivery, keys: changes.current}
+		// A reminder must not go out after a finding alert that failed, as if the findings had been told.
+		if !m.sendAlert(nctx, t, n, found, now) || !reminderDue {
+			return
+		}
+		renew()
+	}
+	d := delivery{alert: m.alertOf(t.name, cur, false, reminding), kind: reminderDelivery}
+	switch {
+	case liveFailure:
+		d.kind, d.keys = incidentDelivery, changes.current
+	case recovery:
+		d.kind = recoveryDelivery
+	}
+	m.sendAlert(nctx, t, n, d, now)
+}
+
+// deliveryKind is what one alert tells, which decides the checkpoints its delivery moves.
+type deliveryKind uint8
+
+const (
+	incidentDelivery deliveryKind = iota // a new failure or a change of its severity
+	findingDelivery                      // findings added to a delivered incident
+	reminderDelivery
+	summaryDelivery // incidents that ended before any alert reached a channel
+	recoveryDelivery
+)
+
+// delivery is one alert to send. keys are the findings it makes delivered, for an incident or finding alert.
+type delivery struct {
+	alert Alert
+	kind  deliveryKind
+	keys  []string
 }
 
 // sendAlert records one accepted delivery before another alert can be sent.
-func (m *Monitor) sendAlert(ctx context.Context, t *tracker, n Notifier, message Alert, summary bool, now time.Time) bool {
+func (m *Monitor) sendAlert(ctx context.Context, t *tracker, n Notifier, d delivery, now time.Time) bool {
 	var partial *DeliveryError
-	err := n.Notify(ctx, message)
+	err := n.Notify(ctx, d.alert)
 	if err != nil && !errors.As(err, &partial) {
 		m.alertFailed(t, now, err.Error())
 		return false
@@ -548,15 +608,27 @@ func (m *Monitor) sendAlert(ctx context.Context, t *tracker, n Notifier, message
 	var storeErr error
 	tracked := m.trackers[t.name] == t
 	if tracked {
-		// A historical summary must leave any newer checkpoint available for reminders and recovery.
-		if !summary || !t.cur.Notified.After(t.cur.Summary.Ended) {
-			t.cur.NotifiedState = message.State
-			t.cur.Notified = now
-		}
-		if summary {
+		switch d.kind {
+		case findingDelivery:
+			// The incident's own alert keeps the notified state and the reminder clock.
+		case summaryDelivery:
+			// A historical summary must leave any newer checkpoint available for reminders and recovery.
+			if !t.cur.Notified.After(t.cur.Summary.Ended) {
+				t.cur.NotifiedState = d.alert.State
+				t.cur.Notified = now
+			}
 			t.cur.Summary = state.CheckSummary{}
-		} else if message.State == Warning || message.State == Critical {
-			t.cur.Incident.Delivered = true
+		default:
+			t.cur.NotifiedState = d.alert.State
+			t.cur.Notified = now
+			if d.alert.State == Warning || d.alert.State == Critical {
+				t.cur.Incident.Delivered = true
+			}
+		}
+		// Only an alert that tells the findings makes them delivered; apply alone forgets them. An incident alert sent on a
+		// run that compared no findings carries no keys and keeps those already delivered.
+		if (d.kind == incidentDelivery || d.kind == findingDelivery) && d.keys != nil {
+			t.cur.DeliveredKeys = slices.Clone(d.keys)
 		}
 		writeCtx, cancelWrite := context.WithTimeout(context.WithoutCancel(ctx), notifyStoreTimeout)
 		storeErr = m.storeCheck(writeCtx, t)

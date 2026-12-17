@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"kedgr/internal/api"
+	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
 	"kedgr/internal/metrics"
 	"kedgr/internal/monitor"
@@ -250,6 +251,105 @@ func TestHostWarningSurvivesRestartAndRecoversOnce(t *testing.T) {
 					t.Errorf("%s: got %v, want %d deliveries", tc.detail, got, tc.count)
 				}
 			}()
+		}
+	})
+}
+
+func TestClusterPublicPortFindingsSurviveRestart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, f, _, _ := clusterRouteFile(t)
+		f.TelegramAPIURL = "http://127.0.0.1:19000"
+		f.Cluster.Alerts = &ClusterAlerts{Reminder: "0s", Telegram: &manifest.Telegram{BotTokenSecret: "TG", ChatID: "1"}, Webhook: &manifest.Webhook{URLSecret: "HOOK"}}
+		deliveries := make(chan clusterDelivery, 16)
+		initial := openCutoverCluster(t, Shared{}, f, deliveries)
+		hostname := initial.hostname
+		initial.Close()
+		cutoverCredential(t, f.Cluster, "TG", "fixture-token")
+		cutoverCredential(t, f.Cluster, "HOOK", "http://fixture.example.test/hook")
+		subject := "server " + hostname + " (demo/lab, shop/lab) public_ports: "
+		const postgres, redis = "0: 00000000:1538 00000000:0000 0A\n", "1: 00000000:18EB 00000000:0000 0A\n"
+		for i, tc := range []struct{ sockets, text string }{
+			{postgres, "🟠 " + subject + "listening on a public address: 5432 PostgreSQL on 0.0.0.0. A listening port is not proof that it is reachable, since a firewall may sit in front. Not checked: container ports."},
+			{postgres + redis, "🟠 new finding: " + subject + "6379 Redis on 0.0.0.0"},
+			{postgres + redis, ""},
+		} {
+			setHostFiles(t, map[string]string{"proc/net/tcp": tc.sockets})
+			func() {
+				c := openCutoverCluster(t, Shared{}, f, deliveries)
+				defer c.Close()
+				c.Start(context.Background())
+				synctest.Wait()
+				if row := cutoverCheck(t, c, "public_ports"); row.State != monitor.Warning || row.NotifiedState != monitor.Warning {
+					t.Fatalf("start %d: public_ports = %+v", i+1, row)
+				}
+			}()
+			var want []clusterDelivery
+			if tc.text != "" {
+				want = []clusterDelivery{{"telegram", "127.0.0.1:19000", tc.text}, {"webhook", "fixture.example.test", tc.text}}
+			}
+			got := cutoverMessages(deliveries)
+			slices.SortFunc(got, func(a, b clusterDelivery) int { return strings.Compare(a.channel, b.channel) })
+			if !slices.Equal(got, want) {
+				t.Errorf("start %d: deliveries %q, want %q", i+1, got, want)
+			}
+		}
+	})
+}
+
+func TestDeliveredPublicPortSurvivesDockerReadFailure(t *testing.T) {
+	setHostFiles(t, map[string]string{"proc/net/tcp": "0: 00000000:1538 00000000:0000 0A\n"})
+	published, _ := doctorDockerContainers(t, nil, `[{"Ports":[{"IP":"0.0.0.0","PublicPort":5432,"Type":"tcp"}]}]`)
+	failed, _ := doctorDockerContainers(t, nil, "not JSON")
+	// The readings use real Docker clients, so they are taken before the bubble, whose clock cannot wait on a socket.
+	var results []monitor.Result
+	for _, e := range []*engine.Engine{published, failed, published} {
+		results = append(results, publicPorts(context.Background(), e, "", nil))
+	}
+	if !strings.Contains(results[0].Detail, "(published by a container)") || strings.Contains(results[1].Detail, "(published by a container)") ||
+		!results[1].FindingsIncomplete {
+		t.Fatalf("readings do not lose the publication: %+v", results)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		_, f, _, _ := clusterRouteFile(t)
+		f.TelegramAPIURL = "http://127.0.0.1:19000"
+		f.Cluster.Alerts = &ClusterAlerts{Reminder: "0s", Telegram: &manifest.Telegram{BotTokenSecret: "TG", ChatID: "1"}, Webhook: &manifest.Webhook{URLSecret: "HOOK"}}
+		deliveries := make(chan clusterDelivery, 16)
+		initial := openCutoverCluster(t, Shared{}, f, deliveries)
+		initial.Close()
+		cutoverCredential(t, f.Cluster, "TG", "fixture-token")
+		cutoverCredential(t, f.Cluster, "HOOK", "http://fixture.example.test/hook")
+		for i, res := range results {
+			func() {
+				c := openCutoverCluster(t, Shared{}, f, deliveries)
+				defer c.Close()
+				m := &monitor.Monitor{Server: c.hostname, Hosted: c.hosted, Store: c.store, Notifier: c.notifier,
+					Checks: func(context.Context) []monitor.Check {
+						return []monitor.Check{monitor.NewFunc("public_ports", hostCheckInterval, 1, func(context.Context) monitor.Result { return res })}
+					}}
+				ctx, cancel := context.WithCancel(context.Background())
+				done := make(chan struct{})
+				go func() { defer close(done); m.Run(ctx) }()
+				synctest.Wait()
+				cancel()
+				<-done
+				if row := cutoverCheck(t, c, "public_ports"); !slices.Equal(row.DeliveredKeys, []string{"0.0.0.0:5432"}) || row.Detail != res.Detail {
+					t.Fatalf("reading %d: public_ports = %+v", i+1, row)
+				}
+			}()
+			// Only the first reading alerts: losing and regaining the publication keeps the delivered binding.
+			got := cutoverMessages(deliveries)
+			want := 0
+			if i == 0 {
+				want = 2
+			}
+			if len(got) != want {
+				t.Errorf("reading %d: deliveries %q, want %d", i+1, got, want)
+			}
+			for _, d := range got {
+				if !strings.HasPrefix(d.text, "🟠 server ") || !strings.Contains(d.text, "5432 PostgreSQL on 0.0.0.0 (published by a container)") {
+					t.Errorf("reading %d: unexpected delivery %+v", i+1, d)
+				}
+			}
 		}
 	})
 }

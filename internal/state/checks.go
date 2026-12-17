@@ -2,13 +2,15 @@ package state
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
 )
 
 // CheckState is the stored state of one monitored check. State is ok, warning, critical or unknown, and Since is when
 // State began. NotifiedState is the last state an alert was delivered for, empty when none was; Notified is when that
-// alert, or the latest reminder for it, was delivered.
+// alert, or the latest reminder for it, was delivered. DeliveredKeys names the findings an alert was delivered for,
+// distinct and not empty; nil when none was.
 type CheckState struct {
 	Name, State, Detail string
 	Since               time.Time
@@ -16,6 +18,7 @@ type CheckState struct {
 	Notified            time.Time
 	Incident            CheckIncident
 	Summary             CheckSummary
+	DeliveredKeys       []string
 }
 
 // CheckIncident records an ongoing failure and whether any channel received an alert for it.
@@ -37,6 +40,43 @@ const maxCheckDetail = 1024
 
 var checkStates = map[string]bool{"ok": true, "warning": true, "critical": true, "unknown": true}
 
+// errInvalidDeliveredKeys refuses a stored delivered-key value PutCheck would not have written. It names no stored
+// bytes.
+var errInvalidDeliveredKeys = errors.New("invalid stored delivered keys")
+
+// distinctKeys reports whether keys are all non-empty and distinct, as both delivered and accepted keys must be.
+func distinctKeys(keys []string) bool {
+	seen := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		if k == "" || seen[k] {
+			return false
+		}
+		seen[k] = true
+	}
+	return true
+}
+
+// encodeDeliveredKeys stores keys as a JSON array, [] when there are none.
+func encodeDeliveredKeys(keys []string) (string, error) {
+	if len(keys) == 0 {
+		return "[]", nil
+	}
+	b, err := json.Marshal(keys)
+	return string(b), err
+}
+
+// decodeDeliveredKeys reads what encodeDeliveredKeys stored, nil for none.
+func decodeDeliveredKeys(stored string) ([]string, error) {
+	var keys *[]string
+	if json.Unmarshal([]byte(stored), &keys) != nil || keys == nil || !distinctKeys(*keys) {
+		return nil, errInvalidDeliveredKeys
+	}
+	if len(*keys) == 0 {
+		return nil, nil
+	}
+	return *keys, nil
+}
+
 func fromMilli(ms int64) time.Time {
 	if ms == 0 {
 		return time.Time{}
@@ -54,7 +94,7 @@ func toMilli(t time.Time) int64 {
 // Checks returns the stored state of every check, sorted by name.
 func (s *Store) Checks(ctx context.Context) ([]CheckState, error) {
 	rows, err := s.query(ctx, `SELECT name,state,detail,since,notified_state,notified,incident_state,incident_started,incident_delivered,
-		summary_state,summary_started,summary_ended,summary_count FROM checks WHERE environment=? ORDER BY name`, s.env)
+		summary_state,summary_started,summary_ended,summary_count,delivered_keys FROM checks WHERE environment=? ORDER BY name`, s.env)
 	if err != nil {
 		return nil, err
 	}
@@ -63,8 +103,12 @@ func (s *Store) Checks(ctx context.Context) ([]CheckState, error) {
 	for rows.Next() {
 		var c CheckState
 		var since, notified, started, summaryStarted, summaryEnded int64
+		var delivered string
 		if err = rows.Scan(&c.Name, &c.State, &c.Detail, &since, &c.NotifiedState, &notified, &c.Incident.State, &started, &c.Incident.Delivered,
-			&c.Summary.State, &summaryStarted, &summaryEnded, &c.Summary.Count); err != nil {
+			&c.Summary.State, &summaryStarted, &summaryEnded, &c.Summary.Count, &delivered); err != nil {
+			return nil, err
+		}
+		if c.DeliveredKeys, err = decodeDeliveredKeys(delivered); err != nil {
 			return nil, err
 		}
 		c.Since = fromMilli(since)
@@ -79,18 +123,24 @@ func (s *Store) Checks(ctx context.Context) ([]CheckState, error) {
 // PutCheck stores the state of a check, replacing any stored state with the same name. Monitoring is not an operation,
 // so it needs no environment lock.
 func (s *Store) PutCheck(ctx context.Context, c CheckState) error {
-	if c.Name == "" || len(c.Name) > 200 || !checkStates[c.State] || c.NotifiedState != "" && !checkStates[c.NotifiedState] || len(c.Detail) > maxCheckDetail {
+	if c.Name == "" || len(c.Name) > 200 || !checkStates[c.State] || c.NotifiedState != "" && !checkStates[c.NotifiedState] || len(c.Detail) > maxCheckDetail ||
+		!distinctKeys(c.DeliveredKeys) {
 		return errors.New("invalid check state")
 	}
-	_, err := s.exec(ctx, `INSERT INTO checks(environment,name,state,detail,since,notified_state,notified,incident_state,incident_started,incident_delivered,
-		summary_state,summary_started,summary_ended,summary_count)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(environment,name) DO UPDATE SET state=excluded.state,detail=excluded.detail,
+	delivered, err := encodeDeliveredKeys(c.DeliveredKeys)
+	if err != nil {
+		return err
+	}
+	_, err = s.exec(ctx, `INSERT INTO checks(environment,name,state,detail,since,notified_state,notified,incident_state,incident_started,incident_delivered,
+		summary_state,summary_started,summary_ended,summary_count,delivered_keys)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(environment,name) DO UPDATE SET state=excluded.state,detail=excluded.detail,
 		since=excluded.since,notified_state=excluded.notified_state,notified=excluded.notified,
 		incident_state=excluded.incident_state,incident_started=excluded.incident_started,incident_delivered=excluded.incident_delivered,
-		summary_state=excluded.summary_state,summary_started=excluded.summary_started,summary_ended=excluded.summary_ended,summary_count=excluded.summary_count`,
+		summary_state=excluded.summary_state,summary_started=excluded.summary_started,summary_ended=excluded.summary_ended,summary_count=excluded.summary_count,
+		delivered_keys=excluded.delivered_keys`,
 		s.env, c.Name, c.State, c.Detail, toMilli(c.Since), c.NotifiedState, toMilli(c.Notified),
 		c.Incident.State, toMilli(c.Incident.Started), c.Incident.Delivered,
-		c.Summary.State, toMilli(c.Summary.Started), toMilli(c.Summary.Ended), c.Summary.Count)
+		c.Summary.State, toMilli(c.Summary.Started), toMilli(c.Summary.Ended), c.Summary.Count, delivered)
 	return err
 }
 

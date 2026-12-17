@@ -89,6 +89,64 @@ func dockerSteps() []Step { return Steps()[:5] }
 
 const listenIP = "172.31.250.10"
 
+func TestParseFactsSwarmWildcard(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		want  bool
+	}{
+		{"swarm_wildcard=yes", true},
+		{"", false}, {"swarm_wildcard", false}, {"swarm_wildcard=", false},
+		{"swarm_wildcard=no", false}, {"swarm_wildcard=true", false},
+		{"swarm_wildcard=yes please", false},
+	} {
+		if got := ParseFacts(tc.input).SwarmWildcard; got != tc.want {
+			t.Errorf("ParseFacts(%q).SwarmWildcard = %v, want %v", tc.input, got, tc.want)
+		}
+	}
+}
+
+func TestSwarmStepExplainsWildcardManager(t *testing.T) {
+	const want = "manager. Swarm was created without a listen address, so ports 2377 and 7946 listen on every address. Block them with a firewall or re-create the Swarm with --listen-addr."
+	for _, dry := range []bool{false, true} {
+		f := newServer(probeWith(map[string]string{"swarm_wildcard": "yes"}))
+		s := newSession(t, f, dry)
+		status, detail, err := swarmStep(t.Context(), s)
+		if err != nil || status != StatusOK || detail != want {
+			t.Fatalf("dry=%v: status=%q detail=%q error=%v", dry, status, detail, err)
+		}
+		if len(f.scripts) != 1 || len(f.changes()) != 0 {
+			t.Fatalf("dry=%v: expected only the facts probe, got %q", dry, f.scripts)
+		}
+	}
+}
+
+func TestSwarmStepKeepsBoundManagerDetail(t *testing.T) {
+	for _, observation := range []string{"no", ""} {
+		for _, dry := range []bool{false, true} {
+			probe := setUpServer()
+			if observation != "" {
+				probe = with(probe, "swarm_wildcard="+observation)
+			}
+			f := newServer(probe)
+			status, detail, err := swarmStep(t.Context(), newSession(t, f, dry))
+			if err != nil || status != StatusOK || detail != "manager" {
+				t.Fatalf("observation=%q dry=%v: status=%q detail=%q error=%v", observation, dry, status, detail, err)
+			}
+			if len(f.scripts) != 1 || len(f.changes()) != 0 {
+				t.Fatalf("expected only the facts probe, got %q", f.scripts)
+			}
+		}
+	}
+	f := newServer(probeWith(map[string]string{"swarm": "active false", "swarm_wildcard": "yes"}))
+	_, _, err := swarmStep(t.Context(), newSession(t, f, false))
+	if err == nil || err.Error() != "this server is a worker in another Swarm" {
+		t.Fatalf("worker error=%v", err)
+	}
+	if len(f.changes()) != 0 {
+		t.Fatalf("worker changes=%q", f.changes())
+	}
+}
+
 func base() []string {
 	p := setuptest.NewProbeFacts("p5net").NoDocker()
 	p["addr"] = []string{"127.0.0.1", listenIP + "/24"}

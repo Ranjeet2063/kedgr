@@ -220,10 +220,13 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 			return 2
 		}
 		option, known := readFlags[name]
-		// The older read commands tolerate the shared flags they ignore; server accepts only its own.
-		if !known || (!option.appliesTo(cmd) && (!option.shared || cmd == "server")) {
+		// Other read commands tolerate shared flags they ignore; server and checks accept only their own.
+		if !known || (!option.appliesTo(cmd) && (!option.shared || cmd == "server" || cmd == "checks")) {
 			if strings.HasPrefix(name, "-") {
 				fmt.Fprintf(errout, "unknown flag %s\n", name)
+				if cmd == "checks" {
+					printRefusal(errout, readUsage(cmd), !jsonOutput)
+				}
 				return 2
 			}
 			positional = append(positional, name)
@@ -237,11 +240,14 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 				} else {
 					fmt.Fprintln(errout, "missing flag value")
 				}
+				if cmd == "checks" {
+					printRefusal(errout, readUsage(cmd), !jsonOutput)
+				}
 				return 2
 			}
 			i++
 			value = args[i]
-			if value == "--" {
+			if value == "--" || (cmd == "checks" && strings.HasPrefix(value, "-")) {
 				// -- ends the arguments wherever it stands, so it is never a flag's value.
 				printRefusal(errout, readUsage(cmd), !jsonOutput)
 				return 2
@@ -281,6 +287,11 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 	if help {
 		printReadHelp(out, cmd)
 		return 0
+	}
+	accept := cmd == "checks" && slices.Equal(positional, []string{"accept", "public_ports"})
+	if cmd == "checks" && ((len(positional) != 0 && !accept) || (accept && cluster)) {
+		printRefusal(errout, readUsage(cmd), !jsonOutput)
+		return 2
 	}
 	if serverGiven && server == "" {
 		printRefusal(errout, "--server requires a server name", !jsonOutput)
@@ -433,6 +444,9 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 	if err != nil {
 		fmt.Fprintln(errout, err)
 		return 1
+	}
+	if accept {
+		return runChecksAccept(ctx, target, jsonOutput, out, errout)
 	}
 	u, token := *target.Base, target.Token
 	var endpoint string

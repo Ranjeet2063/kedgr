@@ -1200,7 +1200,7 @@ func TestSupportsDryRunMatchesTheRoutesThatHaveOne(t *testing.T) {
 			t.Errorf("%s has a dry run", path)
 		}
 	}
-	for _, path := range []string{"images/resolve", "images/tags", "jobs/x/run", "jobs/x/cancel", "backups/x/run", "state-backup", "alerts/test", "key/rotate", "tokens", "tokens/x", "sessions", "approvals/x/approve", "approvals/x/reject"} {
+	for _, path := range []string{"images/resolve", "images/tags", "jobs/x/run", "jobs/x/cancel", "backups/x/run", "state-backup", "alerts/test", "key/rotate", "cluster/checks/public_ports/accept", "tokens", "tokens/x", "sessions", "approvals/x/approve", "approvals/x/reject"} {
 		if supportsDryRun(restOf(path), "POST") {
 			t.Errorf("%s has no dry run", path)
 		}

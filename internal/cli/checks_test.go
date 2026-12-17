@@ -13,7 +13,263 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"kedgr/internal/agentclient"
+	"kedgr/internal/api"
 )
+
+const checksAcceptUsage = "usage: kedgr checks [--cluster | accept public_ports] [flags]"
+const checksAcceptUpgrade = "this agent does not support accepting public ports; upgrade it with kedgr setup"
+const checksAcceptBody = `{"server":"fixture","accepted":["5432 PostgreSQL on 0.0.0.0 (published by a container)"]}`
+
+type checksAcceptRequest struct{ method, path, auth, body string }
+
+func checksAcceptServer(t *testing.T, status int, body string) (*httptest.Server, chan checksAcceptRequest) {
+	t.Helper()
+	requests := make(chan checksAcceptRequest, 64)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, err := io.ReadAll(r.Body)
+		if err != nil {
+			data = []byte("body read failed")
+		}
+		select {
+		case requests <- checksAcceptRequest{r.Method, r.URL.RequestURI(), r.Header.Get("Authorization"), string(data)}:
+		default:
+		}
+		w.WriteHeader(status)
+		fmt.Fprint(w, body)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, requests
+}
+
+func TestChecksAcceptPostsToSelectedAgent(t *testing.T) {
+	srv, requests := checksAcceptServer(t, 200, checksAcceptBody)
+	t.Setenv("ACCEPT_ALPHA_TOKEN", "alpha-token")
+	t.Setenv("ACCEPT_BRAVO_TOKEN", "bravo-token")
+	t.Setenv(agentclient.EnvironmentEnv, "dev")
+	cfg := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(cfg, fmt.Appendf(nil, `{"projects":{"alpha":{"environments":{"dev":{"url":%q,"token_env":"ACCEPT_ALPHA_TOKEN"}}},"bravo":{"environments":{"dev":{"url":%q,"token_env":"ACCEPT_BRAVO_TOKEN"}}}}}`, srv.URL+"/proxy/team", srv.URL), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, project := range []string{"alpha", "bravo"} {
+		args := []string{"checks", "--project", project, "--config", cfg, "accept", "public_ports", "--json"}
+		code, out, diag := runCLI(args...)
+		if code != 0 || diag != "" {
+			t.Fatalf("%s: exit %d, stdout %q, stderr %q", project, code, out, diag)
+		}
+		prefix := ""
+		token := "bravo-token"
+		if project == "alpha" {
+			prefix, token = "/proxy/team", "alpha-token"
+		}
+		want := checksAcceptRequest{"POST", prefix + "/v1/projects/" + project + "/environments/dev/cluster/checks/public_ports/accept", "Bearer " + token, `{}`}
+		if len(requests) != 1 {
+			t.Fatalf("%s sent %d requests, want one POST", project, len(requests))
+		}
+		if got := <-requests; got != want {
+			t.Fatalf("%s request: %+v, want %+v", project, got, want)
+		}
+		var got api.AcceptedPublicPorts
+		if json.Unmarshal([]byte(out), &got) != nil || got.Server != "fixture" || len(got.Accepted) != 1 {
+			t.Fatalf("accepted response: %q", out)
+		}
+	}
+}
+
+func TestChecksAcceptValidatesBeforeResolving(t *testing.T) {
+	srv, requests := checksAcceptServer(t, 200, `[]`)
+	valid := ingressCLIConfig(t, srv.URL)
+	missing := filepath.Join(t.TempDir(), "missing.json")
+	t.Setenv(agentclient.EnvironmentEnv, "")
+	invalid := [][]string{{"accept"}, {"accept", "unknown"}, {"unknown"}, {"accept", "public_ports", "extra"}, {"accept", "public_ports", "--"}, {"accept", "public_ports", "--", "--help"}, {"accept", "public_ports", "--cluster"}, {"accept", "public_ports", "--server", ""}, {"accept", "public_ports", "--dry-run"}, {"extra"}}
+	for name, flag := range readFlags {
+		if flag.appliesTo("checks") {
+			continue
+		}
+		args := []string{"accept", "public_ports", name}
+		if flag.takesValue {
+			args = append(args, "")
+		}
+		invalid = append(invalid, args)
+	}
+	for _, cfg := range []string{missing, valid} {
+		for _, tail := range invalid {
+			args := append([]string{"checks", "-e", "dev", "--config", cfg}, tail...)
+			code, out, diag := runCLI(args...)
+			if code != 2 || out != "" || !strings.Contains(diag, checksAcceptUsage) {
+				t.Errorf("%q: exit %d stdout %q stderr %q", args, code, out, diag)
+			}
+		}
+	}
+	for _, flag := range []string{"-e", "--project", "--config", "--server", "--since", "--tail"} {
+		code, out, diag := runCLI("checks", "accept", "public_ports", "--config", missing, flag)
+		if code != 2 || out != "" || !strings.Contains(diag, checksAcceptUsage) {
+			t.Errorf("missing %s value: exit %d stdout %q stderr %q", flag, code, out, diag)
+		}
+	}
+	for _, flag := range []string{"-e", "--project", "--config"} {
+		code, out, diag := runCLI("checks", "accept", "public_ports", "-e", "dev", "--config", missing, flag, "--json")
+		if code != 2 || out != "" || !strings.Contains(diag, checksAcceptUsage) {
+			t.Errorf("missing %s before --json: exit %d stdout %q stderr %q", flag, code, out, diag)
+		}
+	}
+	if len(requests) != 0 {
+		t.Fatalf("invalid commands made %d HTTP requests", len(requests))
+	}
+	for _, flag := range [][]string{nil, {"--cluster"}} {
+		args := append([]string{"checks", "-e", "dev", "--config", valid, "--json"}, flag...)
+		if code, out, diag := runCLI(args...); code != 0 || out != "[]\n" {
+			t.Errorf("ordinary listing: exit %d stdout %q stderr %q", code, out, diag)
+		}
+	}
+	if len(requests) != 2 {
+		t.Fatalf("ordinary listings made %d requests", len(requests))
+	}
+}
+
+func TestChecksAcceptPrintsCompleteInventory(t *testing.T) {
+	lines := []string{"2377 Swarm management on ::", "6501 on 0.0.0.0 (published by a container)", "7946 Swarm gossip on ::"}
+	for port := 10000; port < 10040; port++ {
+		lines = append(lines, fmt.Sprintf("%d on 0.0.0.0", port))
+	}
+	for _, inventory := range [][]string{lines, {}} {
+		value := api.AcceptedPublicPorts{Server: "fixture-α", Accepted: inventory}
+		body, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv, requests := checksAcceptServer(t, 200, string(body))
+		cfg := ingressCLIConfig(t, srv.URL)
+		for _, asJSON := range []bool{false, true} {
+			args := []string{"checks", "accept", "public_ports", "-e", "dev", "--config", cfg}
+			if asJSON {
+				args = append(args, "--json")
+			}
+			code, out, diag := runCLI(args...)
+			if code != 0 || diag != "" {
+				t.Fatalf("complete inventory: exit %d stdout %q stderr %q", code, out, diag)
+			}
+			if asJSON {
+				var got api.AcceptedPublicPorts
+				if json.Unmarshal([]byte(out), &got) != nil || !reflect.DeepEqual(got, value) {
+					t.Fatalf("JSON inventory: %q", out)
+				}
+			} else {
+				want := "accepted public ports on server fixture-α:\n  " + strings.Join(inventory, "\n  ") + "\n"
+				if len(inventory) == 0 {
+					want = "no public ports on server fixture-α; accepted set cleared\n"
+				}
+				if out != want || strings.ContainsRune(out, '\x1b') {
+					t.Fatalf("human inventory: %q; want %q", out, want)
+				}
+			}
+			if len(requests) != 1 {
+				t.Fatalf("requests: %d", len(requests))
+			}
+			<-requests
+		}
+	}
+}
+
+func TestChecksAcceptRefusesInvalidResponse(t *testing.T) {
+	for _, body := range []string{`{}`, `{"accepted":[]}`, `{"server":"","accepted":[]}`, `{"server":"fixture"}`, `{"server":"fixture","accepted":null}`, `{"server":"fixture","accepted":[""]}`, `{"server":"fixture","accepted":[1]}`, `{"server":"fixture\u001b[31m","accepted":[]}`, `{"server":"fixture","accepted":["5432\nforged"]}`, `{"server":"fixture","accepted":["5432\tforged"]}`, `{"Server":"fixture","accepted":[]}`, `{"server":"fixture","server":"other","accepted":[]}`, `[]`, `null`, `not JSON`, checksAcceptBody + ` {}`, `{"server":"fixture","accepted":["` + strings.Repeat("x", 1<<20) + `"]}`} {
+		srv, requests := checksAcceptServer(t, 200, body)
+		code, out, diag := runCLI("checks", "accept", "public_ports", "-e", "dev", "--config", ingressCLIConfig(t, srv.URL))
+		if code != 1 || out != "" || strings.TrimSpace(diag) != "invalid agent response" {
+			t.Errorf("invalid response %.80q: exit %d stdout %q stderr %q", body, code, out, diag)
+		}
+		if len(requests) != 1 {
+			t.Fatalf("invalid response requests: %d", len(requests))
+		}
+		if req := <-requests; req.method != "POST" {
+			t.Errorf("invalid response request was %s, want POST", req.method)
+		}
+	}
+	for _, status := range []int{201, 202, 204, 206} {
+		srv, _ := checksAcceptServer(t, status, checksAcceptBody)
+		code, out, diag := runCLI("checks", "accept", "public_ports", "-e", "dev", "--config", ingressCLIConfig(t, srv.URL))
+		if code != 1 || out != "" || strings.TrimSpace(diag) != "invalid agent response" {
+			t.Errorf("status %d: exit %d stdout %q stderr %q", status, code, out, diag)
+		}
+	}
+}
+
+func TestChecksAcceptOlderAgent(t *testing.T) {
+	for _, released := range []bool{false, true} {
+		for _, legacy := range []bool{false, true} {
+			t.Run(fmt.Sprintf("released=%t/legacy=%t", released, legacy), func(t *testing.T) {
+				if released {
+					stampCLI(t, "v99.0.0")
+				}
+				requests := make(chan string, 8)
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					select {
+					case requests <- r.Method + " " + r.URL.Path:
+					default:
+					}
+					if strings.HasSuffix(r.URL.Path, "/v1/environments/dev/agent") && legacy {
+						fmt.Fprint(w, `{"environment":"dev"}`)
+						return
+					}
+					w.WriteHeader(404)
+					fmt.Fprint(w, `{"code":"not_found","message":"not found"}`)
+				}))
+				t.Cleanup(srv.Close)
+				code, out, diag := runCLI("checks", "accept", "public_ports", "-e", "dev", "--config", ingressCLIConfig(t, srv.URL+"/proxy"))
+				if code != 1 || out != "" || strings.TrimSpace(diag) != checksAcceptUpgrade {
+					t.Errorf("older agent: exit %d stdout %q stderr %q", code, out, diag)
+				}
+				want := []string{"POST /proxy/v1/projects/demo/environments/dev/cluster/checks/public_ports/accept", "GET /proxy/v1/environments/dev/agent"}
+				var got []string
+				for len(requests) > 0 {
+					got = append(got, <-requests)
+				}
+				if !reflect.DeepEqual(got, want) {
+					t.Errorf("older requests: %v, want %v", got, want)
+				}
+			})
+		}
+	}
+	for _, status := range []int{401, 403, 503} {
+		srv, _ := checksAcceptServer(t, status, `{"code":"refused","message":"refused test-token"}`)
+		code, out, diag := runCLI("checks", "accept", "public_ports", "-e", "dev", "--config", ingressCLIConfig(t, srv.URL))
+		if code != 1 || out != "" || !strings.Contains(diag, fmt.Sprintf("HTTP %d", status)) || strings.Contains(diag, "test-token") || strings.Contains(diag, checksAcceptUpgrade) {
+			t.Errorf("status %d: exit %d stdout %q stderr %q", status, code, out, diag)
+		}
+	}
+}
+
+func TestChecksAcceptHelpAndAlias(t *testing.T) {
+	srv, requests := checksAcceptServer(t, 200, checksAcceptBody)
+	cfg := ingressCLIConfig(t, srv.URL)
+	t.Setenv(agentclient.ConfigEnv, cfg)
+	for _, args := range [][]string{{"help", "checks", "accept"}, {"checks", "accept", "--help"}, {"checks", "accept", "public_ports", "--help"}, {"checks", "-e", "dev", "--config", cfg, "accept", "public_ports", "--help"}} {
+		code, out, diag := runCLI(args...)
+		if code != 0 || !strings.Contains(out, "accept public_ports") || diag != "" {
+			t.Errorf("help %v: exit %d stdout %q stderr %q", args, code, out, diag)
+		}
+	}
+	if len(requests) != 0 {
+		t.Fatalf("help contacted agent %d times", len(requests))
+	}
+	t.Chdir(writeAliasDir(t, aliasManifest+"  accept-ports: checks accept public_ports\n"))
+	code, out, diag := runCLI("accept-ports", "-e", "dev", "--config", cfg)
+	if code != 0 || !strings.HasPrefix(out, "accepted public ports on server fixture:") || diag != "" {
+		t.Fatalf("alias: exit %d stdout %q stderr %q", code, out, diag)
+	}
+	if len(requests) != 1 {
+		t.Fatalf("alias requests: %d", len(requests))
+	}
+	if req := <-requests; req.method != "POST" || req.path != "/v1/projects/demo/environments/dev/cluster/checks/public_ports/accept" {
+		t.Fatalf("alias request: %+v", req)
+	}
+	t.Chdir(writeAliasDir(t, aliasManifest+"  accept-ports: checks --grep\n"))
+	code, out, diag = runCLI("accept-ports", "-e", "dev", "--config", cfg, "--", "--project", "other", "accept", "public_ports")
+	if code != 2 || out != "" || diag == "" || len(requests) != 0 {
+		t.Fatalf("alias target override: exit %d stdout %q stderr %q requests %d", code, out, diag, len(requests))
+	}
+}
 
 const checksBody = `[{"name":"disk:/","state":"ok","detail":"40.0% used","since":"2026-11-16T10:00:00Z"},{"name":"probe:site","state":"critical","detail":"HTTP 503","since":"2026-11-16T10:05:00Z"}]`
 

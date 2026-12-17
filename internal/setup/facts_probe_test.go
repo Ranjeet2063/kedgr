@@ -12,6 +12,55 @@ import (
 	"time"
 )
 
+func TestProbeRecognizesWildcardSwarmManagement(t *testing.T) {
+	for _, tc := range []struct {
+		name, tcp, tcp6 string
+		want            bool
+	}{
+		{"IPv4", "0: 00000000:0949 00000000:0000 0A", "", true},
+		{"IPv6", "", "0: 00000000000000000000000000000000:0949 00000000000000000000000000000000:0000 0A", true},
+		{"private", "0: 0500000A:0949 00000000:0000 0A", "", false},
+		{"established", "0: 00000000:0949 00000000:0000 01", "", false},
+		{"peer wildcard", "0: 0500000A:0949 00000000:0949 0A", "", false},
+		{"gossip", "0: 00000000:1F0A 00000000:0000 0A", "", false},
+		{"overlay", "0: 00000000:12B5 00000000:0000 0A", "", false},
+		{"malformed", "00000000:0949 0A", "", false},
+		{"empty", "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, _ := shellFixture(t)
+			script := probeCommand("p5net")
+			start := strings.Index(script, "for table in /proc/net/tcp /proc/net/tcp6; do")
+			if start < 0 {
+				t.Fatal("wildcard socket probe missing")
+			}
+			fragment, _, ok := strings.Cut(script[start:], "\n      done")
+			if !ok {
+				t.Fatal("socket probe loop missing its end")
+			}
+			fragment += "\ndone\n"
+			for _, table := range []struct{ name, rows string }{{"tcp6", tc.tcp6}, {"tcp", tc.tcp}} {
+				file := filepath.Join(dir, table.name)
+				if err := os.WriteFile(file, []byte(table.rows+"\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				fragment = strings.ReplaceAll(fragment, "/proc/net/"+table.name, shellQuote(file))
+			}
+			out, err := exec.Command("sh", "-c", fragment).CombinedOutput()
+			if err != nil {
+				t.Fatalf("probe: %v: %s", err, out)
+			}
+			want := ""
+			if tc.want {
+				want = "swarm_wildcard=yes\n"
+			}
+			if string(out) != want {
+				t.Fatalf("probe output = %q, want %q", out, want)
+			}
+		})
+	}
+}
+
 func TestProbeCapturesIngressInspectFailure(t *testing.T) {
 	for _, tc := range []struct{ name, inspect, want string }{
 		{"failure with stderr", `echo '[{"Subnet":"10.1.0.0/24"}]'; echo 'daemon timed out' >&2; exit 1`, "ingress_error=daemon timed out"},

@@ -3,6 +3,7 @@ package monitor
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -135,4 +136,77 @@ func TestHostAlertReminderNamesHostedEnvironments(t *testing.T) {
 	expectMessages(t, r.notifier.messages(),
 		"🟠 server hills (blog/prod, shop/prod) public_ports: published port",
 		"🔁 still failing: server hills (blog/prod, shop/prod) public_ports: published port")
+}
+
+func TestHostFindingAlertNamesServerOnBothChannels(t *testing.T) {
+	for _, tc := range []struct {
+		name, state, text, detail string
+		hosted, added             []string
+	}{
+		{"one finding", Warning, "🟠 new finding: server hills (blog/prod, shop/prod) public_ports: 5432 PostgreSQL on 0.0.0.0",
+			"5432 PostgreSQL on 0.0.0.0", []string{"blog/prod", "shop/prod"}, []string{"5432 PostgreSQL on 0.0.0.0"}},
+		{"two critical findings", Critical, "🔴 new findings: server hills public_ports: 6379 Redis on ::, 7000 on 0.0.0.0",
+			"6379 Redis on ::, 7000 on 0.0.0.0", nil, []string{"6379 Redis on ::", "7000 on 0.0.0.0"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRig(t, openStore(t))
+			r.m.Project, r.m.Env, r.m.Server, r.m.Hosted = "", "", "hills", tc.hosted
+			ch := &scripted{name: "public_ports", interval: time.Minute, failures: 1}
+			first := Finding{Key: "0.0.0.0:22000", Text: "22000 on 0.0.0.0"}
+			ch.setResult(Result{State: tc.state, Detail: "listening on a public address: 22000 on 0.0.0.0.", Findings: []Finding{first}})
+			r.checks = []Check{ch}
+			tg := &recordTransport{reply: `{"ok":true}`}
+			hook := &recordTransport{}
+			r.m.Notifier = func(context.Context) (Notifier, time.Duration, error) {
+				return Notifiers{
+					&Telegram{Token: testToken, ChatID: "1", HTTP: &http.Client{Transport: tg}},
+					&Webhook{URL: "https://example.test/alerts", Client: &http.Client{Transport: hook}},
+				}, 0, nil
+			}
+			r.step(0)
+			since := r.now
+			findings := []Finding{first}
+			for i, text := range tc.added {
+				findings = append(findings, Finding{Key: fmt.Sprintf("added-%d", i), Text: text})
+			}
+			ch.setResult(Result{State: tc.state, Detail: "listening on a public address: all of them.", Findings: findings})
+			r.step(time.Minute)
+			if tg.calls != 2 || hook.calls != 2 {
+				t.Fatalf("sends: Telegram %d, webhook %d, want 2 each", tg.calls, hook.calls)
+			}
+			form, err := url.ParseQuery(string(requestBody(t, tg.last)))
+			if err != nil || form.Get("text") != tc.text {
+				t.Errorf("Telegram text = %q, want %q (%v)", form.Get("text"), tc.text, err)
+			}
+			want := map[string]string{
+				"environment": "", "kind": "check", "name": "public_ports", "state": tc.state, "detail": tc.detail,
+				"since": since.Format(time.RFC3339), "text": tc.text, "server": "hills",
+			}
+			var got map[string]string
+			if err := json.Unmarshal(requestBody(t, hook.last), &got); err != nil || !reflect.DeepEqual(got, want) {
+				t.Errorf("webhook = %v, want %v (%v)", got, want, err)
+			}
+			if row := r.stored("public_ports"); row.Detail != "listening on a public address: all of them." || !row.Notified.Equal(since) {
+				t.Errorf("stored check after the finding alert: %+v", row)
+			}
+		})
+	}
+}
+
+// requestBody reads a copy of the body of a request that a recordTransport kept.
+func requestBody(t *testing.T, req *http.Request) []byte {
+	t.Helper()
+	if req == nil {
+		t.Fatal("channel received no request")
+	}
+	body, err := req.GetBody()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer body.Close()
+	data, err := io.ReadAll(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
 }
