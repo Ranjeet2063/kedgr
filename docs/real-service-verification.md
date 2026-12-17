@@ -97,3 +97,14 @@ On 2026-12-16 the owner ran a development build of `main` at `474b697f` on two s
 - With one nginx replica on each server, the workload listed findings from both servers, and coverage was complete. Server alerts went to a webhook configured with `--cluster-alerts`.
 - The run found four problems, filed as issues #612 to #615: moving the scan hour later makes the check warn `overdue` until the new slot (found in the code after the run showed a stale `next run`), joining a node sends a `disconnected` warning before its first scan, findings are counted once per architecture on a mixed cluster, and one `--binary` cannot serve a mixed-architecture cluster.
 - Telegram was not used in this run.
+
+On 2026-12-17 the owner used the released v3.1.0-rc.2 CLI on Windows to upgrade and check the two-server cluster from the 2026-12-16 run, with the Raspberry Pi 4 B from earlier runs and the amd64 Ubuntu 24.04 machine on the same LAN:
+
+- `kedgr setup` upgraded the cluster in place to v3.1.0-rc.2. It downloaded and verified the release binary for each architecture, restarted the agent on the Pi and upgraded `kedgr-node` on the amd64 machine. Setup exited 0. The agent check reported 15 of 17 OK; the other two were the unencrypted dev network and missing server alert destinations, both as before. Check rows kept their earlier start times after the schema 33 upgrade.
+- The Pi's Swarm listened on its LAN address, so setup's `swarm` step reported only `manager`, without a wildcard notice.
+- Server alerts went to a webhook receiver on the amd64 machine, configured with `--cluster-secret` and `--cluster-alerts`.
+- A test listener on `0.0.0.0:18081` turned `public_ports` to warning and sent one incident alert listing 18081 and SSH.
+- A second listener on 18082, opened while the check was warning, sent `🟠 new finding: server <server> (<project>/<env>, …) public_ports: 18082 on 0.0.0.0` at once, naming only the new port. An agent restart with nothing changed sent nothing more.
+- `kedgr checks accept public_ports -e dev` with the person's admin token printed the three bindings. The check became OK with each marked ` (accepted)`, and a recovery alert arrived.
+- A third listener on 18083 after acceptance turned the check to warning again. Its line came first and the accepted bindings last.
+- Afterwards the test listeners were stopped, a fresh acceptance left only SSH accepted, and the server alert destinations were set back to `none`.
